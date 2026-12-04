@@ -1,0 +1,386 @@
+//! Microcode word encoding (192 bits = 6 × u32, little-endian words).
+//!
+//! Layout (fields packed from bit 0 of each word):
+//!
+//! ```text
+//! w0: op(8) | dst(8) | src(8) | flags(8)
+//! w1: k_t(16) | k_off(16)
+//! w2: m_off(16) | n_off(16)
+//! w3: m_t(8) | n_t(8) | vec_op(4) | shift(4) | rsvd(8)
+//! w4: len(32)            # bytes for DMA ops
+//! w5: ext_addr(32)       # 4-byte-aligned offchip address
+//! ```
+//!
+//! The compiler emits these words; the `npu_top` uop sequencer consumes them.
+//! For `VEC_POST`, `m_off`/`n_off` carry the region shape (m, n).
+
+use anyhow::{bail, Result};
+
+pub const UOP_WORDS: usize = 6;
+pub const UOP_BITS: u32 = (UOP_WORDS as u32) * 32;
+
+/// Bank ids (double-buffered pairs): W0 W1 A0 A1 C0 C1.
+pub const BANK_W0: u8 = 0;
+pub const BANK_W1: u8 = 1;
+pub const BANK_A0: u8 = 2;
+pub const BANK_A1: u8 = 3;
+pub const BANK_C0: u8 = 4;
+pub const BANK_C1: u8 = 5;
+pub const BANK_COUNT: u8 = 6;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum UopKind {
+    DmaLoad = 0,
+    DmaStore = 1,
+    ComputeTile = 2,
+    VecPost = 3,
+    SelfTest = 4,
+    Harvest = 5,
+    Nop = 6,
+    Halt = 7,
+}
+
+impl UopKind {
+    pub fn from_u8(v: u8) -> Result<Self> {
+        match v {
+            0 => Ok(UopKind::DmaLoad),
+            1 => Ok(UopKind::DmaStore),
+            2 => Ok(UopKind::ComputeTile),
+            3 => Ok(UopKind::VecPost),
+            4 => Ok(UopKind::SelfTest),
+            5 => Ok(UopKind::Harvest),
+            6 => Ok(UopKind::Nop),
+            7 => Ok(UopKind::Halt),
+            other => bail!("invalid uop kind {other}"),
+        }
+    }
+}
+
+/// Vector-post op selectors (4 bits).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum VecKind {
+    ScaleShift = 0,
+    Silu = 1,
+    RmsNorm = 2,
+    Softmax = 3,
+    Transpose = 4,
+    SwiGLU = 5,
+}
+
+impl VecKind {
+    pub fn from_u8(v: u8) -> Result<Self> {
+        match v {
+            0 => Ok(VecKind::ScaleShift),
+            1 => Ok(VecKind::Silu),
+            2 => Ok(VecKind::RmsNorm),
+            3 => Ok(VecKind::Softmax),
+            4 => Ok(VecKind::Transpose),
+            5 => Ok(VecKind::SwiGLU),
+            other => bail!("invalid vec op {other}"),
+        }
+    }
+}
+
+/// COMPUTE_TILE flag bits.
+pub const FLAG_ZERO_ACC: u8 = 1 << 0;
+
+/// One microcode word (192 bits = 6 little-endian u32 words).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MicroOp {
+    pub kind: UopKind,
+    /// Destination bank (LOAD dst, COMPUTE dst, VEC dst).
+    pub dst: u8,
+    /// Source bank (STORE src, VEC up/gate-in2).
+    pub src: u8,
+    /// Flags (e.g. [`FLAG_ZERO_ACC`]).
+    pub flags: u8,
+    /// K-tile depth.
+    pub k_t: u16,
+    /// K offset (element index) within the operand tensors.
+    pub k_off: u16,
+    /// M offset (element index).
+    pub m_off: u16,
+    /// N offset (element index).
+    pub n_off: u16,
+    /// M-tile size (rows).
+    pub m_t: u8,
+    /// N-tile size (cols).
+    pub n_t: u8,
+    /// Vector-post op selector (4 bits).
+    pub vec_op: u8,
+    /// Shift parameter (ScaleShift / Softmax), 4 bits.
+    pub shift: u8,
+    /// Byte length (DMA ops).
+    pub len: u32,
+    /// Offchip byte address (4-byte aligned).
+    pub ext_addr: u32,
+}
+
+impl MicroOp {
+    // ---- constructors ----
+
+    pub fn dma_load(dst: u8, ext_addr: u32, len: u32) -> Self {
+        MicroOp {
+            kind: UopKind::DmaLoad,
+            dst,
+            ..Self::nop()
+        }
+        .with_ext(ext_addr, len)
+    }
+
+    pub fn dma_store(src: u8, ext_addr: u32, len: u32) -> Self {
+        MicroOp {
+            kind: UopKind::DmaStore,
+            src,
+            ..Self::nop()
+        }
+        .with_ext(ext_addr, len)
+    }
+
+    fn with_ext(mut self, ext_addr: u32, len: u32) -> Self {
+        self.ext_addr = ext_addr;
+        self.len = len;
+        self
+    }
+
+    #[allow(clippy::too_many_arguments)] // one field per uop bit-field; builder-style is clearer
+    pub fn compute(
+        dst: u8,
+        zero_acc: bool,
+        m_off: u16,
+        n_off: u16,
+        k_off: u16,
+        m_t: u8,
+        n_t: u8,
+        k_t: u16,
+    ) -> Self {
+        MicroOp {
+            kind: UopKind::ComputeTile,
+            dst,
+            flags: if zero_acc { FLAG_ZERO_ACC } else { 0 },
+            k_t,
+            k_off,
+            m_off,
+            n_off,
+            m_t,
+            n_t,
+            ..Self::nop()
+        }
+    }
+
+    pub fn vec_post(dst: u8, src: u8, op: VecKind, shift: u8, m: u16, n: u16) -> Self {
+        MicroOp {
+            kind: UopKind::VecPost,
+            dst,
+            src,
+            m_off: m,
+            n_off: n,
+            vec_op: op as u8,
+            shift,
+            ..Self::nop()
+        }
+    }
+
+    pub fn self_test() -> Self {
+        MicroOp {
+            kind: UopKind::SelfTest,
+            ..Self::nop()
+        }
+    }
+
+    pub fn harvest() -> Self {
+        MicroOp {
+            kind: UopKind::Harvest,
+            ..Self::nop()
+        }
+    }
+
+    pub fn nop() -> Self {
+        MicroOp {
+            kind: UopKind::Nop,
+            dst: 0,
+            src: 0,
+            flags: 0,
+            k_t: 0,
+            k_off: 0,
+            m_off: 0,
+            n_off: 0,
+            m_t: 0,
+            n_t: 0,
+            vec_op: 0,
+            shift: 0,
+            len: 0,
+            ext_addr: 0,
+        }
+    }
+
+    pub fn halt() -> Self {
+        MicroOp {
+            kind: UopKind::Halt,
+            ..Self::nop()
+        }
+    }
+
+    /// The bank(s) this uop touches, for scheduler conflict checking.
+    pub fn banks(&self) -> [u8; 2] {
+        match self.kind {
+            UopKind::DmaLoad => [self.dst, self.dst],
+            UopKind::DmaStore => [self.src, self.src],
+            UopKind::ComputeTile => [self.dst, self.dst],
+            UopKind::VecPost => [self.dst, self.src],
+            _ => [0, 0],
+        }
+    }
+
+    // ---- encoding ----
+
+    /// Encode to 6 little-endian u32 words.
+    pub fn to_words(&self) -> [u32; UOP_WORDS] {
+        [
+            (self.kind as u32)
+                | (u32::from(self.dst) << 8)
+                | (u32::from(self.src) << 16)
+                | (u32::from(self.flags) << 24),
+            u32::from(self.k_t) | (u32::from(self.k_off) << 16),
+            u32::from(self.m_off) | (u32::from(self.n_off) << 16),
+            u32::from(self.m_t)
+                | (u32::from(self.n_t) << 8)
+                | (u32::from(self.vec_op) << 16)
+                | (u32::from(self.shift) << 20),
+            self.len,
+            self.ext_addr,
+        ]
+    }
+
+    /// Decode 6 little-endian u32 words into a `MicroOp`.
+    pub fn from_words(w: [u32; UOP_WORDS]) -> Result<Self> {
+        let kind = UopKind::from_u8((w[0] & 0xff) as u8)?;
+        let dst = (w[0] >> 8) as u8;
+        let src = (w[0] >> 16) as u8;
+        let flags = (w[0] >> 24) as u8;
+        let k_t = w[1] as u16;
+        let k_off = (w[1] >> 16) as u16;
+        let m_off = w[2] as u16;
+        let n_off = (w[2] >> 16) as u16;
+        let m_t = w[3] as u8;
+        let n_t = (w[3] >> 8) as u8;
+        let vec_op = ((w[3] >> 16) as u8) & 0xf;
+        let shift = ((w[3] >> 20) as u8) & 0xf;
+        let len = w[4];
+        let ext_addr = w[5];
+
+        if dst >= BANK_COUNT {
+            bail!("uop bank id {dst} out of range");
+        }
+        if src >= BANK_COUNT {
+            bail!("uop bank id {src} out of range");
+        }
+        if w[3] >> 24 != 0 {
+            bail!("uop reserved bits must be zero, got {}", w[3] >> 24);
+        }
+        if ext_addr & 0x3 != 0 {
+            bail!("uop ext_addr {ext_addr:#x} not 4-byte aligned");
+        }
+        let _ = vec_op; // validated by the consumer (VecKind::from_u8 at decode time)
+
+        Ok(MicroOp {
+            kind,
+            dst,
+            src,
+            flags,
+            k_t,
+            k_off,
+            m_off,
+            n_off,
+            m_t,
+            n_t,
+            vec_op,
+            shift,
+            len,
+            ext_addr,
+        })
+    }
+
+    /// Decode and validate a VEC_POST op's `vec_op` field.
+    pub fn vec_kind(&self) -> Result<VecKind> {
+        if self.kind != UopKind::VecPost {
+            bail!("uop {:?} is not VEC_POST", self.kind);
+        }
+        VecKind::from_u8(self.vec_op)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trip_all_kinds() {
+        let ops = vec![
+            MicroOp::dma_load(BANK_A0, 0x1000, 4096),
+            MicroOp::dma_store(BANK_C1, 0x20_0000, 8192),
+            MicroOp::compute(BANK_C0, true, 128, 64, 256, 8, 8, 64),
+            MicroOp::compute(BANK_C1, false, 0, 0, 0, 4, 4, 3),
+            MicroOp::vec_post(BANK_C0, BANK_C1, VecKind::SwiGLU, 0, 32, 128),
+            MicroOp::vec_post(BANK_C0, BANK_C0, VecKind::Softmax, 14, 32, 64),
+            MicroOp::vec_post(BANK_A0, BANK_A0, VecKind::ScaleShift, 13, 32, 64),
+            MicroOp::self_test(),
+            MicroOp::harvest(),
+            MicroOp::nop(),
+            MicroOp::halt(),
+        ];
+        for op in ops {
+            let back = MicroOp::from_words(op.to_words()).expect("decodes");
+            assert_eq!(op, back, "round trip for {op:?}");
+        }
+    }
+
+    #[test]
+    fn word_layout_bits() {
+        let op = MicroOp::compute(BANK_C0, true, 1, 2, 3, 4, 5, 6);
+        let w = op.to_words();
+        assert_eq!(
+            w[0],
+            (2 | ((BANK_C0 as u32) << 8)) | ((FLAG_ZERO_ACC as u32) << 24)
+        );
+        assert_eq!(w[1], 6 | ((3u32) << 16));
+        assert_eq!(w[2], 1 | ((2u32) << 16));
+        assert_eq!(w[3], 4 | ((5u32) << 8));
+        assert_eq!(w[4], 0);
+        assert_eq!(w[5], 0);
+    }
+
+    #[test]
+    fn rejects_bad_words() {
+        let mut w = MicroOp::nop().to_words();
+        w[0] |= 8; // invalid op kind
+        assert!(MicroOp::from_words(w).is_err());
+
+        let mut w = MicroOp::nop().to_words();
+        w[0] |= 7 << 8; // bank id out of range
+        assert!(MicroOp::from_words(w).is_err());
+
+        let mut w = MicroOp::nop().to_words();
+        w[3] |= 1 << 24; // reserved bits
+        assert!(MicroOp::from_words(w).is_err());
+
+        let mut w = MicroOp::nop().to_words();
+        w[5] = 0x1; // unaligned ext addr
+        assert!(MicroOp::from_words(w).is_err());
+    }
+
+    #[test]
+    fn vec_kind_validation() {
+        let op = MicroOp::vec_post(BANK_C0, BANK_C1, VecKind::Silu, 0, 4, 4);
+        assert_eq!(op.vec_kind().expect("vec"), VecKind::Silu);
+        let bad = MicroOp::nop();
+        assert!(bad.vec_kind().is_err());
+        // corrupt the vec_op field to an invalid selector
+        let mut w = op.to_words();
+        w[3] = (w[3] & 0xffff) | (0xa << 16);
+        let bad = MicroOp::from_words(w).expect("decodes (kind is valid)");
+        assert!(bad.vec_kind().is_err());
+    }
+}

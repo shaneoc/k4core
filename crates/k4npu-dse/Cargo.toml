@@ -1,0 +1,13 @@
+[package]
+name = "k4npu-dse"
+description = "k4npu placeholder crate (implemented in a later milestone commit)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+k4npu-ir = { path = "../k4npu-ir" }
+anyhow.workspace = true
+
+[lints]
+workspace = true

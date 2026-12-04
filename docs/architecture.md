@@ -151,7 +151,7 @@ the *same* Rust functions, so constants agree bit-for-bit; the emitter inlines
 them as `logic [w-1:0] LUT [0:N-1] = '{...}`):
 
 ```
-SILU_LUT[i], i in 0..1024:  round(32768 * sigmoid((i*32 - 32768)/32))
+SILU_LUT[i], i in 0..1024:  round(32768 * sigmoid(i/16 - 32))
 EXP_LUT[i],  i in 0..256:   round(2048  * exp(-i/16))
 ```
 
@@ -160,8 +160,8 @@ Rust and the vector pipe implements the same algorithms in RTL):
 
 - **ScaleShift** (in: Int32, out: Int8 or Int16):
   `y = clamp((x >> shift) + add)` (arithmetic shift; shift in 0..31).
-- **SiLU** (in: Int16, out: Int16):
-  `idx = clamp((x + 32768) >> 5, 0, 1023)`
+- **SiLU** (in: Int16, out: Int16; Q10.2, i.e. `x16` represents `x/1024`):
+  `idx = clamp((x + 32768) >> 6, 0, 1023)`
   `y = clamp16((x * SILU_LUT[idx] + (1<<14)) >> 15)`
 - **RmsNorm** (in: Int8, out: Int8), per row of `n`:
   `ss = max(Σ x_i², n)`  (64-bit)
@@ -196,13 +196,15 @@ counterpart is a 33-bit restoring divider, 33 cycles.
 
 ### 2.3 Microcode encoding — `ir::microcode`
 
-One uop = 128 bits = 4×u32 words (little-endian):
+One uop = 192 bits = 6×u32 words (little-endian):
 
 ```
-w0: op(8) | dst(8) | src(8) | flags(8) | k_t(16)
-w1: m_off(16) | n_off(16)
-w2: k_off(16) | m_t(8) | n_t(8) | vec_params(16)
-w3: len(48 bits low) | len(48 bits hi) | ext_addr(32)
+w0: op(8) | dst(8) | src(8) | flags(8)
+w1: k_t(16) | k_off(16)
+w2: m_off(16) | n_off(16)
+w3: m_t(8) | n_t(8) | vec_op(4) | shift(4) | rsvd(8)
+w4: len(32)
+w5: ext_addr(32)
 ```
 
 `op` codes:
@@ -212,15 +214,16 @@ w3: len(48 bits low) | len(48 bits hi) | ext_addr(32)
 | 0    | `DMA_LOAD`   | dst bank, ext_addr, len_bytes (offchip -> bank)                    |
 | 1    | `DMA_STORE`  | src bank, ext_addr, len_bytes (bank -> offchip)                    |
 | 2    | `COMPUTE_TILE` | m_off,n_off,k_off, m_t,n_t,k_t, dst c-bank, flags.zero_acc      |
-| 3    | `VEC_POST`   | dst bank, in-bank(s), m, n, vec_params (op<<12 | shift)            |
+| 3    | `VEC_POST`   | dst bank, src bank, m, n, vec_op, shift                            |
 | 4    | `SELF_TEST`  | none                                                               |
 | 5    | `HARVEST`    | none                                                               |
 | 6    | `NOP`        | none                                                               |
 | 7    | `HALT`       | none                                                               |
 
 Bank ids: 0=W0, 1=W1, 2=A0, 3=A1, 4=C0, 5=C1 (double-buffered pairs).
-`vec_params`: low 12 bits = op selector: 0=ScaleShift(out8), 1=SiLU, 2=RmsNorm,
-3=Softmax, 4=Transpose, 5=SwiGLU; remaining 4 bits = shift (ScaleShift/Softmax).
+`vec_op` (4 bits): 0=ScaleShift(out8), 1=SiLU, 2=RmsNorm, 3=Softmax,
+4=Transpose, 5=SwiGLU; `shift` (4 bits) parameterizes ScaleShift/Softmax.
+For `VEC_POST`, `m_off`/`n_off` carry the region shape (m, n).
 SwiGLU reads banks `dst` (gate, Int16 domain) and `src` (up, Int8 domain).
 
 The compiler emits uops; `k4npu-arch`'s uop sequencer consumes the same words.
@@ -430,7 +433,7 @@ FSMs; the golden mirrors them exactly.
 
 ### 4.4 Uop sequencer
 
-`uop_rom` (`Sram1Rw`, `uop_count` × 128b, boot-loaded via the `uop_load_*`
+`uop_rom` (`Sram1Rw`, `uop_count` × 192b, boot-loaded via the `uop_load_*`
 ports), PC register, decode + issue logic. A uop is *launched* (fire-and-forget)
 into its unit — DMA, array, or vector pipe — when the unit is ready; the PC
 advances on launch. Per-bank busy tracking serializes units on the same bank,
@@ -458,7 +461,7 @@ array computes from bank A). `HALT` raises the `halt` pulse.
 clk, rst_n
 dma_req_valid, dma_req_addr[31:0], dma_req_we, dma_req_data[bus-1:0]   (out)
 dma_rdata[bus-1:0]                                                    (in)
-uop_load_valid, uop_load_addr, uop_load_data[127:0]                   (in, boot)
+uop_load_valid, uop_load_addr, uop_load_data[191:0]                  (in, boot)
 start                                                                (in, pulse)
 halt, array_busy, dma_busy, vec_busy, selftest_fail                  (out)
 defect_col[cols+spares-1:0], uop_pc[31:0]                            (out, status)

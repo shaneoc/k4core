@@ -1,0 +1,34 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/k4npu-ir",
+    "crates/k4npu-hdl",
+    "crates/k4npu-arch",
+    "crates/k4npu-compiler",
+    "crates/k4npu-dse",
+    "crates/k4npu-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://example.invalid/k4npu"
+
+[workspace.dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+clap = { version = "4", features = ["derive"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = "warn"
+unwrap_used = "warn"
+
+[profile.release]
+opt-level = 3
+debug = false

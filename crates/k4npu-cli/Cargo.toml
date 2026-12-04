@@ -1,0 +1,21 @@
+[package]
+name = "k4npu-cli"
+description = "k4npu command-line interface (placeholder)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "k4npu"
+path = "src/main.rs"
+
+[dependencies]
+k4npu-ir = { path = "../k4npu-ir" }
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+
+[lints]
+workspace = true
