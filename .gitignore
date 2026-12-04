@@ -1,0 +1,8 @@
+/target
+/build_rtl
+**/*.rs.bk
+verilator_sim
+obj_dir
+*.vcd
+*.out
+.DS_Store
