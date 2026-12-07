@@ -176,6 +176,8 @@ Rust and the vector pipe implements the same algorithms in RTL):
   `y_i = clamp8((p16_i + 64) >> 7)`
 - **SwiGLU** (in1: Int16 silued gate, in2: Int8 up, out: Int8):
   `y = clamp8((in1 * in2 + (1<<14)) >> 15)`
+- **Extend** (in: Int8, out: Int32): `y = sext(x)` — sign-extension only,
+  no math.
 - **Transpose** (in: Int32 m×n, out: Int32 n×m): exact, no rounding.
 
 `isqrt(n)` — restoring bit-by-bit, 32 iterations (the RTL FSM mirrors it
@@ -220,11 +222,16 @@ w5: ext_addr(32)
 | 6    | `NOP`        | none                                                               |
 | 7    | `HALT`       | none                                                               |
 
-Bank ids: 0=W0, 1=W1, 2=A0, 3=A1, 4=C0, 5=C1 (double-buffered pairs).
+Bank ids are in the **microcode space and unified across every unit** (DMA,
+`COMPUTE_TILE`, and the vector pipe's `dst`/`src`): 0=W0, 1=W1, 2=A0, 3=A1,
+4=C0, 5=C1 (double-buffered pairs).
 `vec_op` (4 bits): 0=ScaleShift(out8), 1=SiLU, 2=RmsNorm, 3=Softmax,
-4=Transpose, 5=SwiGLU; `shift` (4 bits) parameterizes ScaleShift/Softmax.
+4=Transpose, 5=SwiGLU, 6=Extend; `shift` (4 bits) parameterizes
+ScaleShift/Softmax.
 For `VEC_POST`, `m_off`/`n_off` carry the region shape (m, n).
-SwiGLU reads banks `dst` (gate, Int16 domain) and `src` (up, Int8 domain).
+SwiGLU reads banks `dst` (gate, Int16 domain) and `src` (up, Int8 domain);
+Extend reads the `src` bank (Int8 domain) and writes the `dst` bank (Int32
+C domain).
 
 The compiler emits uops; `k4npu-arch`'s uop sequencer consumes the same words.
 
@@ -324,7 +331,12 @@ One `.sv` file per module, written to an output dir (or string). Conventions:
   checked at build time.
 - Header comment per file: generator version, module, port table, DAG node map.
 - Emitted RTL must pass `verilator --lint-only -Wall --sv` (explicit widths,
-  no latches, registered outputs, no unused internal signals).
+  no latches, registered outputs, no unused internal signals). A driven net
+  whose bits are only partially or entirely unread (wide arithmetic
+  intermediates whose low bits the design never consumes, `reconnect`
+  placeholder constants, structurally wide interface fields) gets a targeted
+  `/* verilator lint_off UNUSEDSIGNAL|UNUSEDPARAM */` around its declaration —
+  the emitter computes the exact union of referenced bit ranges per net.
 
 ### 3.4 Backend B — `CycleSim`
 
@@ -440,12 +452,19 @@ in:  dma_rdata[dma_bus_bits-1:0]      # 1-cycle read latency
     (`m_off=k_t`, `n_off=cols`).
   - **Store** (C): one beat per C row; `chm = cols*32 / dma_bus_bits` 32-bit
     words per beat are streamed out over `chm` chunks per row.
+  - **Store** (A): mirrors the C store, with `chm_a = ceil(rows*8 /
+    dma_bus_bits)` beats per row; each row writes the **full `pe_rows`-byte
+    bank row** (the uop `n_off`/columns are ignored, as for C stores). In
+    ext, row `r` lands at `ext_addr + r * chm_a * dma_bus_bits/8` — the row
+    bytes occupy the first `pe_rows` bytes of the slot, zero-padded to the
+    beat width.
 
 ### 4.3 Vector post pipe
 
 `vector_lanes` lanes of 32-bit data, fed from C-bank slice reads (one region
 row = `n` values per cycle, chunked by `lanes`). Ops per `ir::fp` semantics,
-one op per uop (`ScaleShift`/`SiLU`/`RmsNorm`/`Softmax`/`Transpose`/`SwiGLU`):
+one op per uop (`ScaleShift`/`SiLU`/`RmsNorm`/`Softmax`/`Transpose`/`SwiGLU`/
+`Extend`):
 
 - **LUTs**: a 12-bit **EXP ROM** (natural-exponential table for `Softmax`,
   indexed by the reduced exponent/mantissa) and a 16-bit **SILU ROM**. Both are
@@ -454,8 +473,9 @@ one op per uop (`ScaleShift`/`SiLU`/`RmsNorm`/`Softmax`/`Transpose`/`SwiGLU`):
   run as their own pipe states (`ISQ`, `DIV`); the golden mirrors them exactly.
 - `RmsNorm` (2 passes: SS-accumulate → scale) and `Softmax` (3 passes: max →
   exp/sum → normalize) read the **32-bit** C region; `Transpose` (m×n → n×m,
-  one output write per cycle) and `SwiGLU` (reads gate + up bank, one pass)
-  are single-pass.
+  one output write per cycle), `SwiGLU` (reads gate + up bank, one pass), and
+  `Extend` (reads the `src` A-bank byte, writes the `dst` C-bank word, no
+  math) are single-pass.
 
 **Tile-fit rules enforced by the compiler (doc §5.2):** `RmsNorm` needs
 `n < 2^10` (accumulator width); an A-bank destination is capped at `n <= rows`;
@@ -463,7 +483,8 @@ one op per uop (`ScaleShift`/`SiLU`/`RmsNorm`/`Softmax`/`Transpose`/`SwiGLU`):
 elementwise ops.
 
 **Cycle counts (DSE + sim agree):**
-`ScaleShift/SiLU/SwiGLU: ceil(n/lanes) * m`; `RmsNorm: 2*ceil(n/lanes)*m + m*32`;
+`ScaleShift/SiLU/SwiGLU/Extend: ceil(n/lanes) * m`;
+`RmsNorm: 2*ceil(n/lanes)*m + m*32`;
 `Softmax: 3*ceil(n/lanes)*m + m*(33+32)`; `Transpose: m*n`.
 
 ### 4.4 Uop sequencer

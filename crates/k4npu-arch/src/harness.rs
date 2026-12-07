@@ -16,9 +16,31 @@ use anyhow::{anyhow, ensure, Result};
 use k4npu_hdl::sim::CycleSim;
 use k4npu_hdl::word::Word;
 use k4npu_ir::microcode::{MicroOp, UOP_BITS};
-use k4npu_ir::HwConfig;
+use k4npu_ir::{HwConfig, Precision};
 
 use crate::top::{build_npu, TOP};
+
+/// The fast test config (8x8 Int8, 32/32/16 KiB, 128-bit bus, 8 lanes,
+/// 16-deep FIFO, one spare column and SRAM row). Shared by the unit tests,
+/// the e2e tests, and the full-NPU RTL lint gate.
+pub fn test_cfg() -> HwConfig {
+    HwConfig {
+        model: "e2e-test".into(),
+        tech: "t".into(),
+        pe_rows: 8,
+        pe_cols: 8,
+        precision: Precision::Int8,
+        weight_sram_kb: 32,
+        act_sram_kb: 32,
+        acc_sram_kb: 16,
+        dma_bus_bits: 128,
+        vector_lanes: 8,
+        fifo_depth: 16,
+        spare_pe_cols: 1,
+        spare_sram_rows: 1,
+        dse: Default::default(),
+    }
+}
 
 /// Counters sampled when the program halts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

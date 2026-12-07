@@ -67,6 +67,9 @@ pub enum VecKind {
     Softmax = 3,
     Transpose = 4,
     SwiGLU = 5,
+    /// Sign-extend an A-bank region (Int8) into a C-bank region (Int32).
+    /// Pure data movement (no math); `src` is the A bank, `dst` the C bank.
+    Extend = 6,
 }
 
 impl VecKind {
@@ -78,6 +81,7 @@ impl VecKind {
             3 => Ok(VecKind::Softmax),
             4 => Ok(VecKind::Transpose),
             5 => Ok(VecKind::SwiGLU),
+            6 => Ok(VecKind::Extend),
             other => bail!("invalid vec op {other}"),
         }
     }
@@ -355,6 +359,7 @@ mod tests {
             MicroOp::vec_post(BANK_C0, BANK_C1, VecKind::SwiGLU, 0, 32, 128),
             MicroOp::vec_post(BANK_C0, BANK_C0, VecKind::Softmax, 14, 32, 64),
             MicroOp::vec_post(BANK_A0, BANK_A0, VecKind::ScaleShift, 13, 32, 64),
+            MicroOp::vec_post(BANK_C1, BANK_A0, VecKind::Extend, 0, 32, 8),
             MicroOp::self_test(),
             MicroOp::harvest(),
             MicroOp::nop(),

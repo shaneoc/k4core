@@ -130,7 +130,6 @@ pub fn build_seq(ctx: &mut Context, uop_count: u32) -> Result<()> {
     let d_op = slc(&mut b, "d_op", &uop_q, 0, 8)?;
     let d_dst = slc(&mut b, "d_dst", &uop_q, 8, 16)?;
     let d_src = slc(&mut b, "d_src", &uop_q, 16, 24)?;
-    let d_flags = slc(&mut b, "d_flags", &uop_q, 24, 32)?;
     let d_kt = slc(&mut b, "d_kt", &uop_q, 32, 48)?;
     let d_moff = slc(&mut b, "d_moff", &uop_q, 64, 80)?;
     let d_noff = slc(&mut b, "d_noff", &uop_q, 80, 96)?;
@@ -250,7 +249,8 @@ pub fn build_seq(ctx: &mut Context, uop_count: u32) -> Result<()> {
     let st_go_q = b.reg("st_go_q", &st_launch, Word::from_u64(0, 1), None)?;
 
     // ---- latched uop fields (captured on the launch decision) ----
-    let d_zero = bit(&mut b, "d_zero", &d_flags, 0)?;
+    // Only the zero-acc flag (uop bit 24) is consumed; extract it directly.
+    let d_zero = bit(&mut b, "d_zero", &uop_q, 24)?;
     let d_bank = bit(&mut b, "d_bank", &d_dst, 0)?;
     let d_dst3 = slc(&mut b, "d_dst3", &d_dst, 0, 3)?;
     let d_src3 = slc(&mut b, "d_src3", &d_src, 0, 3)?;

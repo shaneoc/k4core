@@ -4,29 +4,12 @@
 
 use k4npu_hdl::word::Word;
 use k4npu_ir::microcode::{MicroOp, BANK_A0, BANK_C0, BANK_W0};
-use k4npu_ir::{HwConfig, Precision};
+use k4npu_ir::HwConfig;
 
 use crate::harness::Harness;
 
 /// The fast test config (8x8 Int8, 32/32/16 KiB, 128-bit bus).
-pub fn test_cfg() -> HwConfig {
-    HwConfig {
-        model: "e2e-test".into(),
-        tech: "t".into(),
-        pe_rows: 8,
-        pe_cols: 8,
-        precision: Precision::Int8,
-        weight_sram_kb: 32,
-        act_sram_kb: 32,
-        acc_sram_kb: 16,
-        dma_bus_bits: 128,
-        vector_lanes: 8,
-        fifo_depth: 16,
-        spare_pe_cols: 1,
-        spare_sram_rows: 1,
-        dse: Default::default(),
-    }
-}
+pub use crate::harness::test_cfg;
 
 /// Same geometry as [`test_cfg`] but with 1 KiB scratchpads: the MBIST
 /// sweep (4 x max slice depth) stays short, so the self-test/harvest

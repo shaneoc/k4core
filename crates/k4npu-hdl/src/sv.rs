@@ -19,7 +19,7 @@ use crate::ir::{
 };
 use crate::word::Word;
 use anyhow::{bail, Result};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -182,10 +182,24 @@ pub fn emit_module_sv(ctx: &Context, name: &str) -> Result<String> {
     let mut s = String::new();
     push_header(&mut s, m);
 
+    // Input ports that are not read in full get a targeted lint_off (the
+    // external interface may legitimately be wider than the module's use,
+    // e.g. a 32-bit boot address against a small ROM).
     let ports: Vec<String> = m
         .input_ports()
         .iter()
-        .map(|p| format!("  input{} {}", range(p.width), p.name))
+        .enumerate()
+        .map(|(i, p)| {
+            let decl = format!("  input{} {}", range(p.width), p.name);
+            match port_usedness(&used, i as u32, p.width) {
+                Usedness::Full => decl,
+                Usedness::Partial | Usedness::Unused => {
+                    format!(
+                        "  /* verilator lint_off UNUSEDSIGNAL */\n{decl}\n  /* verilator lint_on UNUSEDSIGNAL */"
+                    )
+                }
+            }
+        })
         .chain(
             m.output_ports()
                 .iter()
@@ -324,30 +338,125 @@ fn expr(ctx: &Context, m: &Module, src: &Src) -> String {
     }
 }
 
-/// Every `(node_id, sig)` pair referenced anywhere in the module (op inputs,
-/// register inputs/enables, instance conns, primitive wires, output drivers).
-/// Used to know which instance/primitive output nets are actually read.
-fn collect_used(m: &Module) -> BTreeSet<(u32, u32)> {
-    let mut used = BTreeSet::new();
-    let mut add = |src: &Src| {
-        if let Src::Node { id, sig, .. } = src {
-            used.insert((*id, *sig));
+/// How much of a driven net the module actually reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Usedness {
+    /// Every bit is read — no annotation needed.
+    Full,
+    /// Some (but not all) bits are read.
+    Partial,
+    /// No bit is read.
+    Unused,
+}
+
+/// Bit-usage of every referenced signal in the module: the union of the
+/// `[lo, hi)` ranges referenced for each node signal and each input port
+/// (op inputs, register inputs/enables, instance conns, primitive wires,
+/// ROM indices, output drivers). Stored as merged, disjoint intervals —
+/// the bounding box is not enough, since a signal read as e.g.
+/// `[0,48)∪[64,120)∪[160,192)` has gaps even though its box is `[0,192)`.
+/// `-Wall` turns an unread (or partially unread) driven net into an
+/// `UNUSEDSIGNAL`/`UNUSEDPARAM` error, so declarations that are not fully
+/// read get a targeted lint_off.
+struct UsedBits {
+    /// `(node_id, sig) -> merged referenced bit intervals.
+    nodes: BTreeMap<(u32, u32), Vec<(u32, u32)>>,
+    /// `input port id -> merged referenced bit intervals.
+    ports: BTreeMap<u32, Vec<(u32, u32)>>,
+}
+
+/// Insert `[lo, hi)` into a merged interval list, coalescing overlaps.
+fn merge_interval(intervals: &mut Vec<(u32, u32)>, lo: u32, hi: u32) {
+    if lo >= hi {
+        return;
+    }
+    intervals.push((lo, hi));
+    intervals.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(intervals.len());
+    for (l, h) in intervals.drain(..) {
+        if let Some(last) = merged.last_mut() {
+            if l <= last.1 {
+                if h > last.1 {
+                    last.1 = h;
+                }
+                continue;
+            }
         }
-    };
+        merged.push((l, h));
+    }
+    *intervals = merged;
+}
+
+/// Do the merged intervals cover every bit of `[0, width)` with no gaps?
+fn covers_all(intervals: &[(u32, u32)], width: u32) -> bool {
+    let mut cur = 0u32;
+    for &(l, h) in intervals {
+        if l > cur {
+            return false; // gap
+        }
+        if h > cur {
+            cur = h;
+        }
+    }
+    cur >= width
+}
+
+/// Merge one `Src` reference's `[lo, hi)` range into the usage maps.
+fn record_used(
+    nodes: &mut BTreeMap<(u32, u32), Vec<(u32, u32)>>,
+    ports: &mut BTreeMap<u32, Vec<(u32, u32)>>,
+    src: &Src,
+) {
+    match src {
+        Src::Node { id, sig, lo, hi } => {
+            let e = nodes.entry((*id, *sig)).or_default();
+            merge_interval(e, *lo, *hi);
+        }
+        Src::Port { id, lo, hi } => {
+            let e = ports.entry(*id).or_default();
+            merge_interval(e, *lo, *hi);
+        }
+    }
+}
+
+fn collect_used(m: &Module) -> UsedBits {
+    let mut nodes: BTreeMap<(u32, u32), Vec<(u32, u32)>> = BTreeMap::new();
+    let mut ports: BTreeMap<u32, Vec<(u32, u32)>> = BTreeMap::new();
     for n in &m.nodes {
         match n {
-            Node::Op { inputs, .. } => {
-                for i in inputs {
-                    add(i);
+            Node::Op { op, inputs, .. } => {
+                if let Op::BitSlice { lo, hi } = op {
+                    // The slice op references its input only over `[lo, hi)`,
+                    // even though the input Src carries the full width.
+                    if let Src::Node { id, sig, .. } = inputs[0] {
+                        record_used(
+                            &mut nodes,
+                            &mut ports,
+                            &Src::Node {
+                                id,
+                                sig,
+                                lo: *lo,
+                                hi: *hi,
+                            },
+                        );
+                    }
+                } else {
+                    for i in inputs {
+                        record_used(&mut nodes, &mut ports, i);
+                    }
                 }
             }
             Node::Reg { input, enable, .. } => {
-                add(input);
+                record_used(&mut nodes, &mut ports, input);
                 if let Some(e) = enable {
-                    add(e);
+                    record_used(&mut nodes, &mut ports, e);
                 }
             }
-            Node::Instance { conns, .. } => conns.iter().for_each(|(_, s)| add(s)),
+            Node::Instance { conns, .. } => {
+                for (_, s) in conns {
+                    record_used(&mut nodes, &mut ports, s);
+                }
+            }
             Node::Sram1Rw { wires, .. } => [
                 &wires.wen,
                 &wires.waddr,
@@ -361,47 +470,75 @@ fn collect_used(m: &Module) -> BTreeSet<(u32, u32)> {
                 &wires.mbist_raddr,
             ]
             .iter()
-            .for_each(|s| add(s)),
+            .for_each(|s| record_used(&mut nodes, &mut ports, s)),
             Node::StreamFifo { wires, .. } => [&wires.in_valid, &wires.in_data, &wires.out_ready]
                 .iter()
-                .for_each(|s| add(s)),
-            Node::Rom { index, .. } => add(index),
+                .for_each(|s| record_used(&mut nodes, &mut ports, s)),
+            Node::Rom { index, .. } => record_used(&mut nodes, &mut ports, index),
             Node::Const { .. } => {}
         }
     }
     for d in m.out_driver_vec() {
-        add(d);
+        record_used(&mut nodes, &mut ports, d);
     }
-    used
+    UsedBits { nodes, ports }
 }
 
-/// Declare an instance output net. `-Wall` turns an unused-but-driven net
-/// into an `UNUSEDSIGNAL` error, so unread nets get a targeted lint_off.
-fn emit_out_wire(s: &mut String, name: &str, width: u32, used: bool) {
-    if used {
-        s.push_str(&format!("  logic{} {};\n", range(width), name));
-    } else {
-        s.push_str("  /* verilator lint_off UNUSEDSIGNAL */\n");
-        s.push_str(&format!("  logic{} {};\n", range(width), name));
-        s.push_str("  /* verilator lint_on UNUSEDSIGNAL */\n");
+fn node_usedness(ub: &UsedBits, id: u32, sig: u32, width: u32) -> Usedness {
+    match ub.nodes.get(&(id, sig)) {
+        None => Usedness::Unused,
+        Some(ivs) if covers_all(ivs, width) => Usedness::Full,
+        Some(_) => Usedness::Partial,
     }
 }
 
-fn emit_node(
-    ctx: &Context,
-    m: &Module,
-    nid: u32,
-    used: &BTreeSet<(u32, u32)>,
-    s: &mut String,
-) -> Result<()> {
+fn port_usedness(ub: &UsedBits, id: u32, width: u32) -> Usedness {
+    match ub.ports.get(&id) {
+        None => Usedness::Unused,
+        Some(ivs) if covers_all(ivs, width) => Usedness::Full,
+        Some(_) => Usedness::Partial,
+    }
+}
+
+/// Declare a driven net (instance/primitive output wire, op/reg/rom net,
+/// input port). When (part of) the net is not read, wrap the declaration in
+/// a targeted `lint_off UNUSEDSIGNAL`: arithmetic results legitimately
+/// expose bits the design never uses (e.g. the low half of a wide product),
+/// and widening them would change the arithmetic.
+fn emit_out_wire(s: &mut String, name: &str, width: u32, u: Usedness) {
+    match u {
+        Usedness::Full => {
+            s.push_str(&format!("  logic{} {};\n", range(width), name));
+        }
+        Usedness::Partial | Usedness::Unused => {
+            s.push_str("  /* verilator lint_off UNUSEDSIGNAL */\n");
+            s.push_str(&format!("  logic{} {};\n", range(width), name));
+            s.push_str("  /* verilator lint_on UNUSEDSIGNAL */\n");
+        }
+    }
+}
+
+fn emit_node(ctx: &Context, m: &Module, nid: u32, used: &UsedBits, s: &mut String) -> Result<()> {
     match m.node(nid) {
         Node::Const { name, value, .. } => {
-            s.push_str(&format!(
+            // `reconnect`-patched placeholders and other dead constants are
+            // still in the netlist; an unread localparam is a -Wall error.
+            let decl = format!(
                 "  localparam {}{} = {};\n",
                 range(value.width()),
                 name,
                 lit(value)
-            ));
+            );
+            match node_usedness(used, nid, SIG_OUT, value.width()) {
+                Usedness::Full => {
+                    s.push_str(&decl);
+                }
+                Usedness::Partial | Usedness::Unused => {
+                    s.push_str("  /* verilator lint_off UNUSEDPARAM */\n");
+                    s.push_str(&decl);
+                    s.push_str("  /* verilator lint_on UNUSEDPARAM */\n");
+                }
+            }
         }
         Node::Op {
             name,
@@ -409,7 +546,7 @@ fn emit_node(
             width,
             inputs,
         } => {
-            s.push_str(&format!("  logic{} {};\n", range(*width), name));
+            emit_out_wire(s, name, *width, node_usedness(used, nid, SIG_OUT, *width));
             let e = expr_for_op(ctx, m, op, *width, inputs);
             s.push_str(&format!("  assign {name} = {e};\n"));
         }
@@ -429,7 +566,7 @@ fn emit_node(
                 data.len() - 1,
                 entries.join(", ")
             ));
-            s.push_str(&format!("  logic{} {};\n", range(*width), name));
+            emit_out_wire(s, name, *width, node_usedness(used, nid, SIG_OUT, *width));
             s.push_str(&format!("  assign {name} = {name}_mem[{idx}];\n"));
         }
         Node::Reg {
@@ -439,7 +576,7 @@ fn emit_node(
             reset,
             enable,
         } => {
-            s.push_str(&format!("  logic{} {};\n", range(*width), name));
+            emit_out_wire(s, name, *width, node_usedness(used, nid, SIG_OUT, *width));
             let d = expr(ctx, m, input);
             s.push_str("  always_ff @(posedge clk or negedge rst_n) begin\n");
             s.push_str(&format!("    if (!rst_n) {name} <= {};\n", lit(reset)));
@@ -466,20 +603,20 @@ fn emit_node(
                 format!("{name}_mbist_rdata"),
                 format!("{name}_mbist_rvalid"),
             );
-            emit_out_wire(s, &rdata_n, *cols, used.contains(&(nid, SIG_OUT)));
+            emit_out_wire(s, &rdata_n, *cols, node_usedness(used, nid, SIG_OUT, *cols));
             emit_out_wire(
                 s,
                 &rdata_c_n,
                 *cols,
-                used.contains(&(nid, SIG_SRAM_RDATA_COMB)),
+                node_usedness(used, nid, SIG_SRAM_RDATA_COMB, *cols),
             );
             emit_out_wire(
                 s,
                 &mb_rdata_n,
                 *cols,
-                used.contains(&(nid, SIG_SRAM_MBIST_RDATA)),
+                node_usedness(used, nid, SIG_SRAM_MBIST_RDATA, *cols),
             );
-            emit_out_wire(s, &mb_rvalid_n, 1, false);
+            emit_out_wire(s, &mb_rvalid_n, 1, Usedness::Unused);
             s.push_str(&format!(
                 "  k4npu_sram_1rw #(.ROWS({rows}), .COLS({cols})) {name} (\n"
             ));
@@ -518,18 +655,23 @@ fn emit_node(
                 format!("{name}_out_valid"),
                 format!("{name}_out_data"),
             );
-            emit_out_wire(s, &in_ready_n, 1, used.contains(&(nid, SIG_FIFO_IN_READY)));
+            emit_out_wire(
+                s,
+                &in_ready_n,
+                1,
+                node_usedness(used, nid, SIG_FIFO_IN_READY, 1),
+            );
             emit_out_wire(
                 s,
                 &out_valid_n,
                 1,
-                used.contains(&(nid, SIG_FIFO_OUT_VALID)),
+                node_usedness(used, nid, SIG_FIFO_OUT_VALID, 1),
             );
             emit_out_wire(
                 s,
                 &out_data_n,
                 *width,
-                used.contains(&(nid, SIG_FIFO_OUT_DATA)),
+                node_usedness(used, nid, SIG_FIFO_OUT_DATA, *width),
             );
             s.push_str(&format!(
                 "  k4npu_stream_fifo #(.DEPTH({depth}), .WIDTH({width})) {name} (\n"
@@ -556,13 +698,13 @@ fn emit_node(
             let Some(cm) = ctx.get(child) else {
                 bail!("module `{}`: unknown child module `{child}`", m.name);
             };
-            let mut outs: Vec<(String, String, u32, bool)> = Vec::new();
+            let mut outs: Vec<(String, String, u32, Usedness)> = Vec::new();
             for (i, p) in cm.outputs.iter().enumerate() {
                 outs.push((
                     p.name.clone(),
                     format!("{name}_{}", p.name),
                     p.width,
-                    used.contains(&(nid, i as u32)),
+                    node_usedness(used, nid, i as u32, p.width),
                 ));
             }
             for (_, wire, w, is_used) in &outs {
@@ -622,12 +764,23 @@ fn expr_for_op(ctx: &Context, m: &Module, op: &Op, out_width: u32, inputs: &[Src
             format!("{{{}, {}}}", full, a(0))
         }
         Op::ZeroExt { from } => {
+            // Double braces: `{N{1'b0}, x}` is the classic SV brace
+            // ambiguity (parses as N copies of `{1'b0, x}`); `{{N{1'b0}}, x}`
+            // is unambiguous.
             let pad = out_width - from;
-            format!("{{{}{{1'b0}}, {}}}", pad, a(0))
+            let rep = format!("{}{{1'b0}}", pad);
+            let full = format!("{{{}}}", rep);
+            format!("{{{}, {}}}", full, a(0))
         }
         Op::BitSlice { lo, hi } => {
-            let (base, _full, slo) = base_of(ctx, m, &inputs[0]);
-            format!("{base}[{}:{}]", slo + hi - 1, slo + lo)
+            let (base, full, slo) = base_of(ctx, m, &inputs[0]);
+            if *lo == 0 && *hi == full {
+                // Full-width select: a `[0:0]` part-select on a 1-bit
+                // scalar is illegal SystemVerilog.
+                base
+            } else {
+                format!("{base}[{}:{}]", slo + hi - 1, slo + lo)
+            }
         }
         Op::Neg => format!("(-({a}))", a = a(0)),
         Op::Abs => format!("($signed({a}) < 0) ? (-({a})) : ({a})", a = a(0)),
@@ -779,6 +932,11 @@ mod tests {
             let o = b.output("o", 8).expect("o");
             let r = b.reg("r", &mx, Word::from_u64(0, 8), None).expect("r");
             b.drive_output(o, &r).expect("o");
+            // zero-extension must render with the unambiguous double braces
+            let ze = b.zero_ext("ze", &a, 16).expect("ze");
+            let o2 = b.output("o2", 16).expect("o2");
+            let r2 = b.reg("r2", &ze, Word::from_u64(0, 16), None).expect("r2");
+            b.drive_output(o2, &r2).expect("o2");
             let _ = s;
         }
         let sv = emit_all_sv(&ctx).expect("emit");
@@ -786,6 +944,7 @@ mod tests {
         assert!(sv.contains("(-("), "neg");
         assert!(sv.contains("$signed(a) < 0"), "abs signed compare");
         assert!(sv.contains("? ("), "mux");
+        assert!(sv.contains("{{8{1'b0}}, a}"), "zero-ext double braces");
     }
 
     #[test]

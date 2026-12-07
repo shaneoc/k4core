@@ -462,7 +462,15 @@ pub fn build_selftest(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
 
     // ---- harvest: col_map (first-free-spare) + col_inv ----
     let none_c = b.const_("none_c", Word::from_u64(u64::from(pcols), cbw))?;
-    let mut used: Src = z_pcols; // "spare assigned" vector (pcols bits)
+    // "Spare assigned" vector: only the pcols-cols spare bits are tracked —
+    // the low `cols` bits are constant 0 (logical columns never map to
+    // spares) and are never read.
+    let ns = pcols - cols;
+    let mut used: Src = if ns > 0 {
+        b.const_("z_hus", Word::from_u64(0, ns))?
+    } else {
+        z_pcols
+    };
     let mut map_vals: Vec<Src> = Vec::with_capacity(cols as usize);
     for j in 0..cols {
         let used_cur = used;
@@ -472,7 +480,7 @@ pub fn build_selftest(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
         let mut asu = one1;
         let mut ff_phys = none_c;
         for (idx, phys) in (cols..pcols).enumerate() {
-            let uk = bit(&mut b, &format!("hus{j}_{phys}"), &used_cur, phys)?;
+            let uk = bit(&mut b, &format!("hus{j}_{phys}"), &used_cur, phys - cols)?;
             no_free = b.or_(&format!("hnf{j}_{phys}"), &no_free, &uk)?;
             let nuk = b.not_(&format!("hnuk{j}_{phys}"), &uk)?;
             let ffk = b.and_(&format!("hffk{j}_{phys}"), &nuk, &asu)?;
@@ -490,10 +498,10 @@ pub fn build_selftest(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
         // used_next = used | (defective & spare_found ? onehot(ff_phys) : 0)
         let snf = b.not_(&format!("hsnf{j}"), &no_free)?;
         let sel = b.and_(&format!("hsel{j}"), &dj, &snf)?;
-        let mut next_bits: Vec<Src> = Vec::with_capacity(pcols as usize);
-        for phys in 0..pcols {
-            if phys >= cols {
-                let uk = bit(&mut b, &format!("hun{j}_{phys}"), &used_cur, phys)?;
+        if ns > 0 {
+            let mut next_bits: Vec<Src> = Vec::with_capacity(ns as usize);
+            for phys in cols..pcols {
+                let uk = bit(&mut b, &format!("hun{j}_{phys}"), &used_cur, phys - cols)?;
                 let phys_c = b.const_(
                     &format!("hphc{j}_{phys}"),
                     Word::from_u64(u64::from(phys), cbw),
@@ -501,11 +509,9 @@ pub fn build_selftest(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
                 let eqp = b.eq(&format!("heq{j}_{phys}"), &ff_phys, &phys_c)?;
                 let set = b.and_(&format!("hset{j}_{phys}"), &sel, &eqp)?;
                 next_bits.push(b.or_(&format!("hbit{j}_{phys}"), &uk, &set)?);
-            } else {
-                next_bits.push(z1);
             }
+            used = concat(&mut b, &format!("hused{j}"), &next_bits, 1)?;
         }
-        used = concat(&mut b, &format!("hused{j}"), &next_bits, 1)?;
     }
 
     // col_inv[jp] = the logical j mapped to jp, else NONE.
