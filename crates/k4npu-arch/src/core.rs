@@ -1,0 +1,2426 @@
+//! `npu_core`: the SRAM banks, the systolic array, the vector post pipe and
+//! the DMA engine, in one module.
+//!
+//! One module because the *combinational* SRAM reads must share their read
+//! ports with their consumers: the systolic feed (A/W banks), the vector
+//! pipe's row read (C bank) and the DMA C-store read (C bank) are all
+//! zero-latency `rdata_comb` — and comb signals cannot cross registered
+//! module boundaries (emitter rule: module outputs need registered drivers).
+//!
+//! Bank geometry (doc §4.1/§4.2, `HwConfig`):
+//! - A bank: `pe_rows` slices, **transposed** Int8 storage — region element
+//!   `(i, j)` lives in A slice `j`, row `i` (a region row is one address
+//!   across all slices; the DMA A load and the vector pipe both use it).
+//!   Double buffered (A0 = bank 2, A1 = bank 3).
+//! - W bank: `phys_cols` slices, slice `jp` = B column `jp` (depth
+//!   `w_slice_depth`, `weight_bits`). Double buffered (W0 = bank 0, W1 = bank 1).
+//! - C bank: `pe_cols` slices, slice `j` = C column `j` (depth
+//!   `c_slice_depth`, Int32). Double buffered (C0 = bank 4, C1 = bank 5).
+//!
+//! All bank addresses are **region-local** (a tile/region sits at bank
+//! address (0, 0)); the uop `*_off` fields address off-chip space only.
+//!
+//! The compute tile's bank pair is selected by the 1-bit `arr_bank`
+//! (`{A{b}, W{b}, C{b}}`), which is what the sequencer's per-bank busy
+//! tracking uses for double-buffered overlap. The harvest `colinv` table
+//! (physical column -> logical column, `pe_cols` = "none") selects, per
+//! physical column, which W slice it streams (B feed) and which C slice its
+//! drained acc lands in (drain).
+
+use anyhow::{ensure, Result};
+use k4npu_hdl::build::{addr_bits, ModuleBuilder, RegHandle};
+use k4npu_hdl::word::Word;
+use k4npu_hdl::{Context, FifoWires, InstanceHandle, SramHandle, SramWires, Src};
+use k4npu_ir::{fp, HwConfig};
+
+use crate::pe::{build_pe, pe_module_name};
+use crate::util::{
+    clamp_signed, concat, max_s_tree, merge_byte_at, onehot, popcount_add, sel_mux, slc, sum_tree,
+};
+
+pub const CORE: &str = "npu_core";
+
+/// Widen `n` to `bits` (zero-extend) or narrow it (slice) to `bits`.
+fn addr_w(b: &mut ModuleBuilder, base: &str, n: &Src, bits: u32) -> Result<Src> {
+    match n.width() {
+        w if w == bits => Ok(*n),
+        w if w < bits => b.zero_ext(base, n, bits),
+        _ => b.slice(base, n, 0, bits),
+    }
+}
+
+/// Build the `npu_core` module for `cfg` into `ctx`.
+pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
+    let rows = cfg.pe_rows;
+    let cols = cfg.pe_cols;
+    let pcols = cfg.phys_cols();
+    let wbits = cfg.precision.weight_bits();
+    let a_depth = cfg.a_slice_depth();
+    let w_depth = cfg.w_slice_depth();
+    let c_depth = cfg.c_slice_depth();
+    let ab_a = addr_bits(a_depth);
+    let ab_w = addr_bits(w_depth);
+    let ab_c = addr_bits(c_depth);
+    let ab_max = ab_a.max(ab_w).max(ab_c);
+    // pcols+1: col_inv values are 0..=pcols (pcols = NONE, "no logical
+    // column fed this physical column").
+    let cbw = addr_bits(pcols + 1);
+    let bus = cfg.dma_bus_bits;
+    let lanes = cfg.vector_lanes;
+    let fifo_depth = cfg.fifo_depth;
+    let bbytes = bus / 8; // bytes per offchip beat
+    let chm = (cols * 32).div_ceil(bus); // offchip chunks per C row
+    let wpc = bus / 32; // 32-bit words per offchip chunk
+    ensure!(
+        (lanes & (lanes - 1)) == 0 && lanes >= 1 && lanes <= cols,
+        "vector_lanes must be a power of two in 1..={cols}, got {lanes}"
+    );
+    ensure!(
+        u64::from(fifo_depth) >= u64::from(rows),
+        "fifo_depth {fifo_depth} must be >= pe_rows {rows} (drain peak occupancy)"
+    );
+    ensure!(
+        u64::from(c_depth) >= u64::from(rows),
+        "c_slice_depth {c_depth} must be >= pe_rows {rows} (PE self-test drain)"
+    );
+
+    build_pe(ctx, cfg.precision)?;
+    let pe_name = pe_module_name(cfg.precision);
+
+    let mut b = ctx.build(CORE);
+    let clk = b.input("clk", 1)?;
+    let rst_n = b.input("rst_n", 1)?;
+
+    // ---- unit control (driven by the sequencer) ----
+    let arr_go = b.input("arr_go", 1)?;
+    let arr_kt = b.input("arr_kt", 16)?;
+    let arr_mt = b.input("arr_mt", 8)?;
+    let arr_nt = b.input("arr_nt", 8)?;
+    let arr_zero = b.input("arr_zero", 1)?;
+    let arr_bank = b.input("arr_bank", 1)?;
+    let arr_pe_test = b.input("arr_pe_test", 1)?;
+    let vec_go = b.input("vec_go", 1)?;
+    let vec_op = b.input("vec_op", 4)?;
+    let vec_shift = b.input("vec_shift", 4)?;
+    let vec_m = b.input("vec_m", 16)?;
+    let vec_n = b.input("vec_n", 16)?;
+    let vec_dst = b.input("vec_dst", 3)?;
+    let vec_src = b.input("vec_src", 3)?;
+    let dma_go = b.input("dma_go", 1)?;
+    let dma_op = b.input("dma_op", 1)?; // 0 = load (A/W), 1 = store (C)
+    let dma_bank = b.input("dma_bank", 3)?;
+    let dma_ext = b.input("dma_ext", 32)?;
+    let dma_rows = b.input("dma_rows", 16)?;
+    let dma_cols = b.input("dma_cols", 16)?;
+    let dma_rdata = b.input("dma_rdata", bus)?;
+
+    // ---- self-test / harvest interfaces ----
+    let colinv = b.input("colinv", pcols * cbw)?;
+    let defect_inj = b.input("defect_inj", rows * pcols)?;
+    let mb_en_a = b.input("mb_en_a", 2 * rows)?;
+    let mb_en_w = b.input("mb_en_w", 2 * pcols)?;
+    let mb_en_c = b.input("mb_en_c", 2 * cols)?;
+    let mb_wen = b.input("mb_wen", 1)?;
+    let mb_waddr = b.input("mb_waddr", ab_max)?;
+    let mb_wdata = b.input("mb_wdata", 32)?;
+    let mb_raddr = b.input("mb_raddr", ab_max)?;
+    let c_rd_en = b.input("c_rd_en", 1)?;
+    let c_rd_bank = b.input("c_rd_bank", 1)?;
+    let c_rd_addr = b.input("c_rd_addr", ab_c)?;
+
+    // ---- outputs ----
+    let o_req_valid = b.output("dma_req_valid", 1)?;
+    let o_req_addr = b.output("dma_req_addr", 32)?;
+    let o_req_we = b.output("dma_req_we", 1)?;
+    let o_req_data = b.output("dma_req_data", bus)?;
+    let o_arr_busy = b.output("arr_busy", 1)?;
+    let o_vec_busy = b.output("vec_busy", 1)?;
+    let o_dma_busy = b.output("dma_busy", 1)?;
+    let o_arr_mask = b.output("arr_bank_mask", 6)?;
+    let o_vec_mask = b.output("vec_bank_mask", 6)?;
+    let o_dma_mask = b.output("dma_bank_mask", 6)?;
+    let o_c_rd = b.output("c_rd_data", cols * 32)?;
+    let o_mb_a = b.output("mb_rdata_a", 2 * rows * 8)?;
+    let o_mb_w = b.output("mb_rdata_w", 2 * pcols * wbits)?;
+    let o_mb_c = b.output("mb_rdata_c", 2 * cols * 32)?;
+    let o_macs = b.output("mac_count", 40)?;
+    let o_srams = b.output("sram_count", 40)?;
+
+    let z1 = b.const_("z1", Word::from_u64(0, 1))?;
+    let z8 = b.const_("z8", Word::from_u64(0, 8))?;
+    let z16 = b.const_("z16", Word::from_u64(0, 16))?;
+    let z17 = b.const_("z17", Word::from_u64(0, 17))?;
+    let z32 = b.const_("z32", Word::from_u64(0, 32))?;
+    let one16 = b.const_("one16", Word::from_u64(1, 16))?;
+    let one7 = b.const_("one7", Word::from_u64(1, 7))?;
+    let mask0_6 = b.const_("mask0_6", Word::from_u64(0, 6))?;
+    let bbytes7 = b.const_("bbytes7", Word::from_u64(u64::from(bbytes), 7))?;
+    let z7 = b.const_("z7", Word::from_u64(0, 7))?;
+
+    // =====================================================================
+    // Array FSM: IDLE -> STREAM (T = kt+mt+nt-2 cycles) -> DRAIN (mt+1)
+    // =====================================================================
+    let h_astate = b.reg_new("a_state", Word::from_u64(0, 2), None)?;
+    let h_ac = b.reg_new("a_c", Word::from_u64(0, 17), None)?;
+    let h_ad = b.reg_new("a_d", Word::from_u64(0, 8), None)?;
+    let h_abusy = b.reg_new("a_busy", Word::from_u64(0, 1), None)?;
+
+    let astate0 = h_astate.out();
+    let ac0 = h_ac.out();
+    let ad0 = h_ad.out();
+    let abusy0 = h_abusy.out();
+
+    let st_idle0 = onehot(&mut b, "ast0", &astate0, 0)?;
+    let st_stream0 = onehot(&mut b, "ast0", &astate0, 1)?;
+    let st_drain0 = onehot(&mut b, "ast0", &astate0, 2)?;
+    let arr_launch = b.and_("arr_launch", &st_idle0, &arr_go)?;
+
+    let kt_q = b.reg("a_kt", &arr_kt, Word::from_u64(0, 16), Some(&arr_launch))?;
+    let mt_q = b.reg("a_mt", &arr_mt, Word::from_u64(0, 8), Some(&arr_launch))?;
+    let nt_q = b.reg("a_nt", &arr_nt, Word::from_u64(0, 8), Some(&arr_launch))?;
+    let zero_q = b.reg("a_zero", &arr_zero, Word::from_u64(0, 1), Some(&arr_launch))?;
+    let bank_q = b.reg("a_bank", &arr_bank, Word::from_u64(0, 1), Some(&arr_launch))?;
+    let petest_q = b.reg(
+        "a_pe_test",
+        &arr_pe_test,
+        Word::from_u64(0, 1),
+        Some(&arr_launch),
+    )?;
+
+    // The stream sweeps the FULL physical column width `pcols` (not just the
+    // `n_t` logical output columns), running `kt+mt+pcols-2` cycles. A
+    // harvested spare sits at a physical position >= cols, so its A/B tokens
+    // must propagate the full distance (the last MAC at PE (m_t-1, pcols-1)
+    // lands at c = k_t+m_t+pcols-3). The logical output columns are still
+    // extracted in the drain via colinv. (17-bit; kt is 16-bit, mt 8-bit.)
+    let kt17 = b.zero_ext("kt17", &kt_q, 17)?;
+    let mt17 = b.zero_ext("mt17", &mt_q, 17)?;
+    let nt17 = b.const_("nt_phys17", Word::from_u64(u64::from(pcols), 17))?;
+    let t_add = b.add_u("t_add", &kt17, &mt17)?;
+    let t_add2 = b.add_u("t_add2", &t_add, &nt17)?;
+    let t139 = b.const_("three17", Word::from_u64(3, 17))?;
+    let t_len = b.sub_u("t_len", &t_add2, &t139)?;
+    let t_last = b.eq("t_last", &ac0, &t_len)?;
+    let stream_end = b.and_("stream_end", &st_stream0, &t_last)?;
+
+    let t138 = b.const_("c_one", Word::from_u64(1, 17))?;
+    let c_inc = b.add_u("a_c_inc", &ac0, &t138)?;
+    let c_nxt = b.mux("a_c_nxt", &st_stream0, &c_inc, &z17)?;
+
+    let d_done = b.eq("a_d_done", &ad0, &mt_q)?;
+    let drain_end = b.and_("a_drain_end", &st_drain0, &d_done)?;
+    let t137 = b.const_("a_d_one", Word::from_u64(1, 8))?;
+    let d_inc = b.add_u("a_d_inc", &ad0, &t137)?;
+    let d_nxt = b.mux("a_d_nxt", &st_drain0, &d_inc, &z8)?;
+
+    let t136 = b.const_("s_stream_c", Word::from_u64(1, 2))?;
+    let st_nxt1 = b.mux("ast_n1", &arr_launch, &t136, &astate0)?;
+    let t135 = b.const_("s_drain_c", Word::from_u64(2, 2))?;
+    let st_nxt2 = b.mux("ast_n2", &stream_end, &t135, &st_nxt1)?;
+    let t134 = b.const_("s_idle_c", Word::from_u64(0, 2))?;
+    let st_nxt = b.mux("ast_n3", &drain_end, &t134, &st_nxt2)?;
+
+    let t133 = b.not_("a_not_end", &drain_end)?;
+    let busy_hold = b.and_("a_busy_hold", &abusy0, &t133)?;
+    let busy_nxt = b.or_("a_busy_nxt", &arr_launch, &busy_hold)?;
+
+    let a_state = b.reg_finish(h_astate, &st_nxt)?;
+    let a_c = b.reg_finish(h_ac, &c_nxt)?;
+    let a_d = b.reg_finish(h_ad, &d_nxt)?;
+    let a_busy = b.reg_finish(h_abusy, &busy_nxt)?;
+
+    let st_stream = onehot(&mut b, "astq", &a_state, 1)?;
+    let st_drain = onehot(&mut b, "astq", &a_state, 2)?;
+    let pe_clear = arr_launch;
+    let d_lt_mt = b.lt("d_lt_mt", &a_d, &mt_q)?;
+    let dr_push = b.and_("dr_push", &st_drain, &d_lt_mt)?;
+    let t132 = b.const_("a_d_c0", Word::from_u64(0, 8))?;
+    // The write trails the push by one cycle (pop-before-push) and consumes
+    // the RMW read issued on the push cycle (registered read), so it runs at
+    // a_d = 1..=m_t, one row behind the push (a_d = 0..m_t-1).
+    let d_zero = b.eq("a_d_zero", &a_d, &t132)?;
+    let t131 = b.not_("d_ge1", &d_zero)?;
+    let dr_write = b.and_("dr_write", &st_drain, &t131)?;
+    let t130 = b.const_("d_one2", Word::from_u64(1, 8))?;
+    let dr_wrow = b.sub_u("dr_wrow", &a_d, &t130)?;
+
+    // =====================================================================
+    // Vector post pipe (doc §4.3): per-row ops over the C/A banks
+    // =====================================================================
+    // vec_op: 0 = ScaleShift (C->A), 1 = SiLU (C->C), 2 = RmsNorm (C->C),
+    //         3 = Softmax (C->A), 4 = Transpose (C->C, disjoint banks),
+    //         5 = SwiGLU (gate = C row, up = A row -> A).
+    //
+    // Row latches: v_rowc (cols x 32, C row), v_rowa (rows x 8, A row,
+    // SwiGLU), v_out (cols x 32, output row). The banks' zero-latency
+    // `rdata_comb` ports feed the next state, so the latches are reg_new'd
+    // here and reg_finish'd after the bank loops. The shared 50-bit divider
+    // (W_q bit-serial steps; the dividend is pre-shifted by 50-W_q so the
+    // quotient comes out of the top W_q bits) and the 64-bit restoring
+    // isqrt (fixed 32 steps, mirroring `ir::fp::isqrt` cycle-for-cycle) run
+    // between the row phases.
+    const V_IDLE: u32 = 0;
+    const V_CHUNK: u32 = 1;
+    const V_P1: u32 = 2;
+    const V_P2: u32 = 3;
+    const V_DIV: u32 = 4;
+    const V_ISQ: u32 = 5;
+    const V_P3: u32 = 6;
+    const V_TL: u32 = 7;
+    const V_TE: u32 = 8;
+    const OP_SS: u32 = 0;
+    const OP_SILU: u32 = 1;
+    const OP_RMS: u32 = 2;
+    const OP_SMX: u32 = 3;
+    const OP_TR: u32 = 4;
+    const OP_SWI: u32 = 5;
+
+    let log2l = u64::from(fp::floor_log2(u64::from(lanes)));
+    let ab_rows = addr_bits(rows);
+    let ab_cols = addr_bits(cols);
+
+    let h_vstate = b.reg_new("v_state", Word::from_u64(u64::from(V_IDLE), 4), None)?;
+    let vstate0 = h_vstate.out();
+    let st_vidle = onehot(&mut b, "vst", &vstate0, V_IDLE)?;
+    let vec_launch = b.and_("vec_launch", &st_vidle, &vec_go)?;
+
+    // Shape/control latches (launch edge only)
+    let h_vop = b.reg_new("v_op", Word::from_u64(0, 4), Some(vec_launch))?;
+    let h_vsh = b.reg_new("v_shift", Word::from_u64(0, 4), Some(vec_launch))?;
+    let h_vm = b.reg_new("v_m", Word::from_u64(0, 16), Some(vec_launch))?;
+    let h_vn = b.reg_new("v_n", Word::from_u64(0, 16), Some(vec_launch))?;
+    let h_vdst = b.reg_new("v_dst", Word::from_u64(0, 3), Some(vec_launch))?;
+    let h_vsrc = b.reg_new("v_src", Word::from_u64(0, 3), Some(vec_launch))?;
+    b.reg_finish(h_vop, &vec_op)?;
+    b.reg_finish(h_vsh, &vec_shift)?;
+    b.reg_finish(h_vm, &vec_m)?;
+    b.reg_finish(h_vn, &vec_n)?;
+    b.reg_finish(h_vdst, &vec_dst)?;
+    b.reg_finish(h_vsrc, &vec_src)?;
+    let v_op = h_vop.out();
+    let v_sh = h_vsh.out();
+    let v_m = h_vm.out();
+    let v_n = h_vn.out();
+    let v_dst = h_vdst.out();
+    let v_src = h_vsrc.out();
+
+    let h_vrow = b.reg_new("v_row", Word::from_u64(0, 16), None)?;
+    let h_vch = b.reg_new("v_ch", Word::from_u64(0, 16), None)?;
+    let h_vte = b.reg_new("v_te", Word::from_u64(0, 16), None)?;
+    let h_vss = b.reg_new("v_ss", Word::from_u64(0, 32), None)?; // RmsNorm sum of squares
+    let h_vmx = b.reg_new("v_mx", Word::from_u64(0, 32), None)?; // Softmax row max
+    let h_vse = b.reg_new("v_se", Word::from_u64(0, 32), None)?; // Softmax sum of exps
+    let v_row = h_vrow.out();
+    let v_ch = h_vch.out();
+    let v_te = h_vte.out();
+    let v_ss = h_vss.out();
+    let v_mx = h_vmx.out();
+    let v_se = h_vse.out();
+
+    // Row latches (reg_finish'd after the bank loops)
+    let mut h_vrowc: Vec<RegHandle> = Vec::with_capacity(cols as usize);
+    for s in 0..cols {
+        let t260 = b.reg_new(&format!("v_rc{s}"), Word::from_u64(0, 32), None)?;
+        h_vrowc.push(t260);
+    }
+    let mut h_vrowa: Vec<RegHandle> = Vec::with_capacity(rows as usize);
+    for s in 0..rows {
+        let t259 = b.reg_new(&format!("v_ra{s}"), Word::from_u64(0, 8), None)?;
+        h_vrowa.push(t259);
+    }
+    let mut h_vout: Vec<RegHandle> = Vec::with_capacity(cols as usize);
+    for s in 0..cols {
+        let t258 = b.reg_new(&format!("v_or{s}"), Word::from_u64(0, 32), None)?;
+        h_vout.push(t258);
+    }
+    let vrowc_words: Vec<Src> = h_vrowc.iter().map(|h| h.out()).collect();
+    let vrowa_bytes: Vec<Src> = h_vrowa.iter().map(|h| h.out()).collect();
+    let vout_words: Vec<Src> = h_vout.iter().map(|h| h.out()).collect();
+
+    // Shared divider + isqrt (register state; steps below)
+    let h_dn = b.reg_new("v_dn", Word::from_u64(0, 50), None)?;
+    let h_dd = b.reg_new("v_dd", Word::from_u64(0, 50), None)?;
+    let h_dwq = b.reg_new("v_dwq", Word::from_u64(0, 6), None)?;
+    let h_drem = b.reg_new("v_drem", Word::from_u64(0, 51), None)?;
+    let h_dq = b.reg_new("v_dq", Word::from_u64(0, 50), None)?;
+    let h_dcnt = b.reg_new("v_dcnt", Word::from_u64(0, 6), None)?;
+    let div_n = h_dn.out();
+    let div_d = h_dd.out();
+    let div_wq = h_dwq.out();
+    let div_rem = h_drem.out();
+    let div_q = h_dq.out();
+    let div_cnt = h_dcnt.out();
+    let h_isrem = b.reg_new("v_isrem", Word::from_u64(0, 64), None)?;
+    let h_isres = b.reg_new("v_isres", Word::from_u64(0, 64), None)?;
+    let h_isbit = b.reg_new("v_isbit", Word::from_u64(0, 64), None)?;
+    let h_iscnt = b.reg_new("v_iscnt", Word::from_u64(0, 6), None)?;
+    let isq_rem = h_isrem.out();
+    let isq_res = h_isres.out();
+    let isq_bit = h_isbit.out();
+    let isq_cnt = h_iscnt.out();
+
+    // State / op onehots
+    let st_chunk = onehot(&mut b, "vst", &vstate0, V_CHUNK)?;
+    let st_p1 = onehot(&mut b, "vst", &vstate0, V_P1)?;
+    let st_p2 = onehot(&mut b, "vst", &vstate0, V_P2)?;
+    let st_div = onehot(&mut b, "vst", &vstate0, V_DIV)?;
+    let st_isq = onehot(&mut b, "vst", &vstate0, V_ISQ)?;
+    let st_p3 = onehot(&mut b, "vst", &vstate0, V_P3)?;
+    let st_tl = onehot(&mut b, "vst", &vstate0, V_TL)?;
+    let st_te = onehot(&mut b, "vst", &vstate0, V_TE)?;
+
+    let op_now = b.mux("v_op_now", &vec_launch, &vec_op, &v_op)?;
+    let op_ss_now = onehot(&mut b, "vopsn", &op_now, OP_SS)?;
+    let op_silu_now = onehot(&mut b, "vosln", &op_now, OP_SILU)?;
+    let op_tr_now = onehot(&mut b, "votrn", &op_now, OP_TR)?;
+    let op_swi_now = onehot(&mut b, "voswn", &op_now, OP_SWI)?;
+    let op_ss_q = onehot(&mut b, "vopsq", &v_op, OP_SS)?;
+    let op_silu_q = onehot(&mut b, "voslq", &v_op, OP_SILU)?;
+    let op_rms_q = onehot(&mut b, "vornq", &v_op, OP_RMS)?;
+    let op_smx_q = onehot(&mut b, "vosmq", &v_op, OP_SMX)?;
+    let op_swi_q = onehot(&mut b, "voswq", &v_op, OP_SWI)?;
+
+    let dst_now = b.mux("v_dst_now", &vec_launch, &vec_dst, &v_dst)?;
+    let src_now = b.mux("v_src_now", &vec_launch, &vec_src, &v_src)?;
+    let t256 = onehot(&mut b, "v_d1", &dst_now, 1)?;
+    let t257 = onehot(&mut b, "v_d0", &dst_now, 0)?;
+    let dst_is_a = b.or_("v_dsta", &t257, &t256)?;
+    let t254 = onehot(&mut b, "v_d5", &dst_now, 5)?;
+    let t255 = onehot(&mut b, "v_d4", &dst_now, 4)?;
+    let dst_is_c = b.or_("v_dstc", &t255, &t254)?;
+    let t252 = onehot(&mut b, "v_s5", &src_now, 5)?;
+    let t253 = onehot(&mut b, "v_s4", &src_now, 4)?;
+    let src_is_c = b.or_("v_srcc", &t253, &t252)?;
+    let v_cbb = slc(&mut b, "v_cbb", &dst_now, 0, 1)?;
+    let v_cbb_src = slc(&mut b, "v_cbb_s", &src_now, 0, 1)?;
+
+    // Chunk / row / te counters
+    let z16c = b.const_("v_z16", Word::from_u64(0, 16))?;
+    let c_lcm1 = b.const_("v_lcm1", Word::from_u64(u64::from(lanes) - 1, 16))?;
+    let c_log2l = b.const_("v_log2l", Word::from_u64(log2l, 8))?;
+    let ch_add = b.add_u("v_chadd", &v_n, &c_lcm1)?;
+    let ch_cnt = b.shr("v_chcnt", &ch_add, &c_log2l)?; // CH
+    let t251 = b.sub_u("v_chm1", &ch_cnt, &one16)?;
+    let ch_last = b.eq("v_chlast", &v_ch, &t251)?;
+    let t250 = b.sub_u("v_rwm1", &v_m, &one16)?;
+    let row_last = b.eq("v_rowlast", &v_row, &t250)?;
+    let t249 = b.sub_u("v_tem1", &v_n, &one16)?;
+    let te_last = b.eq("v_telast", &v_te, &t249)?;
+    let rowp1 = b.add_u("v_rowp1", &v_row, &one16)?;
+
+    // Final chunk state per op -> row advance (SiLU completes in CHUNK, like
+    // ScaleShift/SwiGLU)
+    let t267 = b.or_("v_fin_a1b", &op_swi_q, &op_silu_q)?;
+    let t248 = b.or_("v_fin_a1", &op_ss_q, &t267)?;
+    let fin_a = b.and_("v_fin_a", &st_chunk, &t248)?;
+    let fin_rms = b.and_("v_fin_rms", &st_p2, &op_rms_q)?;
+    let fin_smx = b.and_("v_fin_smx", &st_p3, &op_smx_q)?;
+    let t247 = b.or_("v_cf2", &fin_rms, &fin_smx)?;
+    let chunk_fin = b.or_("v_chunkfin", &fin_a, &t247)?;
+    let not_row_last = b.not_("v_notrl", &row_last)?;
+    let t246 = b.and_("v_rb1", &ch_last, &chunk_fin)?;
+    let row_bump = b.and_("v_rowbump", &t246, &not_row_last)?;
+    let t245 = b.and_("v_terb1", &te_last, &st_te)?;
+    let te_row_bump = b.and_("v_terb", &t245, &not_row_last)?;
+    let row_bump_any = b.or_("v_rb_any", &row_bump, &te_row_bump)?;
+    let v_row_n = b.mux("v_row_n", &row_bump_any, &rowp1, &v_row)?;
+    let t243 = b.or_("v_chst3", &st_p2, &st_p3)?;
+    let t244 = b.or_("v_chst2", &st_p1, &t243)?;
+    let ch_states = b.or_("v_chst", &st_chunk, &t244)?;
+    let t241 = b.add_u("v_chinc", &v_ch, &one16)?;
+    let t242 = b.mux("v_ch_n2", &ch_last, &z16c, &t241)?;
+    let v_ch_n = b.mux("v_ch_n", &ch_states, &t242, &v_ch)?;
+    let t239 = b.add_u("v_teinc", &v_te, &one16)?;
+    let t240 = b.mux("v_te_n2", &te_last, &z16c, &t239)?;
+    let v_te_n = b.mux("v_te_n", &st_te, &t240, &v_te)?;
+
+    // ---- shared divider (W_q steps; dividend pre-shifted by 50 - W_q) ----
+    let c40_8 = b.const_("v_c40", Word::from_u64(40, 8))?;
+    let c17_8 = b.const_("v_c17", Word::from_u64(17, 8))?;
+    let c32768_33 = b.const_("v_c232", Word::from_u64(1u64 << 32, 33))?;
+    let t238 = b.zero_ext("v_ne50", &v_n, 50)?;
+    let n50_rms = b.shl("v_n50r", &t238, &c40_8)?;
+    let t237 = slc(&mut b, "v_se1", &v_se, 1, 32)?;
+    let se1e = b.zero_ext("v_se1e", &t237, 33)?;
+    let n33 = b.add_u("v_n33", &c32768_33, &se1e)?; // 2^32 + se/2
+    let t236 = b.zero_ext("v_n33e", &n33, 50)?;
+    let n50_smx = b.shl("v_n50s", &t236, &c17_8)?;
+    let div_n_c = b.mux("v_divnc", &op_rms_q, &n50_rms, &n50_smx)?;
+    let t234 = b.zero_ext("v_see50", &v_se, 50)?;
+    let t235 = b.zero_ext("v_sse50", &v_ss, 50)?;
+    let div_d_c = b.mux("v_divdc", &op_rms_q, &t235, &t234)?;
+    let c50_6 = b.const_("v_c50", Word::from_u64(50, 6))?;
+    let c33_6 = b.const_("v_c33", Word::from_u64(33, 6))?;
+    let wq_c = b.mux("v_wqc", &op_rms_q, &c50_6, &c33_6)?;
+
+    let one6 = b.const_("v_one6", Word::from_u64(1, 6))?;
+    let c49_6 = b.const_("v_c49", Word::from_u64(49, 6))?;
+    let c32_6 = b.const_("v_c32_6", Word::from_u64(32, 6))?;
+    let zero50 = b.const_("v_zero50", Word::from_u64(0, 50))?;
+    let one50 = b.const_("v_one50", Word::from_u64(1, 50))?;
+    let one52 = b.const_("v_one52", Word::from_u64(1, 52))?;
+
+    // Divider step (the start cycle uses the comb N/D and latches them)
+    let t232 = b.const_("v_dcz", Word::from_u64(0, 6))?;
+    let t233 = b.eq("v_divs0", &div_cnt, &t232)?;
+    let div_start = b.and_("v_divs", &st_div, &t233)?;
+    let n_cur = b.mux("v_divncu", &div_start, &div_n_c, &div_n)?;
+    let d_cur = b.mux("v_divdcu", &div_start, &div_d_c, &div_d)?;
+    let bi = b.sub_u("v_divbi", &c49_6, &div_cnt)?; // dividend bit index 49-cnt
+    let t231 = b.shr("v_divnsh", &n_cur, &bi)?;
+    let nbit = b.and_("v_divnb", &t231, &one50)?;
+    let t228 = b.zero_ext("v_divnbz", &nbit, 52)?;
+    let t229 = b.zero_ext("v_divremz", &div_rem, 52)?;
+    let t230 = b.shl("v_divremsh", &t229, &one52)?;
+    let rem2 = b.or_("v_divrem2", &t230, &t228)?;
+    let d52 = b.zero_ext("v_divdz", &d_cur, 52)?;
+    // Inclusive test: restore when rem2 >= d (exact integer division).
+    let t_ge_lt = b.lt_u("v_divge_lt", &rem2, &d52)?;
+    let ge = b.not_("v_divge", &t_ge_lt)?;
+    let t227 = b.sub_u("v_divrems", &rem2, &d52)?;
+    let rem_n = b.mux("v_divremn", &ge, &t227, &rem2)?;
+    let t226 = b.shl("v_divqbsh", &one50, &bi)?;
+    let qbit = b.mux("v_divqb", &ge, &t226, &zero50)?;
+    let q_n = b.or_("v_divqn", &div_q, &qbit)?;
+    let t225 = b.mux("v_divnl", &div_start, &div_n_c, &div_n)?;
+    b.reg_finish(h_dn, &t225)?;
+    let t224 = b.mux("v_divdl", &div_start, &div_d_c, &div_d)?;
+    b.reg_finish(h_dd, &t224)?;
+    let t223 = b.mux("v_divwl", &div_start, &wq_c, &div_wq)?;
+    b.reg_finish(h_dwq, &t223)?;
+    // DIV is entered from P1 (RmsNorm) or P2 (Softmax) at the final chunk.
+    // The whole divider state (q, rem, cnt) must be cleared on every entry:
+    // q and rem accumulate with OR/shift, so row 2+ would otherwise build on
+    // the previous row's leftover quotient and remainder (row 1 only worked
+    // because power-on values are zero).
+    let t_de1 = b.and_("v_de1", &st_p1, &ch_last)?;
+    let t_de2 = b.and_("v_de2", &t_de1, &op_rms_q)?;
+    let t_de3 = b.and_("v_de3", &st_p2, &ch_last)?;
+    let t_de4 = b.and_("v_de4", &t_de3, &op_smx_q)?;
+    let div_enter = b.or_("v_de", &t_de2, &t_de4)?;
+    let zero51 = b.const_("v_zero51", Word::from_u64(0, 51))?;
+    let t221 = slc(&mut b, "v_divrm51", &rem_n, 0, 51)?;
+    let t222a = b.mux("v_divrmla", &st_div, &t221, &div_rem)?;
+    let t222 = b.mux("v_divrml", &div_enter, &zero51, &t222a)?;
+    b.reg_finish(h_drem, &t222)?;
+    let t220a = b.mux("v_divqla", &st_div, &q_n, &div_q)?;
+    let t220 = b.mux("v_divql", &div_enter, &zero50, &t220a)?;
+    b.reg_finish(h_dq, &t220)?;
+    let t218 = b.add_u("v_divci", &div_cnt, &one6)?;
+    let t219a = b.mux("v_divcla", &st_div, &t218, &div_cnt)?;
+    let t219 = b.mux("v_divcl", &div_enter, &t232, &t219a)?;
+    b.reg_finish(h_dcnt, &t219)?;
+    let t217 = b.add_u("v_divcx", &div_cnt, &one6)?;
+    let div_done = b.eq("v_divdone", &t217, &div_wq)?;
+
+    // ---- isqrt (fixed 32 steps; mirrors ir::fp::isqrt cycle-for-cycle) ----
+    let c1_64 = b.const_("v_c1_64", Word::from_u64(1, 64))?;
+    let c2_64 = b.const_("v_c2_64", Word::from_u64(2, 64))?;
+    let c262_64 = b.const_("v_c262", Word::from_u64(1u64 << 62, 64))?;
+    let z64 = b.const_("v_z64", Word::from_u64(0, 64))?;
+    let t215 = b.const_("v_isqcz", Word::from_u64(0, 6))?;
+    let t216 = b.eq("v_isqs0", &isq_cnt, &t215)?;
+    let isq_start = b.and_("v_isqs", &st_isq, &t216)?;
+    let t214 = b.zero_ext("v_isqin", &div_q, 64)?;
+    let rem_cur = b.mux("v_isqrc", &isq_start, &t214, &isq_rem)?;
+    let res_cur = b.mux("v_isqrc2", &isq_start, &z64, &isq_res)?;
+    let bit_cur = b.mux("v_isqbc", &isq_start, &c262_64, &isq_bit)?;
+    let t64 = b.add_u("v_isqt", &res_cur, &bit_cur)?;
+    // Inclusive test: accept when rem >= t (matches ir::fp::isqrt).
+    let t_gei_lt = b.lt_u("v_isqge_lt", &rem_cur, &t64)?;
+    let gei = b.not_("v_isqge", &t_gei_lt)?;
+    let t213 = b.sub_u("v_isqrs", &rem_cur, &t64)?;
+    let rem_i_n = b.mux("v_isqrn", &gei, &t213, &rem_cur)?;
+    let res_h = b.shr("v_isqrsh", &res_cur, &c1_64)?;
+    let t212 = b.add_u("v_isqra", &res_h, &bit_cur)?;
+    let res_i_n = b.mux("v_isqrn2", &gei, &t212, &res_h)?;
+    let bit_i_n = b.shr("v_isqbsh", &bit_cur, &c2_64)?;
+    let t211 = b.mux("v_isqrl", &st_isq, &rem_i_n, &isq_rem)?;
+    b.reg_finish(h_isrem, &t211)?;
+    let t210 = b.mux("v_isqrl2", &st_isq, &res_i_n, &isq_res)?;
+    b.reg_finish(h_isres, &t210)?;
+    let t209 = b.mux("v_isqbl", &st_isq, &bit_i_n, &isq_bit)?;
+    b.reg_finish(h_isbit, &t209)?;
+    // ISQ is entered from DIV on div_done; restart the step counter at 0.
+    let isq_enter = b.and_("v_isqe", &st_div, &div_done)?;
+    let t207 = b.add_u("v_isqci", &isq_cnt, &one6)?;
+    let t208a = b.mux("v_isqcla", &st_isq, &t207, &isq_cnt)?;
+    let t208 = b.mux("v_isqcl", &isq_enter, &t232, &t208a)?;
+    b.reg_finish(h_iscnt, &t208)?;
+    let t206 = b.add_u("v_isqcx", &isq_cnt, &one6)?;
+    let isq_done = b.eq("v_isqdone", &t206, &c32_6)?;
+
+    // ---- lane datapath (per-lane, chunk-parallel) ----
+    let silu_data: Vec<u64> = fp::silu_lut().iter().map(|v| u64::from(*v)).collect();
+    let exp_data: Vec<u64> = fp::exp_lut().iter().map(|v| u64::from(*v)).collect();
+    let neg32 = b.const_("v_neg32", Word::from_i64(-(1i64 << 31), 32))?;
+    let c2_14 = b.const_("v_c214", Word::from_u64(1 << 14, 32))?;
+    let c15 = b.const_("v_c15", Word::from_u64(15, 32))?;
+    let c20 = b.const_("v_c20", Word::from_u64(20, 32))?;
+    let c256 = b.const_("v_c256", Word::from_u64(256, 32))?;
+    let c255 = b.const_("v_c255", Word::from_u64(255, 32))?;
+    let c32768_17 = b.const_("v_c32768", Word::from_u64(32768, 17))?;
+    let c6_17 = b.const_("v_c6_17", Word::from_u64(6, 17))?;
+    let c64_18 = b.const_("v_c64_18", Word::from_u64(64, 18))?;
+    let c7_18 = b.const_("v_c7_18", Word::from_u64(7, 18))?;
+    let isres32 = slc(&mut b, "v_isr32", &isq_res, 0, 32)?;
+    let q33 = slc(&mut b, "v_q33", &div_q, 17, 50)?;
+
+    let mut y_ss = Vec::with_capacity(lanes as usize);
+    let mut y_silu = Vec::with_capacity(lanes as usize);
+    let mut y_swi = Vec::with_capacity(lanes as usize);
+    let mut sq_l = Vec::with_capacity(lanes as usize);
+    let mut xm_l = Vec::with_capacity(lanes as usize);
+    let mut y_rms = Vec::with_capacity(lanes as usize);
+    let mut e_l = Vec::with_capacity(lanes as usize);
+    let mut y_p3 = Vec::with_capacity(lanes as usize);
+    for l in 0..lanes {
+        let lc = b.const_(&format!("v_lc{l}"), Word::from_u64(u64::from(l), 16))?;
+        let t205 = b.shl(&format!("v_jsh{l}"), &v_ch, &c_log2l)?;
+        let j = b.or_(&format!("v_j{l}"), &t205, &lc)?;
+        let js_c = slc(&mut b, &format!("v_js_c{l}"), &j, 0, ab_cols)?;
+        let js_a = slc(&mut b, &format!("v_js_a{l}"), &j, 0, ab_rows)?;
+        let x = sel_mux(&mut b, &format!("v_xw{l}"), &vrowc_words, &js_c)?;
+        let in_n = b.lt_u(&format!("v_inn{l}"), &j, &v_n)?;
+        let xm = b.mux(&format!("v_xm{l}"), &in_n, &x, &neg32)?;
+        xm_l.push(xm);
+
+        // ScaleShift (A dst): y8 = clamp8(ashr(x, shift))
+        let ss1 = b.ashr(&format!("v_ssa{l}"), &x, &v_sh)?;
+        let t266 = clamp_signed(&mut b, &format!("v_ssb{l}"), &ss1, 8)?;
+        y_ss.push(t266);
+
+        // SiLU (C dst): idx = (clamp16(x) + 32768) >> 6;
+        //               y16 = clamp16((se32(x16) * LUT[idx] + 2^14) >> 15)
+        let x16c = clamp_signed(&mut b, &format!("v_sx16{l}"), &x, 16)?;
+        let t204 = slc(&mut b, &format!("v_sx16l{l}"), &x16c, 0, 16)?;
+        let x16e = b.sign_ext(&format!("v_sx16e{l}"), &t204, 17)?;
+        let x16p = b.add_u(&format!("v_sx16p{l}"), &x16e, &c32768_17)?;
+        let idx10 = b.shr(&format!("v_sidx{l}"), &x16p, &c6_17)?;
+        let idx10s = slc(&mut b, &format!("v_sidxs{l}"), &idx10, 0, 10)?;
+        let lv = b.rom(&format!("v_silu{l}"), 16, &silu_data, &idx10s)?;
+        let t203 = b.zero_ext(&format!("v_slvz{l}"), &lv, 32)?;
+        let silp = b.mul(&format!("v_slv{l}"), &x16c, &t203)?;
+        let t202 = b.add(&format!("v_sqadd{l}"), &silp, &c2_14)?;
+        let silr = b.ashr(&format!("v_sqr{l}"), &t202, &c15)?;
+        let t265 = clamp_signed(&mut b, &format!("v_sily{l}"), &silr, 16)?;
+        y_silu.push(t265);
+
+        // SwiGLU (A dst): y8 = clamp8(ashr(clamp16(x) * se32(up8) + 2^14, 15))
+        let up8 = sel_mux(&mut b, &format!("v_uw{l}"), &vrowa_bytes, &js_a)?;
+        let up32 = b.sign_ext(&format!("v_up32{l}"), &up8, 32)?;
+        let swp = b.mul(&format!("v_swp{l}"), &x16c, &up32)?;
+        let t201 = b.add(&format!("v_swt{l}"), &swp, &c2_14)?;
+        let sws = b.ashr(&format!("v_sws{l}"), &t201, &c15)?;
+        let t264 = clamp_signed(&mut b, &format!("v_swc{l}"), &sws, 8)?;
+        y_swi.push(t264);
+
+        // RmsNorm P1: sq = x8^2 (masked lane x = -2^31 -> 0)
+        let x8 = slc(&mut b, &format!("v_x8{l}"), &xm, 0, 8)?;
+        let xq = b.sign_ext(&format!("v_xq{l}"), &x8, 32)?;
+        let t200 = b.mul(&format!("v_sq{l}"), &xq, &xq)?;
+        sq_l.push(t200);
+
+        // RmsNorm P2: y8 = clamp8(ashr(x8 * r, 20))
+        let rmp = b.mul(&format!("v_rmp{l}"), &xq, &isres32)?;
+        let rmsy = b.ashr(&format!("v_rmsh{l}"), &rmp, &c20)?;
+        let t263 = clamp_signed(&mut b, &format!("v_rmcy{l}"), &rmsy, 8)?;
+        y_rms.push(t263);
+
+        // Softmax P2: idx = min((mx - x) >> shift, 255); e = EXP_LUT[idx]
+        let t199 = b.sub(&format!("v_dx{l}"), &v_mx, &xm)?;
+        let dsh = b.ashr(&format!("v_dsh{l}"), &t199, &v_sh)?;
+        let t198 = b.lt_u(&format!("v_lt256{l}"), &dsh, &c256)?;
+        let idx = b.mux(&format!("v_idxm{l}"), &t198, &dsh, &c255)?;
+        let t197 = slc(&mut b, &format!("v_idx8{l}"), &idx, 0, 8)?;
+        // 12 bits: EXP_LUT[0] = 2048 = 2^11 (an 11-bit mask would zero it).
+        let ev = b.rom(&format!("v_exp{l}"), 12, &exp_data, &t197)?;
+        let t196 = b.zero_ext(&format!("v_e32{l}"), &ev, 32)?;
+        e_l.push(t196);
+
+        // Softmax P3: y8 = clamp8(((e * q33) >> 16 + 64) >> 7)
+        let t262 = sel_mux(&mut b, &format!("v_ew{l}"), &vout_words, &js_c)?;
+        let e33 = b.zero_ext(&format!("v_e33{l}"), &t262, 33)?;
+        let p33 = b.mul_u(&format!("v_p33{l}"), &e33, &q33)?;
+        let t195 = slc(&mut b, &format!("v_p16{l}"), &p33, 16, 33)?;
+        let p18 = b.zero_ext(&format!("v_p18{l}"), &t195, 18)?;
+        let t194 = b.add(&format!("v_p3t{l}"), &p18, &c64_18)?;
+        let p3s = b.shr(&format!("v_p3sh{l}"), &t194, &c7_18)?;
+        let t261 = clamp_signed(&mut b, &format!("v_p3c{l}"), &p3s, 8)?;
+        y_p3.push(t261);
+    }
+
+    // Row accumulators (reset at launch and on every row advance)
+    let v_vreset = b.or_("v_vres", &vec_launch, &row_bump)?;
+    let ss_chunk = sum_tree(&mut b, "v_ssc", &sq_l)?;
+    let mx_chunk = max_s_tree(&mut b, "v_mxc", &xm_l)?;
+    let se_chunk = sum_tree(&mut b, "v_sec", &e_l)?;
+
+    let ss_upd = b.and_("v_ssud", &st_p1, &op_rms_q)?;
+    let ss_n1 = b.add_u("v_ssadd", &v_ss, &ss_chunk)?;
+    let ss_at_end = b.and_("v_ssae", &ss_upd, &ch_last)?;
+    let n32 = b.zero_ext("v_n32", &v_n, 32)?;
+    let t193 = b.lt_u("v_ssgt", &n32, &ss_n1)?;
+    let ss_n2 = b.mux("v_ssmax", &t193, &ss_n1, &n32)?; // max(ss, n) at the row end
+    let t191 = b.mux("v_ss_n2", &ss_at_end, &ss_n2, &ss_n1)?;
+    let t192 = b.mux("v_ss_n", &ss_upd, &t191, &v_ss)?;
+    let t185r = b.mux("v_ss_nr", &v_vreset, &z32, &t192)?;
+    b.reg_finish(h_vss, &t185r)?;
+    let mx_upd = b.and_("v_mxud", &st_p1, &op_smx_q)?;
+    let t188 = b.lt("v_mxg", &v_mx, &mx_chunk)?;
+    let t189 = b.mux("v_mx_n2", &t188, &mx_chunk, &v_mx)?;
+    let t190 = b.mux("v_mx_n", &mx_upd, &t189, &v_mx)?;
+    let t184r = b.mux("v_mx_nr", &v_vreset, &neg32, &t190)?;
+    b.reg_finish(h_vmx, &t184r)?;
+    let se_upd = b.and_("v_seud", &st_p2, &op_smx_q)?;
+    let t186 = b.add("v_seadd", &v_se, &se_chunk)?;
+    let t187 = b.mux("v_se_n", &se_upd, &t186, &v_se)?;
+    let t183r = b.mux("v_se_nr", &v_vreset, &z32, &t187)?;
+    b.reg_finish(h_vse, &t183r)?;
+
+    // ---- FSM next-state ----
+    let c_idle = b.const_("v_ci", Word::from_u64(u64::from(V_IDLE), 4))?;
+    let c_chunk = b.const_("v_cc", Word::from_u64(u64::from(V_CHUNK), 4))?;
+    let c_p1 = b.const_("v_cp1", Word::from_u64(u64::from(V_P1), 4))?;
+    let c_p2 = b.const_("v_cp2", Word::from_u64(u64::from(V_P2), 4))?;
+    let c_div = b.const_("v_cd", Word::from_u64(u64::from(V_DIV), 4))?;
+    let c_isq = b.const_("v_cs", Word::from_u64(u64::from(V_ISQ), 4))?;
+    let c_p3 = b.const_("v_cp3", Word::from_u64(u64::from(V_P3), 4))?;
+    let c_tl = b.const_("v_ct", Word::from_u64(u64::from(V_TL), 4))?;
+    let c_te = b.const_("v_cte", Word::from_u64(u64::from(V_TE), 4))?;
+
+    // All single-chunk ops (incl. SiLU) launch into CHUNK; RmsNorm/Softmax
+    // launch into P1, Transpose into TL.
+    let t268 = b.or_("v_toc1", &op_ss_now, &op_swi_now)?;
+    let to_chunk = b.or_("v_toc", &t268, &op_silu_now)?;
+    let t184 = b.mux("v_nx1c", &to_chunk, &c_chunk, &c_p1)?;
+    let t185 = b.mux("v_nx1b", &op_tr_now, &c_tl, &t184)?;
+    let nxt_idle = b.mux("v_nx1", &vec_launch, &t185, &c_idle)?;
+    let t183 = b.mux("v_nx2b", &row_last, &c_idle, &c_chunk)?;
+    let nxt_chunk = b.mux("v_nx2", &ch_last, &t183, &c_chunk)?;
+    let t182 = b.mux("v_nx3b", &op_rms_q, &c_div, &c_p2)?;
+    let nxt_p1 = b.mux("v_nx3", &ch_last, &t182, &c_p1)?;
+    let t181 = b.mux("v_nx4b", &row_last, &c_idle, &c_p1)?;
+    let nxt_p2_rms = b.mux("v_nx4", &ch_last, &t181, &c_p2)?;
+    let nxt_p2_smx = b.mux("v_nx5", &ch_last, &c_div, &c_p2)?;
+    let nxt_p2 = b.mux("v_nx6", &op_rms_q, &nxt_p2_rms, &nxt_p2_smx)?;
+    let nxt_div = b.mux("v_nx7", &div_done, &c_isq, &c_div)?;
+    // After ISQ the RmsNorm row applies (P2); Softmax goes to P3.
+    let t180 = b.mux("v_nx8b", &op_rms_q, &c_p2, &c_p3)?;
+    let nxt_isq = b.mux("v_nx8", &isq_done, &t180, &c_isq)?;
+    let t179 = b.mux("v_nx9b", &row_last, &c_idle, &c_p1)?;
+    let nxt_p3 = b.mux("v_nx9", &ch_last, &t179, &c_p3)?;
+    let t178 = b.mux("v_nx10b", &row_last, &c_idle, &c_tl)?;
+    let nxt_te = b.mux("v_nx10", &te_last, &t178, &c_te)?;
+    let t171 = b.mux("v_nx18", &st_chunk, &nxt_chunk, &nxt_idle)?;
+    let t172 = b.mux("v_nx17", &st_p1, &nxt_p1, &t171)?;
+    let t173 = b.mux("v_nx16", &st_p2, &nxt_p2, &t172)?;
+    let t174 = b.mux("v_nx15", &st_div, &nxt_div, &t173)?;
+    let t175 = b.mux("v_nx14", &st_isq, &nxt_isq, &t174)?;
+    let t176 = b.mux("v_nx13", &st_p3, &nxt_p3, &t175)?;
+    let t177 = b.mux("v_nx12", &st_tl, &c_te, &t176)?;
+    let v_state_n = b.mux("v_nx11", &st_te, &nxt_te, &t177)?;
+    b.reg_finish(h_vstate, &v_state_n)?;
+    // Shape counters restart at 0 on every launch. v_row is not
+    // self-cleaning (the final row leaves it at m-1), so a second vector
+    // uop on the same sim would otherwise start at the stale row. The row
+    // latches already read row 0 at launch (vec_craddr/vec_araddr mux),
+    // so this only fixes the counter.
+    let v_row_n2 = b.mux("v_row_nl", &vec_launch, &z16c, &v_row_n)?;
+    let v_ch_n2 = b.mux("v_ch_nl", &vec_launch, &z16c, &v_ch_n)?;
+    let v_te_n2 = b.mux("v_te_nl", &vec_launch, &z16c, &v_te_n)?;
+    b.reg_finish(h_vrow, &v_row_n2)?;
+    b.reg_finish(h_vch, &v_ch_n2)?;
+    b.reg_finish(h_vte, &v_te_n2)?;
+
+    // ---- bank-facing enables ----
+    let t169 = b.not_("v_nottr", &op_tr_now)?;
+    let t170 = b.or_("v_cap1", &vec_launch, &row_bump)?;
+    let cap_nt = b.and_("v_capnt", &t170, &t169)?;
+    let vrowc_en = b.or_("v_rcen", &cap_nt, &st_tl)?;
+    let vec_crd = b.and_("v_crd", &vrowc_en, &src_is_c)?;
+    let t168 = b.mux("v_craddr16b", &op_tr_now, &v_row, &rowp1)?;
+    let vec_craddr16 = b.mux("v_craddr16", &vec_launch, &z16c, &t168)?;
+    let vec_craddr = addr_w(&mut b, "v_craddr", &vec_craddr16, ab_c)?;
+    let op_swi_in = onehot(&mut b, "v_swiin", &vec_op, OP_SWI)?;
+    let t165 = b.and_("v_aread3", &row_bump, &op_swi_q)?;
+    let t166 = b.and_("v_aread2", &vec_launch, &op_swi_in)?;
+    let t167 = b.and_("v_aread1", &t166, &dst_is_a)?;
+    let vec_a_rd = b.or_("v_aread", &t167, &t165)?;
+    let t164 = b.mux("v_araddr16", &vec_launch, &z16c, &rowp1)?;
+    let vec_araddr = addr_w(&mut b, "v_araddr", &t164, ab_a)?;
+    let t159 = b.and_("v_aw3", &ch_last, &dst_is_a)?;
+    let t160 = b.and_("v_aw2", &st_p3, &op_smx_q)?;
+    let t161 = b.or_("v_aw1c", &op_ss_q, &op_swi_q)?;
+    let t162 = b.and_("v_aw1b", &st_chunk, &t161)?;
+    let t163 = b.or_("v_aw1", &t162, &t160)?;
+    let v_awrite = b.and_("v_awrite", &t163, &t159)?;
+    let t155 = b.and_("v_cw3", &ch_last, &dst_is_c)?;
+    let t156 = b.and_("v_cw2", &st_p2, &op_rms_q)?;
+    let t157 = b.and_("v_cw1b", &st_chunk, &op_silu_q)?;
+    let t158 = b.or_("v_cw1", &t157, &t156)?;
+    let v_cwrite = b.and_("v_cwrite", &t158, &t155)?;
+    let te_we = b.and_("v_tewe", &st_te, &dst_is_c)?;
+
+    // Output row (v_out) next state + the transposed write data
+    let mut vout_n: Vec<Src> = Vec::with_capacity(cols as usize);
+    for s in 0..cols {
+        let lane_s = (s % lanes) as usize;
+        let t154 = b.const_(
+            &format!("v_osc{s}"),
+            Word::from_u64(u64::from(s >> log2l), 16),
+        )?;
+        let sel_s = b.eq(&format!("v_ose{s}"), &v_ch, &t154)?;
+        let t_y1b = b.mux(
+            &format!("v_o1b{s}"),
+            &op_silu_q,
+            &y_silu[lane_s],
+            &y_ss[lane_s],
+        )?;
+        let y1_s = b.mux(&format!("v_o1{s}"), &op_swi_q, &y_swi[lane_s], &t_y1b)?;
+        let y2_s = b.mux(&format!("v_o2{s}"), &op_rms_q, &y_rms[lane_s], &e_l[lane_s])?;
+        let t153 = b.mux(&format!("v_o1s{s}"), &sel_s, &y1_s, &vout_words[s as usize])?;
+        let n1 = b.mux(
+            &format!("v_on1{s}"),
+            &st_chunk,
+            &t153,
+            &vout_words[s as usize],
+        )?;
+        let t152 = b.mux(&format!("v_o2s{s}"), &sel_s, &y2_s, &vout_words[s as usize])?;
+        let n2 = b.mux(&format!("v_on2{s}"), &st_p2, &t152, &n1)?;
+        let t151z = b.zero_ext(&format!("v_p3z{s}"), &y_p3[lane_s], 32)?;
+        let t151 = b.mux(
+            &format!("v_o3s{s}"),
+            &sel_s,
+            &t151z,
+            &vout_words[s as usize],
+        )?;
+        let n3 = b.mux(&format!("v_on3{s}"), &st_p3, &t151, &n2)?;
+        vout_n.push(n3);
+        b.reg_finish(h_vout[s as usize], &n3)?;
+    }
+    let t150 = slc(&mut b, "v_tejs", &v_te, 0, ab_cols)?;
+    let te_data = sel_mux(&mut b, "v_ted", &vrowc_words, &t150)?;
+
+    // busy + bank mask (registered outputs)
+    //
+    // The (busy, mask) pair must be *atomic* at the register boundary: the
+    // sequencer's bank-conflict check samples both in the same cycle, and
+    // with a 2-cycle uop rhythm its first WAIT on the uop after a launch
+    // lands exactly one edge after the launch edge. A mask derived one
+    // stage behind busy (or a busy one stage behind the state) leaves a
+    // cycle in which the unit is busy but its mask is empty (or vice
+    // versa), so a conflicting uop would launch into the unit's banks.
+    // Both are therefore latched at the launch edge itself: busy from the
+    // launch pulse, mask from the launch-time input fields (the latched
+    // copies settle at this same edge).
+    let v_exit_idle = b.eq("v_exit_idle", &v_state_n, &c_idle)?;
+    let h_vb = b.reg_new("vec_busy_q", Word::from_u64(0, 1), None)?;
+    let vb0 = h_vb.out();
+    let vb_keep = b.not_("v_nxi", &v_exit_idle)?;
+    let vb_hold = b.and_("v_bh", &vb0, &vb_keep)?;
+    let vec_busy_n = b.or_("v_busy_n", &vec_launch, &vb_hold)?;
+    let vec_busy_f = b.reg_finish(h_vb, &vec_busy_n)?;
+    b.drive_output(o_vec_busy, &vec_busy_f)?;
+    let vec_busy_c = b.not_("v_busy", &st_vidle)?;
+    let mut mask_bits: Vec<Src> = Vec::with_capacity(6);
+    for i in 0..6u32 {
+        let md = onehot(&mut b, &format!("v_mkd{i}"), &dst_now, i)?;
+        let ms = onehot(&mut b, &format!("v_mks{i}"), &src_now, i)?;
+        let t149 = b.and_(&format!("v_mk{i}"), &md, &ms)?;
+        mask_bits.push(t149);
+    }
+    let mask_c = concat(&mut b, "v_mk_all", &mask_bits, 1)?;
+    // Launch-load value: the input fields (dst_now/src_now are the inputs
+    // during the launch cycle, latched copies from the next).
+    let mut mask_in_bits: Vec<Src> = Vec::with_capacity(6);
+    for i in 0..6u32 {
+        let md = onehot(&mut b, &format!("v_mkdi{i}"), &vec_dst, i)?;
+        let ms = onehot(&mut b, &format!("v_mkis{i}"), &vec_src, i)?;
+        let t148 = b.and_(&format!("v_mki{i}"), &md, &ms)?;
+        mask_in_bits.push(t148);
+    }
+    let mask_in_c = concat(&mut b, "v_mk_all_in", &mask_in_bits, 1)?;
+    let vm_hold = b.mux("v_mkh", &vec_busy_c, &mask_c, &mask0_6)?;
+    let mask_n = b.mux("v_mkn", &vec_launch, &mask_in_c, &vm_hold)?;
+    let vec_mask_f = b.reg("vec_mask_q", &mask_n, Word::from_u64(0, 6), None)?;
+    b.drive_output(o_vec_mask, &vec_mask_f)?;
+
+    let t129 = onehot(&mut b, "abk0", &bank_q, 0)?;
+    // bank-pair activity (b = bank_q: A{b}, W{b}, C{b})
+    let arr_a0 = b.and_("arr_a0", &a_busy, &t129)?;
+    let t128 = onehot(&mut b, "abk1", &bank_q, 1)?;
+    let arr_a1 = b.and_("arr_a1", &a_busy, &t128)?;
+    let t127 = onehot(&mut b, "wbk0", &bank_q, 0)?;
+    let arr_w0 = b.and_("arr_w0", &a_busy, &t127)?;
+    let t126 = onehot(&mut b, "wbk1", &bank_q, 1)?;
+    let arr_w1 = b.and_("arr_w1", &a_busy, &t126)?;
+    let t125 = onehot(&mut b, "cbk0", &bank_q, 0)?;
+    let arr_c0 = b.and_("arr_c0", &a_busy, &t125)?;
+    let t124 = onehot(&mut b, "cbk1", &bank_q, 1)?;
+    let arr_c1 = b.and_("arr_c1", &a_busy, &t124)?;
+
+    // =====================================================================
+    // DMA FSM (off-chip engine; the bank side is wired with the banks)
+    // =====================================================================
+    // Shape encoding: dma_rows = row count, dma_cols = columns per row,
+    // ext_addr = off-chip base (4-byte aligned). A/W loads consume a
+    // 1-byte-per-element stream from the bus-wide shift register (issue a
+    // fresh beat when one byte is left and more remains; the 1-cycle read
+    // latency is the `rwait` stall). The C store reads C rows
+    // combinationally and writes off-chip chunks of bus/32 words.
+    let h_drun = b.reg_new("d_run", Word::from_u64(0, 1), None)?;
+    let h_drow = b.reg_new("d_row", Word::from_u64(0, 16), None)?;
+    let h_dcol = b.reg_new("d_col", Word::from_u64(0, 16), None)?;
+    let h_drem = b.reg_new("d_rem", Word::from_u64(0, 32), None)?;
+    let h_dbc = b.reg_new("d_bcnt", Word::from_u64(0, 7), None)?;
+    let h_dsh = b.reg_new("d_shift", Word::from_u64(0, bus), None)?;
+    let h_dad = b.reg_new("d_addr", Word::from_u64(0, 32), None)?;
+    let h_dch = b.reg_new("d_chunk", Word::from_u64(0, 7), None)?;
+    let h_rwait = b.reg_new("d_rwait", Word::from_u64(0, 1), None)?;
+    let h_bfull = b.reg_new("d_bfull", Word::from_u64(0, 1), None)?;
+    let h_wrow = b.reg_new("d_wrow", Word::from_u64(0, 16), None)?;
+    let h_beat = b.reg_new("d_beat", Word::from_u64(0, cols * 8), None)?;
+    let h_rv = b.reg_new("d_req_valid", Word::from_u64(0, 1), None)?;
+    let h_ra = b.reg_new("d_req_addr", Word::from_u64(0, 32), None)?;
+    let h_rw = b.reg_new("d_req_we", Word::from_u64(0, 1), None)?;
+    let h_rd = b.reg_new("d_req_data", Word::from_u64(0, bus), None)?;
+
+    let drun0 = h_drun.out();
+    let d_idle = onehot(&mut b, "dst", &drun0, 0)?;
+    let dma_launch = b.and_("dma_launch", &d_idle, &dma_go)?;
+
+    let d_bank_q = b.reg("d_bank", &dma_bank, Word::from_u64(0, 3), Some(&dma_launch))?;
+    let d_rows_q = b.reg(
+        "d_rows",
+        &dma_rows,
+        Word::from_u64(0, 16),
+        Some(&dma_launch),
+    )?;
+    let d_cols_q = b.reg(
+        "d_cols",
+        &dma_cols,
+        Word::from_u64(0, 16),
+        Some(&dma_launch),
+    )?;
+
+    let d_is_w0 = onehot(&mut b, "db0", &d_bank_q, 0)?;
+    let d_is_w1 = onehot(&mut b, "db1", &d_bank_q, 1)?;
+    let d_is_a0 = onehot(&mut b, "db2", &d_bank_q, 2)?;
+    let d_is_a1 = onehot(&mut b, "db3", &d_bank_q, 3)?;
+    let d_is_c0 = onehot(&mut b, "db4", &d_bank_q, 4)?;
+    let d_is_c1 = onehot(&mut b, "db5", &d_bank_q, 5)?;
+    let d_is_w = b.or_("d_is_w", &d_is_w0, &d_is_w1)?;
+    let d_is_a = b.or_("d_is_a", &d_is_a0, &d_is_a1)?;
+    let d_is_c = b.or_("d_is_c", &d_is_c0, &d_is_c1)?;
+    let d_is_load = b.or_("d_is_load", &d_is_w, &d_is_a)?;
+
+    let dcol0 = h_dcol.out();
+    let drem0 = h_drem.out();
+    let dbc0 = h_dbc.out();
+    let rwait0 = h_rwait.out();
+    let bfull0 = h_bfull.out();
+    let dsh0 = h_dsh.out();
+    let dad0 = h_dad.out();
+    let dch0 = h_dch.out();
+    let drow0 = h_drow.out();
+
+    let load_active = b.and_("load_active", &drun0, &d_is_load)?;
+    let t123 = b.const_("remc2", Word::from_u64(2, 32))?;
+    let rem_gt1 = b.lt_u("rem_gt1", &t123, &drem0)?;
+    let bc_one = b.eq("bc_one", &dbc0, &one7)?;
+    let t120 = b.and_("ie3", &bc_one, &rem_gt1)?;
+    let t121 = b.not_("ie2n", &rwait0)?;
+    let t122 = b.and_("ie2", &load_active, &t121)?;
+    // Issue a fresh beat when one byte is left and more data remains. The
+    // issue and the final byte's consume happen on the *same* cycle: the
+    // shift register hands out its last byte while the next beat's read is
+    // outstanding (rwait), so no byte is ever dropped by the refill.
+    let issue_en = b.and_("issue_en", &t122, &t120)?;
+    let t115 = b.lt_u("ce5", &z32, &drem0)?;
+    let t116 = b.lt_u("ce4", &z7, &dbc0)?;
+    let t117 = b.and_("ce3", &t116, &t115)?;
+    let t118 = b.not_("ce2n", &rwait0)?;
+    let t119 = b.and_("ce2", &load_active, &t118)?;
+    let consume_en = b.and_("consume_en", &t119, &t117)?;
+
+    let byte0 = slc(&mut b, "sh_byte", &dsh0, 0, 8)?;
+    let shift8 = b.const_("sh8", Word::from_u64(8, 8))?;
+    let shift_dec = b.shr("d_shift_dec", &dsh0, &shift8)?;
+
+    // counters
+    let col_inc = b.add_u("d_col_inc", &dcol0, &one16)?;
+    let col_last = b.eq("col_last", &col_inc, &d_cols_q)?;
+    let col_nxt = b.mux("d_col_n", &consume_en, &col_inc, &dcol0)?;
+    let t114 = b.and_("cw", &consume_en, &col_last)?;
+    let col_nxt2 = b.mux("d_col_n2", &t114, &z16, &col_nxt)?;
+    let col_nxt3 = b.mux("d_col_n3", &dma_launch, &z16, &col_nxt2)?;
+    b.reg_finish(h_dcol, &col_nxt3)?;
+
+    let row_inc = b.add_u("d_row_inc", &drow0, &one16)?;
+    let t113 = b.const_("chm1", Word::from_u64(u64::from(chm - 1), 7))?;
+    let chunk_last = b.eq("chunk_last", &dch0, &t113)?;
+    let store_active = b.and_("store_active", &drun0, &d_is_c)?;
+    let t110 = b.and_("rn4", &store_active, &chunk_last)?;
+    let t111 = b.and_("rn3", &consume_en, &col_last)?;
+    let t112 = b.or_("rn2", &t111, &t110)?;
+    let row_nxt = b.mux("d_row_n", &t112, &row_inc, &drow0)?;
+    let row_nxt2 = b.mux("d_row_n2", &dma_launch, &z16, &row_nxt)?;
+    let d_row = b.reg_finish(h_drow, &row_nxt2)?;
+
+    // chunk counter (C store: `chm` offchip chunks per row)
+    let ch_inc = b.add_u("d_ch_inc", &dch0, &one7)?;
+    let t109 = b.mux("d_ch_n2", &chunk_last, &z7, &ch_inc)?;
+    let ch_nxt = b.mux("d_ch_n", &store_active, &t109, &z7)?;
+    b.reg_finish(h_dch, &ch_nxt)?;
+
+    let t108 = b.const_("one32", Word::from_u64(1, 32))?;
+    let rem_dec = b.sub_u("d_rem_dec", &drem0, &t108)?;
+    let rem_nxt = b.mux("d_rem_n", &consume_en, &rem_dec, &drem0)?;
+    // Launch latches the remainder from the *input* ports: the latched
+    // d_rows_q/d_cols_q only settle at this very edge.
+    let in_rows32 = b.zero_ext("d_ir32", &dma_rows, 32)?;
+    let in_cols32 = b.zero_ext("d_ic32", &dma_cols, 32)?;
+    let rem_tot = b.mul_u("d_rem_tot", &in_rows32, &in_cols32)?;
+    let rem_nxt2 = b.mux("d_rem_n2", &dma_launch, &rem_tot, &rem_nxt)?;
+    b.reg_finish(h_drem, &rem_nxt2)?;
+
+    let bcnt_dec = b.sub_u("d_bcnt_dec", &dbc0, &one7)?;
+    let t106 = b.mux("d_shift_n2", &consume_en, &shift_dec, &dsh0)?;
+    let t107 = b.and_("refill", &load_active, &rwait0)?;
+    let shift_nxt = b.mux("d_shift_n", &t107, &dma_rdata, &t106)?;
+    b.reg_finish(h_dsh, &shift_nxt)?;
+    let t104 = b.mux("d_bcnt_n2", &consume_en, &bcnt_dec, &dbc0)?;
+    let t105 = b.and_("refill2", &load_active, &rwait0)?;
+    let bcnt_nxt = b.mux("d_bcnt_n", &t105, &bbytes7, &t104)?;
+    let bcnt_nxt2 = b.mux("d_bcnt_n3", &dma_launch, &z7, &bcnt_nxt)?;
+    b.reg_finish(h_dbc, &bcnt_nxt2)?;
+
+    // W-load beat buffer: replace byte `d_col` with the consumed byte.
+    let mut beat_nxt = h_beat.out();
+    for k in 0..cols {
+        let mk = onehot(&mut b, &format!("bmk{k}"), &dcol0, k)?;
+        let t102 = b.and_(&format!("bfk2{k}"), &consume_en, &d_is_w)?;
+        let fk = b.and_(&format!("bfk{k}"), &t102, &mk)?;
+        let merged = merge_byte_at(&mut b, &format!("bm{k}"), &beat_nxt, &byte0, k, cols * 8)?;
+        beat_nxt = b.mux(&format!("bx{k}"), &fk, &merged, &beat_nxt)?;
+    }
+    let t99 = b.const_("beat_z", Word::from_u64(0, cols * 8))?;
+    let beat_nxt2 = b.mux("beat_n2", &dma_launch, &t99, &beat_nxt)?;
+    let d_beat = b.reg_finish(h_beat, &beat_nxt2)?;
+
+    let t96 = b.sub_u("cols_m1", &d_cols_q, &one16)?;
+    let t97 = b.eq("bfl3", &dcol0, &t96)?;
+    let t98 = b.and_("bfl2", &consume_en, &d_is_w)?;
+    // beat complete -> one parallel W write the next cycle
+    let beat_fill_last = b.and_("beat_fill_last", &t98, &t97)?;
+    let w_write_en = b.and_("w_write_en", &bfull0, &d_is_w)?;
+    let wrow_nxt = b.mux("d_wrow_n", &beat_fill_last, &drow0, &h_wrow.out())?;
+    let w_row = b.reg_finish(h_wrow, &wrow_nxt)?;
+    let t94 = b.not_("bfull_nn", &w_write_en)?;
+    let t95 = b.and_("bfull_hold", &bfull0, &t94)?;
+    let bfull_nxt = b.or_("bfull_nxt", &beat_fill_last, &t95)?;
+    let bfull_nxt2 = b.mux("bfull_n2", &dma_launch, &z1, &bfull_nxt)?;
+    let _bfull = b.reg_finish(h_bfull, &bfull_nxt2)?;
+
+    // done
+    let rem_zero = b.eq("rem_zero", &drem0, &z32)?;
+    let t92 = b.not_("da2n", &rwait0)?;
+    let t93 = b.and_("da2", &rem_zero, &t92)?;
+    let done_a = b.and_("done_a", &load_active, &t93)?;
+    let t91 = b.not_("dw2", &bfull0)?;
+    let done_w = b.and_("done_w", &done_a, &t91)?;
+    let t90 = b.sub_u("rows_m1", &d_rows_q, &one16)?;
+    let last_row = b.eq("last_row", &drow0, &t90)?;
+    let t89 = b.and_("dc2", &last_row, &chunk_last)?;
+    let done_c = b.and_("done_c", &store_active, &t89)?;
+    let t88 = b.mux("d_done2", &d_is_w, &done_w, &done_a)?;
+    let done = b.mux("d_done", &d_is_c, &done_c, &t88)?;
+    let t86 = b.not_("d_not_done", &done)?;
+    let t87 = b.and_("d_run_hold", &drun0, &t86)?;
+    let run_nxt = b.or_("d_run_n2", &dma_launch, &t87)?;
+    let d_run = b.reg_finish(h_drun, &run_nxt)?;
+
+    // request registers (data finished after the C banks exist). At launch
+    // the addresses come from the *input* ports (the latched copies only
+    // settle at this edge): a load issues beat 0 now, so the pointer starts
+    // one beat ahead; a store's first request is the next cycle, so the
+    // pointer starts at the base.
+    let bus_bytes32 = b.const_("bus_bytes", Word::from_u64(u64::from(bbytes), 32))?;
+    let addr_inc = b.add_u("d_addr_inc", &dad0, &bus_bytes32)?;
+    let t85 = b.const_("one1b", Word::from_u64(1, 1))?;
+    let op_store_in = b.eq("op_store_in", &dma_op, &t85)?;
+    let req_issue = b.or_("req_issue", &issue_en, &store_active)?;
+    let t84 = b.add_u("d_launch_addr_l", &dma_ext, &bus_bytes32)?;
+    let launch_addr = b.mux("d_launch_addr", &op_store_in, &dma_ext, &t84)?;
+    let t83 = b.mux("d_ra_n2", &req_issue, &dad0, &h_ra.out())?;
+    let ra_nxt = b.mux("d_ra_n", &dma_launch, &dma_ext, &t83)?;
+    let req_addr = b.reg_finish(h_ra, &ra_nxt)?;
+    let t82 = b.mux("d_addr_n2", &req_issue, &addr_inc, &dad0)?;
+    let addr_nxt = b.mux("d_addr_n", &dma_launch, &launch_addr, &t82)?;
+    b.reg_finish(h_dad, &addr_nxt)?;
+    let t78 = b.const_("one1d", Word::from_u64(1, 1))?;
+    let t79 = b.mux("d_rv_n2", &req_issue, &t78, &z1)?;
+    let t80 = b.const_("one1c", Word::from_u64(1, 1))?;
+    let t81 = b.mux("d_rv_l", &op_store_in, &z1, &t80)?;
+    let rv_nxt = b.mux("d_rv_n", &dma_launch, &t81, &t79)?;
+    let req_valid = b.reg_finish(h_rv, &rv_nxt)?;
+    let t75 = b.const_("one1e", Word::from_u64(1, 1))?;
+    let t76 = b.mux("d_rw_n3", &store_active, &t75, &h_rw.out())?;
+    let t77 = b.mux("d_rw_n2", &issue_en, &z1, &t76)?;
+    let rw_nxt = b.mux("d_rw_n", &dma_launch, &op_store_in, &t77)?;
+    let req_we = b.reg_finish(h_rw, &rw_nxt)?;
+    // Read-outstanding flag: set when a load issues a beat (launch or mid-
+    // stream), cleared when the beat lands in the shift register. Issue and
+    // refill are mutually exclusive (issue requires !rwait, refill rwait).
+    let one1 = b.const_("one1", Word::from_u64(1, 1))?;
+    let refill = b.and_("rwait_refill", &load_active, &rwait0)?;
+    let rwait_n1 = b.mux("d_rwait_n1", &issue_en, &one1, &rwait0)?;
+    let rwait_n2 = b.mux("d_rwait_n2", &refill, &z1, &rwait_n1)?;
+    let launch_rwait = b.mux("d_rwait_l", &op_store_in, &z1, &one1)?;
+    let rwait_nxt = b.mux("d_rwait_n", &dma_launch, &launch_rwait, &rwait_n2)?;
+    let _rwait = b.reg_finish(h_rwait, &rwait_nxt)?;
+
+    // =====================================================================
+    // Feed addresses (combinational SRAM reads)
+    // =====================================================================
+    // Transposed A storage: element (i, j) in A slice j, row i. Slice k is
+    // read at row (c - k) during the stream; row i then collects the slice
+    // with k == c - i (a per-row over-slices mux).
+    let mut a_feed_addr = Vec::with_capacity(rows as usize);
+    let mut a_live = Vec::with_capacity(rows as usize);
+    for k in 0..rows {
+        let ck = b.const_(&format!("akc{k}"), Word::from_u64(k as u64, 17))?;
+        let neg = b.const_(
+            &format!("akn{k}"),
+            Word::from_u64(((1u32 << 17) - k) as u64, 17),
+        )?;
+        let t74 = b.lt_u(&format!("akl{k}"), &a_c, &ck)?;
+        let dk = b.add_u(&format!("akd{k}"), &a_c, &neg)?; // c - k (17b)
+        let c_ge = b.not_(&format!("akg{k}"), &t74)?;
+        // The slice's value A[c-k][k] feeds row (c-k); it is valid only for
+        // in-tile rows (c-k < m_t) and in-tile k (k < k_t). The per-PE
+        // window [i+jp, i+jp+k_t) then falls out of the PE pass-throughs.
+        let k_lt_kt = b.lt_u(&format!("akk{k}"), &ck, &kt17)?;
+        let dk_lt_mt = b.lt_u(&format!("akm{k}"), &dk, &mt17)?;
+        let d_lt_kt = b.and_(&format!("akr{k}"), &k_lt_kt, &dk_lt_mt)?;
+        let live = b.and_(&format!("akv{k}"), &c_ge, &d_lt_kt)?;
+        let t72 = b.const_(&format!("akz{k}"), Word::from_u64(0, ab_a))?;
+        let t73 = slc(&mut b, &format!("aks{k}"), &dk, 0, ab_a)?;
+        let raddr = b.mux(&format!("aka{k}"), &live, &t73, &t72)?;
+        a_feed_addr.push(raddr);
+        a_live.push(live);
+    }
+    // col_map[s] = the physical column that computes logical column s, i.e.
+    // the position the B feed for slice s must be timed for. Derived from
+    // colinv (the unique jp with colinv[jp] == s): identity for a healthy
+    // column, the assigned spare for a harvested one. The drain and the B
+    // feed must agree on this, or a spare column's B stream lands on the
+    // wrong systolic diagonal (misaligned with its A stream).
+    let mut colmap17: Vec<Src> = Vec::with_capacity(cols as usize);
+    for s in 0..cols {
+        let cs = b.const_(&format!("cmcs{s}"), Word::from_u64(s as u64, cbw))?;
+        let mut m = cs;
+        for jp in 0..pcols {
+            let cj = slc(
+                &mut b,
+                &format!("cmc{s}_{jp}"),
+                &colinv,
+                jp * cbw,
+                (jp + 1) * cbw,
+            )?;
+            let eq = b.eq(&format!("cmq{s}_{jp}"), &cj, &cs)?;
+            let cjpos = b.const_(&format!("cmj{s}_{jp}"), Word::from_u64(jp as u64, cbw))?;
+            m = b.mux(&format!("cmx{s}_{jp}"), &eq, &cjpos, &m)?;
+        }
+        colmap17.push(b.zero_ext(&format!("cmz{s}"), &m, 17)?);
+    }
+
+    // W feed: b(k, s) in slice s (logical column s), read at address
+    // c - col_map[s] and live over c in [col_map[s], col_map[s]+k_t). The
+    // stream is timed for the PHYSICAL position (so a spare column's B stream
+    // aligns with its A stream); the data is still the logical slice.
+    let z_abw = b.const_("z_abw", Word::from_u64(0, ab_w))?;
+    let mut w_feed_addr = Vec::with_capacity(pcols as usize);
+    for jp in 0..pcols {
+        if jp < cols {
+            let pos = &colmap17[jp as usize];
+            let dk = b.sub_u(&format!("wkd{jp}"), &a_c, pos)?;
+            let t71 = b.lt_u(&format!("wkl{jp}"), &a_c, pos)?;
+            let c_ge = b.not_(&format!("wkg{jp}"), &t71)?;
+            let d_lt_kt = b.lt_u(&format!("wkr{jp}"), &dk, &kt17)?;
+            let live = b.and_(&format!("wkv{jp}"), &c_ge, &d_lt_kt)?;
+            let t70 = slc(&mut b, &format!("wks{jp}"), &dk, 0, ab_w)?;
+            let raddr = b.mux(&format!("wka{jp}"), &live, &t70, &z_abw)?;
+            w_feed_addr.push(raddr);
+        } else {
+            let t69 = b.const_(&format!("wkz{jp}"), Word::from_u64(0, ab_w))?;
+            w_feed_addr.push(t69);
+        }
+    }
+
+    // =====================================================================
+    // A banks (transposed Int8; DMA writes, feed reads)
+    // =====================================================================
+    let mut a_sram: Vec<Vec<SramHandle>> = Vec::with_capacity(2);
+    let mut a_wen: Vec<Vec<Src>> = Vec::with_capacity(2);
+    let mut a_mb_en: Vec<Vec<Src>> = Vec::with_capacity(2);
+    for bb in 0..2u32 {
+        let mut bank_s = Vec::with_capacity(rows as usize);
+        let mut bank_wen = Vec::with_capacity(rows as usize);
+        let mut bank_mb = Vec::with_capacity(rows as usize);
+        let bank_match = onehot(&mut b, &format!("damatch{bb}"), &d_bank_q, 2 + bb)?;
+        let vec_match = onehot(&mut b, &format!("vama{bb}"), &v_cbb, bb)?;
+        for k in 0..rows {
+            let t66 = onehot(&mut b, &format!("awc{bb}_{k}"), &dcol0, k)?;
+            let t67 = b.and_(&format!("awen3{bb}_{k}"), &bank_match, &t66)?;
+            let t68 = b.and_(&format!("awen2{bb}_{k}"), &consume_en, &d_is_a)?;
+            let wen_dma = b.and_(&format!("awen{bb}_{k}"), &t68, &t67)?;
+            // vec pipe A write (ScaleShift/Softmax/SwiGLU dst): outreg byte
+            let k16 = b.const_(&format!("vk16{bb}_{k}"), Word::from_u64(u64::from(k), 16))?;
+            let t147 = b.lt_u(&format!("vawenk{bb}_{k}"), &k16, &v_n)?;
+            let t148 = b.and_(&format!("vawenb{bb}_{k}"), &v_awrite, &vec_match)?;
+            let v_awen = b.and_(&format!("vawen{bb}_{k}"), &t148, &t147)?;
+            let wen = b.or_(&format!("awenx{bb}_{k}"), &wen_dma, &v_awen)?;
+            let waddr_dma = addr_w(&mut b, &format!("awad{bb}_{k}"), &d_row, ab_a)?;
+            let waddr_v = addr_w(&mut b, &format!("vawad{bb}_{k}"), &v_row, ab_a)?;
+            let waddr = b.mux(&format!("awadmx{bb}_{k}"), &v_awen, &waddr_v, &waddr_dma)?;
+            let wdata_v = slc(&mut b, &format!("vawd{bb}_{k}"), &vout_n[k as usize], 0, 8)?;
+            let wdata = b.mux(&format!("awdmx{bb}_{k}"), &v_awen, &wdata_v, &byte0)?;
+            let raddr_feed = a_feed_addr[k as usize];
+            let raddr = b.mux(
+                &format!("aradm{bb}_{k}"),
+                &vec_a_rd,
+                &vec_araddr,
+                &raddr_feed,
+            )?;
+            let mb_e = slc(
+                &mut b,
+                &format!("ambe{bb}_{k}"),
+                &mb_en_a,
+                bb * rows + k,
+                bb * rows + k + 1,
+            )?;
+            let t63 = slc(&mut b, &format!("ambrad{bb}_{k}"), &mb_raddr, 0, ab_a)?;
+            let t64 = slc(&mut b, &format!("ambwd{bb}_{k}"), &mb_wdata, 0, 8)?;
+            let t65 = slc(&mut b, &format!("ambwa{bb}_{k}"), &mb_waddr, 0, ab_a)?;
+            let h = b.sram1rw(
+                &format!("a{bb}_{k}"),
+                a_depth,
+                8,
+                SramWires {
+                    wen,
+                    waddr,
+                    wdata,
+                    ren: z1,
+                    raddr,
+                    mbist_en: mb_e,
+                    mbist_wen: mb_wen,
+                    mbist_waddr: t65,
+                    mbist_wdata: t64,
+                    mbist_raddr: t63,
+                },
+            )?;
+            bank_s.push(h);
+            bank_wen.push(wen);
+            bank_mb.push(mb_e);
+        }
+        a_sram.push(bank_s);
+        a_wen.push(bank_wen);
+        a_mb_en.push(bank_mb);
+    }
+
+    // =====================================================================
+    // W banks (B columns; DMA beat writes, feed reads)
+    // =====================================================================
+    let mut w_sram: Vec<Vec<SramHandle>> = Vec::with_capacity(2);
+    let mut w_wen: Vec<Vec<Src>> = Vec::with_capacity(2);
+    let mut w_mb_en: Vec<Vec<Src>> = Vec::with_capacity(2);
+    for bb in 0..2u32 {
+        let mut bank_s = Vec::with_capacity(pcols as usize);
+        let mut bank_wen = Vec::with_capacity(pcols as usize);
+        let mut bank_mb = Vec::with_capacity(pcols as usize);
+        let bank_match = onehot(&mut b, &format!("dwmatch{bb}"), &d_bank_q, bb)?;
+        for jp in 0..pcols {
+            let in_cols = jp < cols;
+            let wen = if in_cols {
+                let t60 = b.const_(&format!("wwck{bb}_{jp}"), Word::from_u64(jp as u64, 16))?;
+                let t61 = b.lt_u(&format!("wwc{bb}_{jp}"), &t60, &d_cols_q)?;
+                let t62 = b.and_(&format!("wwen2{bb}_{jp}"), &w_write_en, &bank_match)?;
+                b.and_(&format!("wwen{bb}_{jp}"), &t62, &t61)?
+            } else {
+                z1
+            };
+            let waddr = addr_w(&mut b, &format!("wwad{bb}_{jp}"), &w_row, ab_w)?;
+            // Spare slices (jp >= cols) are never loaded: their write data is
+            // a constant zero (wen is gated off for them).
+            let beat_byte = if in_cols {
+                slc(
+                    &mut b,
+                    &format!("wbeat{bb}_{jp}"),
+                    &d_beat,
+                    jp * 8,
+                    jp * 8 + 8,
+                )?
+            } else {
+                b.const_(&format!("wbeatz{bb}_{jp}"), Word::from_u64(0, 8))?
+            };
+            let wdata = if wbits < 8 {
+                slc(&mut b, &format!("wdata{bb}_{jp}"), &beat_byte, 0, wbits)?
+            } else {
+                beat_byte
+            };
+            let mb_e = slc(
+                &mut b,
+                &format!("wmbe{bb}_{jp}"),
+                &mb_en_w,
+                bb * pcols + jp,
+                bb * pcols + jp + 1,
+            )?;
+            let raddr = if in_cols {
+                w_feed_addr[jp as usize]
+            } else {
+                z_abw
+            };
+            let t57 = slc(&mut b, &format!("wmbrad{bb}_{jp}"), &mb_raddr, 0, ab_w)?;
+            let t58 = slc(&mut b, &format!("wmbwd{bb}_{jp}"), &mb_wdata, 0, wbits)?;
+            let t59 = slc(&mut b, &format!("wmbwa{bb}_{jp}"), &mb_waddr, 0, ab_w)?;
+            let h = b.sram1rw(
+                &format!("w{bb}_{jp}"),
+                w_depth,
+                wbits,
+                SramWires {
+                    wen,
+                    waddr,
+                    wdata,
+                    ren: z1,
+                    raddr,
+                    mbist_en: mb_e,
+                    mbist_wen: mb_wen,
+                    mbist_waddr: t59,
+                    mbist_wdata: t58,
+                    mbist_raddr: t57,
+                },
+            )?;
+            bank_s.push(h);
+            bank_wen.push(wen);
+            bank_mb.push(mb_e);
+        }
+        w_sram.push(bank_s);
+        w_wen.push(bank_wen);
+        w_mb_en.push(bank_mb);
+    }
+
+    // =====================================================================
+    // Feed values
+    // =====================================================================
+    // A: per slice k, the gated comb value of the active bank; per row i,
+    // the slice with k == c - i.
+    let z8q = b.const_("z8q", Word::from_u64(0, 8))?;
+    let one8q = b.const_("one8q", Word::from_u64(1, 8))?;
+    let mut a_feed_val = Vec::with_capacity(rows as usize);
+    for k in 0..rows {
+        let comb0 = a_sram[0][k as usize].rdata_comb();
+        let comb1 = a_sram[1][k as usize].rdata_comb();
+        let comb = b.mux(&format!("acomb{k}"), &bank_q, &comb1, &comb0)?;
+        // PE test forces the fed value to 1, but the live-window gate below
+        // must still apply: a continuous 1 would over-accumulate every PE into
+        // a staircase (C[i][j] = kt+mt+nt-2-max(i,j)), while the in-window
+        // pulse (a single k for k_t = 1) yields the intended all-1s.
+        let comb_p = b.mux(&format!("apet{k}"), &petest_q, &one8q, &comb)?;
+        let t56 = b.and_(&format!("agatk2{k}"), &a_busy, &st_stream)?;
+        let gate = b.and_(&format!("agatk{k}"), &t56, &a_live[k as usize])?;
+        let t55 = b.mux(&format!("agatv{k}"), &gate, &comb_p, &z8q)?;
+        a_feed_val.push(t55);
+    }
+    let mut afeed = Vec::with_capacity(rows as usize);
+    for i in 0..rows {
+        let t54 = b.const_(
+            &format!("arin{i}"),
+            Word::from_u64(((1u32 << 17) - i) as u64, 17),
+        )?;
+        let di = b.add_u(&format!("ari{i}"), &a_c, &t54)?; // c - i (17b)
+        let mut acc = z8q;
+        for k in 0..rows {
+            let t53 = b.const_(&format!("arkc{i}_{k}"), Word::from_u64(k as u64, 17))?;
+            let m = b.eq(&format!("arm{i}_{k}"), &di, &t53)?;
+            acc = b.mux(&format!("arf{i}_{k}"), &m, &a_feed_val[k as usize], &acc)?;
+        }
+        afeed.push(acc);
+    }
+    // B: per logical slice s, the gated comb value; per physical column jp,
+    // the slice selected by colinv[jp] (none -> 0).
+    let zwb = b.const_("zwb", Word::from_u64(0, wbits))?;
+    let one_wb = b.const_("one_wb", Word::from_u64(1, wbits))?;
+    let mut w_feed_val = Vec::with_capacity(cols as usize);
+    for s in 0..cols {
+        let comb0 = w_sram[0][s as usize].rdata_comb();
+        let comb1 = w_sram[1][s as usize].rdata_comb();
+        let comb = b.mux(&format!("wcombs{s}"), &bank_q, &comb1, &comb0)?;
+        // PE test: force the fed value to 1 (see the A feed above); the live
+        // window below keeps it a single in-tile pulse per column.
+        let comb_p = b.mux(&format!("bpet{s}"), &petest_q, &one_wb, &comb)?;
+        // Live window timed for the physical position col_map[s] (see the W
+        // feed address above), so a harvested spare column stays aligned.
+        let pos = &colmap17[s as usize];
+        let t51 = b.lt_u(&format!("wls{s}"), &a_c, pos)?;
+        let c_ge = b.not_(&format!("wgs{s}"), &t51)?;
+        let dk = b.sub_u(&format!("wvkd{s}"), &a_c, pos)?;
+        let t48 = b.lt_u(&format!("wvlk{s}"), &dk, &kt17)?;
+        let live = b.and_(&format!("wvlv{s}"), &c_ge, &t48)?;
+        let t47 = b.and_(&format!("wgat2{s}"), &a_busy, &st_stream)?;
+        let gate = b.and_(&format!("wgat{s}"), &t47, &live)?;
+        let t46 = b.mux(&format!("wgtv{s}"), &gate, &comb_p, &zwb)?;
+        w_feed_val.push(t46);
+    }
+    let mut bfeed = Vec::with_capacity(pcols as usize);
+    for jp in 0..pcols {
+        let cj = slc(
+            &mut b,
+            &format!("cin{jp}"),
+            &colinv,
+            jp * cbw,
+            (jp + 1) * cbw,
+        )?;
+        let mut acc = zwb;
+        for s in 0..cols {
+            let t45 = b.const_(&format!("bmc{jp}_{s}"), Word::from_u64(s as u64, cbw))?;
+            let m = b.eq(&format!("bcm{jp}_{s}"), &cj, &t45)?;
+            acc = b.mux(&format!("bfx{jp}_{s}"), &m, &w_feed_val[s as usize], &acc)?;
+        }
+        bfeed.push(acc);
+    }
+
+    // =====================================================================
+    // PE grid (rows x phys_cols): a right, b down, wake en, clear, defect
+    // =====================================================================
+    let mut pe: Vec<Vec<InstanceHandle>> = Vec::with_capacity(rows as usize);
+    let mut en_row = Vec::with_capacity(rows as usize);
+    let mut def_sig: Vec<Vec<Src>> = Vec::with_capacity(rows as usize);
+    for i in 0..rows {
+        let t41 = b.const_(&format!("penc{i}"), Word::from_u64(i as u64, 17))?;
+        let t42 = b.lt_u(&format!("penu{i}"), &a_c, &t41)?;
+        let t43 = b.not_(&format!("penl{i}"), &t42)?;
+        let en_i = b.and_(&format!("pen{i}"), &st_stream, &t43)?;
+        en_row.push(en_i);
+        let mut row_pe: Vec<InstanceHandle> = Vec::with_capacity(pcols as usize);
+        let mut row_def = Vec::with_capacity(pcols as usize);
+        for jp in 0..pcols {
+            let a_in = if jp == 0 {
+                afeed[i as usize]
+            } else {
+                row_pe[jp as usize - 1].out("a_out")?
+            };
+            let b_in = if i == 0 {
+                bfeed[jp as usize]
+            } else {
+                pe[(i - 1) as usize][jp as usize].out("b_out")?
+            };
+            let def = slc(
+                &mut b,
+                &format!("def{i}_{jp}"),
+                &defect_inj,
+                i * pcols + jp,
+                i * pcols + jp + 1,
+            )?;
+            row_def.push(def);
+            let h = b.instance(
+                &format!("pe_{i}_{jp}"),
+                pe_name,
+                &[
+                    ("clk", clk),
+                    ("rst_n", rst_n),
+                    ("a_in", a_in),
+                    ("b_in", b_in),
+                    ("en", en_i),
+                    ("defect_inj", def),
+                    ("clear", pe_clear),
+                ],
+            )?;
+            row_pe.push(h);
+        }
+        def_sig.push(row_def);
+        pe.push(row_pe);
+    }
+    // =====================================================================
+    // Drain: acc row mux (per physical column) -> colinv mux (per logical)
+    // -> C-fifo -> C RMW write.
+    // =====================================================================
+    let mut acc_col = Vec::with_capacity(pcols as usize);
+    for jp in 0..pcols {
+        let mut m = z32;
+        for i in 0..rows {
+            let t40 = b.const_(&format!("dcqi{jp}_{i}"), Word::from_u64(i as u64, 8))?;
+            let sel = b.eq(&format!("dcq{jp}_{i}"), &a_d, &t40)?;
+            m = b.mux(
+                &format!("dcm{jp}_{i}"),
+                &sel,
+                &pe[i as usize][jp as usize].out("acc")?,
+                &m,
+            )?;
+        }
+        acc_col.push(m);
+    }
+    let mut drain_words = Vec::with_capacity(cols as usize);
+    let mut assigned: Vec<Src> = Vec::with_capacity(cols as usize);
+    for s in 0..cols {
+        let mut m = z32;
+        let mut asg = z1;
+        for jp in 0..pcols {
+            let cj = slc(
+                &mut b,
+                &format!("dcin{s}_{jp}"),
+                &colinv,
+                jp * cbw,
+                (jp + 1) * cbw,
+            )?;
+            let t39 = b.const_(&format!("dscm{s}_{jp}"), Word::from_u64(s as u64, cbw))?;
+            let sel = b.eq(&format!("dsc{s}_{jp}"), &cj, &t39)?;
+            m = b.mux(&format!("dsm{s}_{jp}"), &sel, &acc_col[jp as usize], &m)?;
+            asg = b.or_(&format!("dsg{s}_{jp}"), &asg, &sel)?;
+        }
+        assigned.push(asg);
+        drain_words.push(m);
+    }
+    let fifo_in = concat(&mut b, "fifo_in", &drain_words, 32)?;
+    let c_fifo = b.fifo(
+        "c_fifo",
+        fifo_depth,
+        cols * 32,
+        FifoWires {
+            in_valid: dr_push,
+            in_data: fifo_in,
+            out_ready: dr_write,
+        },
+    )?;
+    // =====================================================================
+    // C banks (drain RMW write; comb reads for store / selftest)
+    // =====================================================================
+    let mut c_sram: Vec<Vec<SramHandle>> = Vec::with_capacity(2);
+    let mut c_wen: Vec<Vec<Src>> = Vec::with_capacity(2);
+    let mut c_mb_en: Vec<Vec<Src>> = Vec::with_capacity(2);
+    let dr_wrow_c = addr_w(&mut b, "dr_wrow_c", &dr_wrow, ab_c)?;
+    for bb in 0..2u32 {
+        let mut bank_s = Vec::with_capacity(cols as usize);
+        let mut bank_wen = Vec::with_capacity(cols as usize);
+        let mut bank_mb = Vec::with_capacity(cols as usize);
+        let arr_on = if bb == 0 { arr_c0 } else { arr_c1 };
+        let t38 = onehot(&mut b, &format!("cmatch{bb}"), &d_bank_q, 4 + bb)?;
+        let store_on = b.and_(&format!("cstore{bb}"), &d_run, &t38)?;
+        let t37 = onehot(&mut b, &format!("crdb{bb}"), &c_rd_bank, bb)?;
+        let crd_on = b.and_(&format!("crrd{bb}"), &c_rd_en, &t37)?;
+        let bank_match_c = onehot(&mut b, &format!("cwk{bb}"), &bank_q, bb)?;
+        let vec_match_c = onehot(&mut b, &format!("vcma{bb}"), &v_cbb, bb)?;
+        for s in 0..cols {
+            let t32 = b.const_(&format!("crz{bb}_{s}"), Word::from_u64(0, ab_c))?;
+            let t33 = addr_w(&mut b, &format!("crdrain{bb}_{s}"), &a_d, ab_c)?;
+            let t34 = b.mux(&format!("craddr3{bb}_{s}"), &arr_on, &t33, &t32)?;
+            let t35 = addr_w(&mut b, &format!("crstore{bb}_{s}"), &d_row, ab_c)?;
+            let t36 = b.mux(&format!("craddr2{bb}_{s}"), &store_on, &t35, &t34)?;
+            // raddr priority: c_rd > vec read > store > drain (mutually
+            // exclusive per the sequencer bank masks)
+            let t146 = b.mux(&format!("cradv{bb}_{s}"), &vec_crd, &vec_craddr, &t36)?;
+            let raddr = b.mux(&format!("craddr{bb}_{s}"), &crd_on, &c_rd_addr, &t146)?;
+            // Registered read: the drain RMW (row a_d) or the selftest c_rd
+            // (row c_rd_addr). Mutually exclusive per the bank masks.
+            let ren_drain = b.and_(&format!("cren2{bb}_{s}"), &dr_push, &arr_on)?;
+            let t145 = b.or_(&format!("crenv{bb}_{s}"), &ren_drain, &vec_crd)?;
+            let ren = b.or_(&format!("cren{bb}_{s}"), &crd_on, &t145)?;
+            let mb_e = slc(
+                &mut b,
+                &format!("cmbe{bb}_{s}"),
+                &mb_en_c,
+                bb * cols + s,
+                bb * cols + s + 1,
+            )?;
+            // Drain RMW: wdata = zero ? fifo : (C_rdata + fifo), where C_rdata
+            // is this SRAM's own 1-cycle registered read (issued at a_d = R,
+            // consumed at a_d = R+1). The write only fires for assigned,
+            // in-tile logical columns. The vec pipe (SiLU/RmsNorm) and the
+            // transpose write (slice v_row, row v_te) use the same port as
+            // direct writes (sel high -> wdata = add).
+            let fifo_w = c_fifo.out_data_slice(32 * s, 32 * (s + 1));
+            let t31 = b.const_(&format!("sntc{bb}_{s}"), Word::from_u64(s as u64, 8))?;
+            let s_lt_nt = b.lt_u(&format!("snt{bb}_{s}"), &t31, &nt_q)?;
+            let t29 = b.and_(
+                &format!("cwen3{bb}_{s}"),
+                &s_lt_nt,
+                &assigned[s as usize].clone(),
+            )?;
+            let t30 = b.and_(&format!("cwen2{bb}_{s}"), &dr_write, &bank_match_c)?;
+            let wen_drain = b.and_(&format!("cwen{bb}_{s}"), &t30, &t29)?;
+            let s16 = b.const_(&format!("vs16{bb}_{s}"), Word::from_u64(u64::from(s), 16))?;
+            let t143 = b.lt_u(&format!("vcwenk{bb}_{s}"), &s16, &v_n)?;
+            let t144 = b.and_(&format!("vcwenb{bb}_{s}"), &v_cwrite, &vec_match_c)?;
+            let v_cwen = b.and_(&format!("vcwen{bb}_{s}"), &t144, &t143)?;
+            let t142 = b.eq(&format!("vteq{bb}_{s}"), &v_row, &s16)?;
+            // Bank-selected: only the destination C bank takes the TE write.
+            let t142b = b.and_(&format!("vtewenb{bb}_{s}"), &vec_match_c, &t142)?;
+            let te_wen = b.and_(&format!("vtewen{bb}_{s}"), &te_we, &t142b)?;
+            let t141 = b.or_(&format!("cwenvx{bb}_{s}"), &v_cwen, &te_wen)?;
+            let wen = b.or_(&format!("cwenx{bb}_{s}"), &wen_drain, &t141)?;
+            let t140 = b.or_(&format!("crsv{bb}_{s}"), &v_cwen, &te_wen)?;
+            let rmw_sel = b.or_(&format!("crs{bb}_{s}"), &zero_q, &t140)?;
+            let t103 = b.mux(
+                &format!("crav{bb}_{s}"),
+                &v_cwen,
+                &vout_n[s as usize],
+                &fifo_w,
+            )?;
+            let rmw_add = b.mux(&format!("cra{bb}_{s}"), &te_wen, &te_data, &t103)?;
+            let waddr_v = addr_w(&mut b, &format!("vcwad{bb}_{s}"), &v_row, ab_c)?;
+            let waddr_te = addr_w(&mut b, &format!("vtead{bb}_{s}"), &v_te, ab_c)?;
+            let t101 = b.mux(&format!("cwadv{bb}_{s}"), &v_cwen, &waddr_v, &dr_wrow_c)?;
+            let waddr = b.mux(&format!("cwadx{bb}_{s}"), &te_wen, &waddr_te, &t101)?;
+            let t26 = slc(&mut b, &format!("cmbrad{bb}_{s}"), &mb_raddr, 0, ab_c)?;
+            let t27 = slc(&mut b, &format!("cmbwa{bb}_{s}"), &mb_waddr, 0, ab_c)?;
+            let t28 = b.sram1rw_rmw_add_mux(
+                &format!("c{bb}_{s}"),
+                c_depth,
+                32,
+                &rmw_sel,
+                &rmw_add,
+                SramWires {
+                    wen,
+                    waddr,
+                    wdata: z32,
+                    ren,
+                    raddr,
+                    mbist_en: mb_e,
+                    mbist_wen: mb_wen,
+                    mbist_waddr: t27,
+                    mbist_wdata: mb_wdata,
+                    mbist_raddr: t26,
+                },
+            )?;
+            bank_s.push(t28);
+            bank_wen.push(wen);
+            bank_mb.push(mb_e);
+        }
+        c_sram.push(bank_s);
+        c_wen.push(bank_wen);
+        c_mb_en.push(bank_mb);
+    }
+    // ---- vec row latches (finish: the banks' comb reads feed the next
+    //      state; zero-latency rdata_comb, captured on the same edge) ----
+    for s in 0..cols {
+        let csel = b.mux(
+            &format!("v_rcsel{s}"),
+            &v_cbb_src,
+            &c_sram[1][s as usize].rdata_comb(),
+            &c_sram[0][s as usize].rdata_comb(),
+        )?;
+        let t100 = b.mux(
+            &format!("v_rcnxt{s}"),
+            &vrowc_en,
+            &csel,
+            &h_vrowc[s as usize].out(),
+        )?;
+        b.reg_finish(h_vrowc[s as usize], &t100)?;
+    }
+    for s in 0..rows {
+        let asel = b.mux(
+            &format!("v_rasel{s}"),
+            &v_cbb,
+            &a_sram[1][s as usize].rdata_comb(),
+            &a_sram[0][s as usize].rdata_comb(),
+        )?;
+        let t7 = b.mux(
+            &format!("v_ranxt{s}"),
+            &vec_a_rd,
+            &asel,
+            &h_vrowa[s as usize].out(),
+        )?;
+        b.reg_finish(h_vrowa[s as usize], &t7)?;
+    }
+    // ---- C-store request data (chunk of the store bank's comb row) ----
+    let mut row0_words = Vec::with_capacity(cols as usize);
+    let mut row1_words = Vec::with_capacity(cols as usize);
+    for s in 0..cols {
+        row0_words.push(c_sram[0][s as usize].rdata_comb());
+        row1_words.push(c_sram[1][s as usize].rdata_comb());
+    }
+    let c_row0 = concat(&mut b, "c_row0", &row0_words, 32)?;
+    let c_row1 = concat(&mut b, "c_row1", &row1_words, 32)?;
+    let c_row_st = b.mux("c_row_st", &d_is_c1, &c_row1, &c_row0)?;
+    let mut chunk_words = Vec::with_capacity(wpc as usize);
+    for w in 0..wpc {
+        let mut m = z32;
+        for c in 0..chm {
+            let idx = c * wpc + w;
+            if idx < cols {
+                let arm = slc(
+                    &mut b,
+                    &format!("crd_{w}_{c}"),
+                    &c_row_st,
+                    idx * 32,
+                    idx * 32 + 32,
+                )?;
+                let t24 = b.const_(&format!("crdk_{w}_{c}"), Word::from_u64(c as u64, 7))?;
+                let t25 = b.eq(&format!("crdc_{w}_{c}"), &dch0, &t24)?;
+                m = b.mux(&format!("crdm_{w}_{c}"), &t25, &arm, &m)?;
+            }
+        }
+        chunk_words.push(m);
+    }
+    let req_data_chunk = concat(&mut b, "rd_data", &chunk_words, 32)?;
+    let rd_nxt = b.mux("d_rd_n", &store_active, &req_data_chunk, &h_rd.out())?;
+    let req_data = b.reg_finish(h_rd, &rd_nxt)?;
+
+    // =====================================================================
+    // Counters: mac_count (en_eff popcount) + sram_count (access popcount)
+    // =====================================================================
+    let mut eff_bits: Vec<Src> = Vec::with_capacity((rows * pcols) as usize);
+    for i in 0..rows {
+        // Rows beyond the tile are not drained and must not count MACs.
+        let ti_i = b.const_(&format!("miic{i}"), Word::from_u64(i as u64, 17))?;
+        let i_lt_mt = b.lt_u(&format!("miim{i}"), &ti_i, &mt17)?;
+        for jp in 0..pcols {
+            let ij = i + jp;
+            let t22 = b.const_(&format!("mgc{i}_{jp}"), Word::from_u64(ij as u64, 17))?;
+            let t23 = b.lt_u(&format!("mgeu{i}_{jp}"), &a_c, &t22)?;
+            let c_ge = b.not_(&format!("mge{i}_{jp}"), &t23)?;
+            let t21 = b.const_(&format!("mlc{i}_{jp}"), Word::from_u64(ij as u64, 17))?;
+            let lim = b.add_u(&format!("mlim{i}_{jp}"), &kt17, &t21)?;
+            let c_lt = b.lt_u(&format!("mlt{i}_{jp}"), &a_c, &lim)?;
+            let cj = slc(
+                &mut b,
+                &format!("mci{i}_{jp}"),
+                &colinv,
+                jp * cbw,
+                (jp + 1) * cbw,
+            )?;
+            let t20 = b.const_(&format!("mcc{i}_{jp}"), Word::from_u64(cols as u64, cbw))?;
+            let assigned_jp = b.lt_u(&format!("mca{i}_{jp}"), &cj, &t20)?;
+            let t16 = b.and_(&format!("mef5{i}_{jp}"), &c_lt, &assigned_jp)?;
+            let t17 = b.and_(&format!("mef4{i}_{jp}"), &c_ge, &t16)?;
+            let t18 = b.not_(&format!("mef3{i}_{jp}"), &def_sig[i as usize][jp as usize])?;
+            let t19a = b.and_(&format!("mef2a{i}_{jp}"), &en_row[i as usize], &t18)?;
+            let t19 = b.and_(&format!("mef2{i}_{jp}"), &t19a, &i_lt_mt)?;
+            let eff = b.and_(&format!("mef{i}_{jp}"), &t19, &t17)?;
+            eff_bits.push(eff);
+        }
+    }
+    let mac_inc = popcount_add(&mut b, "mac_inc", &eff_bits)?;
+    let mac_inc40 = addr_w(&mut b, "mac_inc40", &mac_inc, 40)?;
+    let mac_count = b.reg_rmw_add("mac_cnt", &mac_inc40, Word::from_u64(0, 40))?;
+
+    let mut sram_bits: Vec<Src> = Vec::with_capacity((2 * rows + 2 * pcols + 2 * cols) as usize);
+    for bb in 0..2u32 {
+        let feed_a = b.and_(
+            &format!("sfa{bb}"),
+            &st_stream,
+            &if bb == 0 { arr_a0 } else { arr_a1 },
+        )?;
+        let feed_w = b.and_(
+            &format!("sfw{bb}"),
+            &st_stream,
+            &if bb == 0 { arr_w0 } else { arr_w1 },
+        )?;
+        for k in 0..rows {
+            let t15 = b.or_(
+                &format!("sact_a2{bb}_{k}"),
+                &feed_a,
+                &a_wen[bb as usize][k as usize].clone(),
+            )?;
+            let act = b.or_(
+                &format!("sact_a{bb}_{k}"),
+                &t15,
+                &a_mb_en[bb as usize][k as usize].clone(),
+            )?;
+            sram_bits.push(act);
+        }
+        for jp in 0..pcols {
+            let t14 = b.or_(
+                &format!("sact_w2{bb}_{jp}"),
+                &feed_w,
+                &w_wen[bb as usize][jp as usize].clone(),
+            )?;
+            let act = b.or_(
+                &format!("sact_w{bb}_{jp}"),
+                &t14,
+                &w_mb_en[bb as usize][jp as usize].clone(),
+            )?;
+            sram_bits.push(act);
+        }
+    }
+    for bb in 0..2u32 {
+        let arr_on = if bb == 0 { arr_c0 } else { arr_c1 };
+        let dr_ren = b.and_(&format!("sdr{bb}"), &dr_push, &arr_on)?;
+        let t13 = onehot(&mut b, &format!("ssco{bb}"), &d_bank_q, 4 + bb)?;
+        let store_on = b.and_(&format!("ssto{bb}"), &d_run, &t13)?;
+        let t12 = onehot(&mut b, &format!("scrb{bb}"), &c_rd_bank, bb)?;
+        let crd_on = b.and_(&format!("scrd{bb}"), &c_rd_en, &t12)?;
+        for s in 0..cols {
+            let t9 = b.or_(&format!("sact_c4{bb}_{s}"), &store_on, &crd_on)?;
+            let t10 = b.or_(&format!("sact_c3{bb}_{s}"), &dr_ren, &t9)?;
+            let t11 = b.or_(
+                &format!("sact_c2{bb}_{s}"),
+                &t10,
+                &c_wen[bb as usize][s as usize].clone(),
+            )?;
+            let act = b.or_(
+                &format!("sact_c{bb}_{s}"),
+                &t11,
+                &c_mb_en[bb as usize][s as usize].clone(),
+            )?;
+            sram_bits.push(act);
+        }
+    }
+    let sram_inc = popcount_add(&mut b, "sram_inc", &sram_bits)?;
+    let sram_inc40 = addr_w(&mut b, "sram_inc40", &sram_inc, 40)?;
+    let sram_count = b.reg_rmw_add("sram_cnt", &sram_inc40, Word::from_u64(0, 40))?;
+
+    // =====================================================================
+    // MBIST readback latches + c_rd latch (wide registered outputs)
+    // =====================================================================
+    let mut mb_a_parts = Vec::with_capacity((2 * rows) as usize);
+    for bb in 0..2u32 {
+        for k in 0..rows {
+            mb_a_parts.push(a_sram[bb as usize][k as usize].mbist_rdata());
+        }
+    }
+    let mb_a_c = concat(&mut b, "mba_c", &mb_a_parts, 8)?;
+    let mb_a_q = b.reg("mb_a_q", &mb_a_c, Word::from_u64(0, 2 * rows * 8), None)?;
+    let mut mb_w_parts = Vec::with_capacity((2 * pcols) as usize);
+    for bb in 0..2u32 {
+        for jp in 0..pcols {
+            mb_w_parts.push(w_sram[bb as usize][jp as usize].mbist_rdata());
+        }
+    }
+    let mb_w_c = concat(&mut b, "mbw_c", &mb_w_parts, wbits)?;
+    let mb_w_q = b.reg(
+        "mb_w_q",
+        &mb_w_c,
+        Word::from_u64(0, 2 * pcols * wbits),
+        None,
+    )?;
+    let mut mb_c_parts = Vec::with_capacity((2 * cols) as usize);
+    for bb in 0..2u32 {
+        for s in 0..cols {
+            mb_c_parts.push(c_sram[bb as usize][s as usize].mbist_rdata());
+        }
+    }
+    let mb_c_c = concat(&mut b, "mbc_c", &mb_c_parts, 32)?;
+    let mb_c_q = b.reg("mb_c_q", &mb_c_c, Word::from_u64(0, 2 * cols * 32), None)?;
+
+    // Holding latch: capture the comb C row while `c_rd_en` is high, hold
+    // the last captured row afterwards (readback-friendly).
+    let c_row_sel = b.mux("c_row_sel", &c_rd_bank, &c_row1, &c_row0)?;
+    let h_crd = b.reg_new("c_rd_q", Word::from_u64(0, cols * 32), None)?;
+    let crd0 = h_crd.out();
+    let t8 = b.mux("c_rd_n", &c_rd_en, &c_row_sel, &crd0)?;
+    let c_rd_q = b.reg_finish(h_crd, &t8)?;
+
+    // bank masks (registered)
+    //
+    // As for the vector pipe, each (busy, mask) pair must be atomic: the
+    // mask is latched on the launch edge (from the launch-time input bank,
+    // whose latched copy settles at this same edge) and held while the
+    // unit is busy. A purely derived mask register would lag busy by one
+    // cycle and open a hole in the sequencer's bank-conflict check.
+    let mut am = Vec::with_capacity(6);
+    for i in 0..6u32 {
+        let odd = Word::from_u64(if i % 2 == 1 { 1 } else { 0 }, 1);
+        let even = Word::from_u64(if i % 2 == 0 { 1 } else { 0 }, 1);
+        let t4 = b.const_(&format!("ame{i}"), even)?;
+        let t5 = b.const_(&format!("amo{i}"), odd)?;
+        let t6 = b.mux(&format!("am{i}"), &bank_q, &t5, &t4)?;
+        am.push(t6);
+    }
+    let arr_mask_c = concat(&mut b, "arr_mask_c", &am, 1)?;
+    let am_even = b.const_("am_even", Word::from_u64(0b010101, 6))?;
+    let am_odd = b.const_("am_odd", Word::from_u64(0b101010, 6))?;
+    let am_launch = b.mux("am_l", &arr_bank, &am_odd, &am_even)?;
+    let am_hold = b.mux("am_h", &abusy0, &arr_mask_c, &mask0_6)?;
+    let t3 = b.mux("am_nxt", &arr_launch, &am_launch, &am_hold)?;
+    let arr_mask_q = b.reg("arr_mask_q", &t3, Word::from_u64(0, 6), None)?;
+    let mut dm = Vec::with_capacity(6);
+    for i in 0..6u32 {
+        let t2 = onehot(&mut b, &format!("dmk{i}"), &d_bank_q, i)?;
+        dm.push(t2);
+    }
+    let dma_mask_c = concat(&mut b, "dma_mask_c", &dm, 1)?;
+    let mut dm_in = Vec::with_capacity(6);
+    for i in 0..6u32 {
+        let t0 = onehot(&mut b, &format!("dmki{i}"), &dma_bank, i)?;
+        dm_in.push(t0);
+    }
+    let dma_mask_in_c = concat(&mut b, "dma_mask_in_c", &dm_in, 1)?;
+    let dm_hold = b.mux("dma_mask_h", &drun0, &dma_mask_c, &mask0_6)?;
+    let t1 = b.mux("dma_mask_n", &dma_launch, &dma_mask_in_c, &dm_hold)?;
+    let dma_mask_q = b.reg("dma_mask_q", &t1, Word::from_u64(0, 6), None)?;
+
+    // ---- drive outputs ----
+    b.drive_output(o_req_valid, &req_valid)?;
+    b.drive_output(o_req_addr, &req_addr)?;
+    b.drive_output(o_req_we, &req_we)?;
+    b.drive_output(o_req_data, &req_data)?;
+    b.drive_output(o_arr_busy, &a_busy)?;
+    b.drive_output(o_dma_busy, &d_run)?;
+    b.drive_output(o_arr_mask, &arr_mask_q)?;
+    b.drive_output(o_dma_mask, &dma_mask_q)?;
+    b.drive_output(o_c_rd, &c_rd_q)?;
+    b.drive_output(o_mb_a, &mb_a_q)?;
+    b.drive_output(o_mb_w, &mb_w_q)?;
+    b.drive_output(o_mb_c, &mb_c_q)?;
+    b.drive_output(o_macs, &mac_count)?;
+    b.drive_output(o_srams, &sram_count)?;
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use k4npu_hdl::sim::CycleSim;
+    use k4npu_ir::Precision;
+
+    fn test_cfg() -> HwConfig {
+        HwConfig {
+            model: "core-test".into(),
+            tech: "t".into(),
+            pe_rows: 8,
+            pe_cols: 8,
+            precision: Precision::Int8,
+            weight_sram_kb: 32,
+            act_sram_kb: 32,
+            acc_sram_kb: 16,
+            dma_bus_bits: 128,
+            vector_lanes: 8,
+            fifo_depth: 16,
+            spare_pe_cols: 1,
+            spare_sram_rows: 1,
+            dse: Default::default(),
+        }
+    }
+
+    /// Mini off-chip memory: 1-cycle read latency, stores clamp to length.
+    struct Ext {
+        mem: Vec<u8>,
+        /// read issued last cycle -> data fed on the next cycle
+        pending: Option<u32>,
+    }
+
+    impl Ext {
+        fn new(len: usize) -> Self {
+            Ext {
+                mem: vec![0u8; len],
+                pending: None,
+            }
+        }
+
+        /// One harness step: feed the pending read, step, harvest the request.
+        fn step(&mut self, sim: &mut CycleSim, bus: u32) {
+            if let Some(a) = self.pending {
+                let mut w = Word::new(bus);
+                let nb = (bus / 8) as usize;
+                for i in 0..nb {
+                    let byte = self.mem.get(a as usize + i).copied().unwrap_or(0);
+                    let c = i / 8;
+                    let s = (i % 8) * 8;
+                    w.chunks[c] |= (byte as u64) << s;
+                }
+                sim.set_input("dma_rdata", &w).expect("dma_rdata");
+                self.pending = None;
+            }
+            sim.step();
+            if sim.output("dma_req_valid").expect("rv").as_u64() != 0 {
+                let addr = sim.output("dma_req_addr").expect("ra").as_u64() as u32;
+                if sim.output("dma_req_we").expect("rw").as_u64() != 0 {
+                    let data = sim.output("dma_req_data").expect("rd");
+                    let nb = (bus / 8) as usize;
+                    for i in 0..nb {
+                        let pos = 8 * i;
+                        let chunk = pos / 64;
+                        let shift = (pos % 64) as u32;
+                        let byte = ((data.chunks[chunk] >> shift) & 0xff) as u8;
+                        if let Some(slot) = self.mem.get_mut(addr as usize + i) {
+                            *slot = byte;
+                        }
+                    }
+                } else {
+                    self.pending = Some(addr);
+                }
+            }
+        }
+
+        /// Step until `cond` holds (bounded).
+        fn run_until(
+            &mut self,
+            sim: &mut CycleSim,
+            bus: u32,
+            mut cond: impl FnMut(&CycleSim) -> bool,
+        ) {
+            for _ in 0..200_000 {
+                if cond(sim) {
+                    return;
+                }
+                self.step(sim, bus);
+            }
+            panic!("run_until: condition not met in 200k cycles");
+        }
+    }
+
+    fn a_val(i: u32, k: u32) -> i8 {
+        ((i * 7 + k * 3) % 13) as i8 - 6
+    }
+    fn w_val(k: u32, j: u32) -> i8 {
+        ((k * 5 + j * 11) % 11) as i8 - 5
+    }
+
+    /// Golden 8x8x8 Int8 matmul: C[i][j] = sum_k a(i,k) * w(k,j).
+    fn golden_c() -> [[i32; 8]; 8] {
+        let mut c = [[0i32; 8]; 8];
+        for i in 0..8u32 {
+            for j in 0..8u32 {
+                for k in 0..8u32 {
+                    c[i as usize][j as usize] += i32::from(a_val(i, k)) * i32::from(w_val(k, j));
+                }
+            }
+        }
+        c
+    }
+
+    fn word_of(row: &Word, w: u32) -> i32 {
+        let mut v = Word::new(32);
+        for bit in 0..32u32 {
+            let pos = w * 32 + bit;
+            let chunk = (pos / 64) as usize;
+            let shift = pos % 64;
+            if (row.chunks[chunk] >> shift) & 1 == 1 {
+                v.set_bit(bit, 1);
+            }
+        }
+        v.as_i64() as i32
+    }
+
+    #[test]
+    fn core_build_smoke() {
+        let mut ctx = Context::new();
+        build_core(&mut ctx, &test_cfg()).expect("build");
+        ctx.check().expect("check");
+        let mut sim = CycleSim::new(&ctx, CORE).expect("sim");
+        for _ in 0..5 {
+            sim.set_input_u64("rst_n", 0).expect("rst");
+            sim.step();
+        }
+        sim.set_input_u64("rst_n", 1).expect("rst");
+        for _ in 0..5 {
+            sim.step();
+        }
+        assert_eq!(sim.output("arr_busy").expect("b").as_u64(), 0, "idle");
+        assert_eq!(sim.output("dma_busy").expect("b").as_u64(), 0, "idle");
+    }
+
+    #[test]
+    fn core_dma_matmul_roundtrip() {
+        let cfg = test_cfg();
+        let bus = cfg.dma_bus_bits;
+        let mut ctx = Context::new();
+        build_core(&mut ctx, &cfg).expect("build");
+        ctx.check().expect("check");
+        let mut sim = CycleSim::new(&ctx, CORE).expect("sim");
+        let c = golden_c();
+
+        // ext layout: A row-major (i outer, k inner: e = i*k_t + k) @0 (64B),
+        // W row-major (k outer, j inner) @64 (64B), C row-major @128 (256B).
+        // The A load writes (row = e/dma_cols, slice = e%dma_cols), so the
+        // off-chip A tile must be laid out with i as the row index.
+        let mut ext = Ext::new(384);
+        for i in 0..8u32 {
+            for k in 0..8u32 {
+                ext.mem[i as usize * 8 + k as usize] = a_val(i, k) as u8;
+            }
+        }
+        for k in 0..8u32 {
+            for j in 0..8u32 {
+                ext.mem[64 + k as usize * 8 + j as usize] = w_val(k, j) as u8;
+            }
+        }
+
+        // reset
+        for _ in 0..2 {
+            sim.set_input_u64("rst_n", 0).expect("rst");
+            sim.step();
+        }
+        sim.set_input_u64("rst_n", 1).expect("rst");
+        // Identity harvest map: colinv[jp] = jp for real columns, NONE (=
+        // cols) for the spare physical column.
+        let cols_q = cfg.pe_cols;
+        let pcols_q = cfg.phys_cols();
+        let cbw_q = k4npu_hdl::build::addr_bits(pcols_q);
+        let mut colinv_val = 0u64;
+        for jp in 0..pcols_q {
+            let val = if jp < cols_q { jp } else { cols_q };
+            colinv_val |= (val as u64) << (cbw_q * jp);
+        }
+        sim.set_input_u64("colinv", colinv_val).expect("colinv");
+
+        // DMA load: 8x8 tile into bank `bank` at off-chip `addr`
+        let dma_load = |sim: &mut CycleSim, ext: &mut Ext, bank: u64, addr: u64| {
+            sim.set_input_u64("dma_go", 1).expect("dma_go");
+            sim.set_input_u64("dma_op", 0).expect("dma_op");
+            sim.set_input_u64("dma_bank", bank).expect("dma_bank");
+            sim.set_input_u64("dma_ext", addr).expect("dma_ext");
+            sim.set_input_u64("dma_rows", 8).expect("dma_rows");
+            sim.set_input_u64("dma_cols", 8).expect("dma_cols");
+            ext.step(sim, bus); // launch edge (first read issued for loads)
+            sim.set_input_u64("dma_go", 0).expect("dma_go");
+            ext.run_until(sim, bus, |s| s.output("dma_busy").expect("b").as_u64() == 1);
+            ext.run_until(sim, bus, |s| s.output("dma_busy").expect("b").as_u64() == 0);
+        };
+        dma_load(&mut sim, &mut ext, 2, 0); // A -> A0
+        dma_load(&mut sim, &mut ext, 0, 64); // W -> W0
+
+        // compute one 8x8x8 tile; returns the busy-cycle count
+        let compute = |sim: &mut CycleSim, ext: &mut Ext, zero: u64| -> u64 {
+            sim.set_input_u64("arr_go", 1).expect("arr_go");
+            sim.set_input_u64("arr_kt", 8).expect("arr_kt");
+            sim.set_input_u64("arr_mt", 8).expect("arr_mt");
+            sim.set_input_u64("arr_nt", 8).expect("arr_nt");
+            sim.set_input_u64("arr_zero", zero).expect("arr_zero");
+            sim.set_input_u64("arr_bank", 0).expect("arr_bank");
+            sim.set_input_u64("arr_pe_test", 0).expect("arr_pe_test");
+            ext.step(sim, bus); // launch edge
+            sim.set_input_u64("arr_go", 0).expect("arr_go");
+            ext.run_until(sim, bus, |s| s.output("arr_busy").expect("b").as_u64() == 1);
+            // Count the edges taken while busy is high (= tile_cycles).
+            let mut n = 0u64;
+            loop {
+                if sim.output("arr_busy").expect("b").as_u64() == 0 {
+                    break;
+                }
+                ext.step(sim, bus);
+                n += 1;
+            }
+            n
+        };
+
+        // tile_cycles(kt=8, mt=8) = kt + 2*mt + pcols - 1 = 8 + 16 + 9 - 1
+        // = 32 (the stream sweeps the full physical width pcols, not the
+        // 8 logical output columns).
+        assert_eq!(compute(&mut sim, &mut ext, 1), 32, "tile 1");
+        assert_eq!(compute(&mut sim, &mut ext, 0), 32, "tile 2 (RMW)");
+
+        // read C rows back through the selftest port: C == 2 * (A*W)
+        for i in 0..8u32 {
+            sim.set_input_u64("c_rd_bank", 0).expect("c_rd_bank");
+            sim.set_input_u64("c_rd_addr", i as u64).expect("c_rd_addr");
+            sim.set_input_u64("c_rd_en", 1).expect("c_rd_en");
+            ext.step(&mut sim, bus);
+            sim.set_input_u64("c_rd_en", 0).expect("c_rd_en");
+            ext.step(&mut sim, bus);
+            let row = sim.output("c_rd_data").expect("crd").clone();
+            for j in 0..8u32 {
+                assert_eq!(
+                    word_of(&row, j),
+                    2 * c[i as usize][j as usize],
+                    "C[{i}][{j}]"
+                );
+            }
+        }
+
+        // store C off-chip and check the byte pattern
+        sim.set_input_u64("dma_go", 1).expect("dma_go");
+        sim.set_input_u64("dma_op", 1).expect("dma_op");
+        sim.set_input_u64("dma_bank", 4).expect("dma_bank");
+        sim.set_input_u64("dma_ext", 128).expect("dma_ext");
+        sim.set_input_u64("dma_rows", 8).expect("dma_rows");
+        sim.set_input_u64("dma_cols", 8).expect("dma_cols");
+        ext.step(&mut sim, bus);
+        sim.set_input_u64("dma_go", 0).expect("dma_go");
+        ext.run_until(&mut sim, bus, |s| {
+            s.output("dma_busy").expect("b").as_u64() == 1
+        });
+        ext.run_until(&mut sim, bus, |s| {
+            s.output("dma_busy").expect("b").as_u64() == 0
+        });
+
+        for i in 0..8u32 {
+            for j in 0..8u32 {
+                let off = 128 + (i * 8 + j) as usize * 4;
+                let v = i32::from_le_bytes([
+                    ext.mem[off],
+                    ext.mem[off + 1],
+                    ext.mem[off + 2],
+                    ext.mem[off + 3],
+                ]);
+                assert_eq!(v, 2 * c[i as usize][j as usize], "ext C[{i}][{j}]");
+            }
+        }
+
+        // exactly kt*mt*nt MACs per tile, two tiles
+        let macs = sim.output("mac_count").expect("macs").as_u64();
+        assert_eq!(macs, 2 * 8 * 8 * 8, "mac_count");
+        assert!(
+            sim.output("sram_count").expect("srams").as_u64() > 0,
+            "sram_count"
+        );
+    }
+
+    // =================================================================
+    // Vector pipe golden tests (vs k4npu_ir::fp, bit-exact)
+    // =================================================================
+
+    fn v_dma_load(sim: &mut CycleSim, ext: &mut Ext, bus: u32, bank: u64, addr: u64) {
+        sim.set_input_u64("dma_go", 1).expect("dma_go");
+        sim.set_input_u64("dma_op", 0).expect("dma_op");
+        sim.set_input_u64("dma_bank", bank).expect("dma_bank");
+        sim.set_input_u64("dma_ext", addr).expect("dma_ext");
+        sim.set_input_u64("dma_rows", 8).expect("dma_rows");
+        sim.set_input_u64("dma_cols", 8).expect("dma_cols");
+        ext.step(sim, bus);
+        sim.set_input_u64("dma_go", 0).expect("dma_go");
+        ext.run_until(sim, bus, |s| s.output("dma_busy").expect("b").as_u64() == 1);
+        ext.run_until(sim, bus, |s| s.output("dma_busy").expect("b").as_u64() == 0);
+    }
+
+    fn v_compute(sim: &mut CycleSim, ext: &mut Ext, bus: u32, zero: u64) {
+        sim.set_input_u64("arr_go", 1).expect("arr_go");
+        sim.set_input_u64("arr_kt", 8).expect("arr_kt");
+        sim.set_input_u64("arr_mt", 8).expect("arr_mt");
+        sim.set_input_u64("arr_nt", 8).expect("arr_nt");
+        sim.set_input_u64("arr_zero", zero).expect("arr_zero");
+        sim.set_input_u64("arr_bank", 0).expect("arr_bank");
+        sim.set_input_u64("arr_pe_test", 0).expect("arr_pe_test");
+        ext.step(sim, bus);
+        sim.set_input_u64("arr_go", 0).expect("arr_go");
+        ext.run_until(sim, bus, |s| s.output("arr_busy").expect("b").as_u64() == 1);
+        ext.run_until(sim, bus, |s| s.output("arr_busy").expect("b").as_u64() == 0);
+    }
+
+    /// Reset, identity harvest map, DMA-load A/W, one 8x8x8 tile into C0.
+    fn v_setup_c(sim: &mut CycleSim, ext: &mut Ext, bus: u32, cfg: &HwConfig) {
+        for _ in 0..2 {
+            sim.set_input_u64("rst_n", 0).expect("rst_n");
+            sim.step();
+        }
+        sim.set_input_u64("rst_n", 1).expect("rst_n");
+        let cols_q = cfg.pe_cols;
+        let pcols_q = cfg.phys_cols();
+        let cbw_q = k4npu_hdl::build::addr_bits(pcols_q);
+        let mut colinv_val = 0u64;
+        for jp in 0..pcols_q {
+            let val = if jp < cols_q { jp } else { cols_q };
+            colinv_val |= (val as u64) << (cbw_q * jp);
+        }
+        sim.set_input_u64("colinv", colinv_val).expect("colinv");
+        for i in 0..8u32 {
+            for k in 0..8u32 {
+                ext.mem[i as usize * 8 + k as usize] = a_val(i, k) as u8;
+            }
+        }
+        for k in 0..8u32 {
+            for j in 0..8u32 {
+                ext.mem[64 + k as usize * 8 + j as usize] = w_val(k, j) as u8;
+            }
+        }
+        v_dma_load(sim, ext, bus, 2, 0); // A -> A0
+        v_dma_load(sim, ext, bus, 0, 64); // W -> W0
+        v_compute(sim, ext, bus, 1);
+    }
+
+    /// Read one C row (8 words) through the selftest c_rd port.
+    fn v_c_row(sim: &mut CycleSim, ext: &mut Ext, bus: u32, bank: u64, row: u64) -> Vec<i32> {
+        sim.set_input_u64("c_rd_bank", bank).expect("c_rd_bank");
+        sim.set_input_u64("c_rd_addr", row).expect("c_rd_addr");
+        sim.set_input_u64("c_rd_en", 1).expect("c_rd_en");
+        ext.step(sim, bus);
+        sim.set_input_u64("c_rd_en", 0).expect("c_rd_en");
+        ext.step(sim, bus);
+        let r = sim.output("c_rd_data").expect("crd").clone();
+        (0..8u32).map(|j| word_of(&r, j)).collect()
+    }
+
+    /// Read one A row (8 bytes) through the MBIST port (2-cycle registered).
+    fn v_a_row(sim: &mut CycleSim, ext: &mut Ext, bus: u32, bank: u64, row: u64) -> Vec<i8> {
+        let mask = 0xFFu64 << (bank * 8);
+        sim.set_input_u64("mb_en_a", mask).expect("mb_en_a");
+        sim.set_input_u64("mb_raddr", row).expect("mb_raddr");
+        ext.step(sim, bus);
+        sim.set_input_u64("mb_en_a", 0).expect("mb_en_a");
+        ext.step(sim, bus);
+        let data = sim.output("mb_rdata_a").expect("mba").clone();
+        (0..8u32)
+            .map(|k| {
+                let pos = 8u64 * (bank * 8 + u64::from(k));
+                let chunk = (pos / 64) as usize;
+                let shift = (pos % 64) as u32;
+                ((data.chunks[chunk] >> shift) & 0xff) as u8 as i8
+            })
+            .collect()
+    }
+
+    /// Launch one vector uop and wait for the pipe to return to IDLE.
+    #[allow(clippy::too_many_arguments)]
+    fn v_run_vec(
+        sim: &mut CycleSim,
+        ext: &mut Ext,
+        bus: u32,
+        op: u64,
+        shift: u64,
+        m: u64,
+        n: u64,
+        dst: u64,
+        src: u64,
+    ) {
+        sim.set_input_u64("vec_go", 1).expect("vec_go");
+        sim.set_input_u64("vec_op", op).expect("vec_op");
+        sim.set_input_u64("vec_shift", shift).expect("vec_shift");
+        sim.set_input_u64("vec_m", m).expect("vec_m");
+        sim.set_input_u64("vec_n", n).expect("vec_n");
+        sim.set_input_u64("vec_dst", dst).expect("vec_dst");
+        sim.set_input_u64("vec_src", src).expect("vec_src");
+        ext.step(sim, bus); // launch edge
+        sim.set_input_u64("vec_go", 0).expect("vec_go");
+        ext.run_until(sim, bus, |s| s.output("vec_busy").expect("b").as_u64() == 1);
+        ext.run_until(sim, bus, |s| s.output("vec_busy").expect("b").as_u64() == 0);
+    }
+
+    #[test]
+    fn core_vec_silu() {
+        let cfg = test_cfg();
+        let bus = cfg.dma_bus_bits;
+        let mut ctx = Context::new();
+        build_core(&mut ctx, &cfg).expect("build");
+        ctx.check().expect("check");
+        let mut sim = CycleSim::new(&ctx, CORE).expect("sim");
+        let mut ext = Ext::new(384);
+        let c = golden_c();
+        v_setup_c(&mut sim, &mut ext, bus, &cfg);
+        // op 1 = SiLU, C0 -> C1, 8 rows x 8 cols
+        v_run_vec(&mut sim, &mut ext, bus, 1, 0, 8, 8, 5, 4);
+        for i in 0..8u32 {
+            let row = v_c_row(&mut sim, &mut ext, bus, 1, i as u64);
+            for j in 0..8u32 {
+                assert_eq!(
+                    row[j as usize],
+                    fp::silu16(c[i as usize][j as usize]),
+                    "silu C[{i}][{j}]"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn core_vec_rmsnorm() {
+        let cfg = test_cfg();
+        let bus = cfg.dma_bus_bits;
+        let mut ctx = Context::new();
+        build_core(&mut ctx, &cfg).expect("build");
+        ctx.check().expect("check");
+        let mut sim = CycleSim::new(&ctx, CORE).expect("sim");
+        let mut ext = Ext::new(384);
+        let c = golden_c();
+        v_setup_c(&mut sim, &mut ext, bus, &cfg);
+        // op 2 = RmsNorm, C0 -> C1, 8 rows x 8 cols
+        v_run_vec(&mut sim, &mut ext, bus, 2, 0, 8, 8, 5, 4);
+        for i in 0..8u32 {
+            let row = v_c_row(&mut sim, &mut ext, bus, 1, i as u64);
+            let rowin: Vec<i32> = (0..8).map(|j| c[i as usize][j as usize]).collect();
+            let want = fp::rmsnorm_row(&rowin);
+            for j in 0..8u32 {
+                assert_eq!(row[j as usize], want[j as usize], "rms C[{i}][{j}]");
+            }
+        }
+    }
+
+    #[test]
+    fn core_vec_transpose() {
+        let cfg = test_cfg();
+        let bus = cfg.dma_bus_bits;
+        let mut ctx = Context::new();
+        build_core(&mut ctx, &cfg).expect("build");
+        ctx.check().expect("check");
+        let mut sim = CycleSim::new(&ctx, CORE).expect("sim");
+        let mut ext = Ext::new(384);
+        let c = golden_c();
+        v_setup_c(&mut sim, &mut ext, bus, &cfg);
+        // op 4 = Transpose, C0 -> C1, 8x8
+        v_run_vec(&mut sim, &mut ext, bus, 4, 0, 8, 8, 5, 4);
+        for i in 0..8u32 {
+            let row = v_c_row(&mut sim, &mut ext, bus, 1, i as u64);
+            for j in 0..8u32 {
+                // C1[i][j] == C0[j][i]
+                assert_eq!(row[j as usize], c[j as usize][i as usize], "tr C[{i}][{j}]");
+            }
+        }
+    }
+
+    #[test]
+    fn core_vec_scale_shift() {
+        let cfg = test_cfg();
+        let bus = cfg.dma_bus_bits;
+        let mut ctx = Context::new();
+        build_core(&mut ctx, &cfg).expect("build");
+        ctx.check().expect("check");
+        let mut sim = CycleSim::new(&ctx, CORE).expect("sim");
+        let mut ext = Ext::new(384);
+        let c = golden_c();
+        v_setup_c(&mut sim, &mut ext, bus, &cfg);
+        // op 0 = ScaleShift, C0 -> A0, shift 5, add 0, out 8 bits
+        v_run_vec(&mut sim, &mut ext, bus, 0, 5, 8, 8, 0, 4);
+        for i in 0..8u32 {
+            let row = v_a_row(&mut sim, &mut ext, bus, 0, i as u64);
+            for j in 0..8u32 {
+                let want = fp::scale_shift(c[i as usize][j as usize], 5, 0, 8) as i8;
+                assert_eq!(row[j as usize], want, "ss A[{i}][{j}]");
+            }
+        }
+    }
+
+    #[test]
+    fn core_vec_softmax() {
+        let cfg = test_cfg();
+        let bus = cfg.dma_bus_bits;
+        let mut ctx = Context::new();
+        build_core(&mut ctx, &cfg).expect("build");
+        ctx.check().expect("check");
+        let mut sim = CycleSim::new(&ctx, CORE).expect("sim");
+        let mut ext = Ext::new(384);
+        let c = golden_c();
+        v_setup_c(&mut sim, &mut ext, bus, &cfg);
+        // op 3 = Softmax, C0 -> A0, shift 14, 8 rows x 8 cols
+        v_run_vec(&mut sim, &mut ext, bus, 3, 14, 8, 8, 0, 4);
+        for i in 0..8u32 {
+            let row = v_a_row(&mut sim, &mut ext, bus, 0, i as u64);
+            let rowin: Vec<i32> = (0..8).map(|j| c[i as usize][j as usize]).collect();
+            let want = fp::softmax_row(&rowin, 14);
+            for j in 0..8u32 {
+                assert_eq!(row[j as usize], want[j as usize] as i8, "smx A[{i}][{j}]");
+            }
+        }
+    }
+
+    #[test]
+    fn core_vec_swiglu() {
+        let cfg = test_cfg();
+        let bus = cfg.dma_bus_bits;
+        let mut ctx = Context::new();
+        build_core(&mut ctx, &cfg).expect("build");
+        ctx.check().expect("check");
+        let mut sim = CycleSim::new(&ctx, CORE).expect("sim");
+        let mut ext = Ext::new(384);
+        let c = golden_c();
+        v_setup_c(&mut sim, &mut ext, bus, &cfg);
+        // A0 currently holds the A operand (a_val) row-major; SwiGLU reads
+        // u from A0 (same bank it writes) and g from C0.
+        let mut u = [[0i8; 8]; 8];
+        for (i, row) in u.iter_mut().enumerate() {
+            for (j, cell) in row.iter_mut().enumerate() {
+                *cell = a_val(i as u32, j as u32);
+            }
+        }
+        // op 5 = SwiGLU, g=C0, u=A0, dst=A0, 8 rows x 8 cols
+        v_run_vec(&mut sim, &mut ext, bus, 5, 0, 8, 8, 0, 4);
+        for i in 0..8u32 {
+            let row = v_a_row(&mut sim, &mut ext, bus, 0, i as u64);
+            for j in 0..8u32 {
+                let g = c[i as usize][j as usize];
+                let want = fp::swiglu(g, i32::from(u[i as usize][j as usize]));
+                assert_eq!(row[j as usize], want as i8, "swi A[{i}][{j}]");
+            }
+        }
+    }
+}

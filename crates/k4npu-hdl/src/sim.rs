@@ -19,7 +19,7 @@
 
 use crate::ir::{
     Context, Node, Op, Src, SIG_FIFO_IN_READY, SIG_FIFO_OUT_DATA, SIG_FIFO_OUT_VALID, SIG_OUT,
-    SIG_SRAM_MBIST_RDATA,
+    SIG_SRAM_MBIST_RDATA, SIG_SRAM_RDATA_COMB,
 };
 use crate::word::{chunks_for, width_mask, Word};
 use anyhow::{bail, Result};
@@ -247,6 +247,20 @@ impl CycleSim {
                     let n = out.len().min(value.chunks.len());
                     out[..n].copy_from_slice(&value.chunks[..n]);
                 }
+                Node::Rom { data, index, .. } => {
+                    // Combinational: mem-less lookup, evaluated in topo order
+                    // (the index is settled before this node).
+                    let index = *index;
+                    let idx = self.slice(inst, index).first().copied().unwrap_or(0);
+                    let entry = data.get(idx as usize).copied().unwrap_or(0);
+                    let out = &mut self.insts[inst].comb[node_id as usize];
+                    for c in out.iter_mut() {
+                        *c = 0;
+                    }
+                    if !out.is_empty() {
+                        out[0] = entry;
+                    }
+                }
                 Node::StreamFifo { wires, .. } => {
                     let wires = *wires;
                     let in_valid = self
@@ -386,7 +400,8 @@ impl CycleSim {
                     let pop = !f.q.is_empty() && f.out_ready;
                     plan.fifo_act[node_id as usize] = (pop, push, f.in_data.clone());
                 }
-                Node::Op { .. } | Node::Const { .. } | Node::Instance { .. } => {}
+                Node::Op { .. } | Node::Const { .. } | Node::Rom { .. } | Node::Instance { .. } => {
+                }
             }
         }
         plan
@@ -436,7 +451,8 @@ impl CycleSim {
                         }
                     }
                 }
-                Node::Op { .. } | Node::Const { .. } | Node::Instance { .. } => {}
+                Node::Op { .. } | Node::Const { .. } | Node::Rom { .. } | Node::Instance { .. } => {
+                }
             }
         }
     }
@@ -474,12 +490,24 @@ impl CycleSim {
     fn node_sig_full(&self, inst: usize, node: u32, sig: u32) -> Vec<u64> {
         let i = &self.insts[inst];
         match &i.nodes[node as usize] {
-            Node::Op { .. } | Node::Const { .. } => i.comb[node as usize].clone(),
+            Node::Op { .. } | Node::Const { .. } | Node::Rom { .. } => {
+                i.comb[node as usize].clone()
+            }
             Node::Reg { .. } => i.regs[node as usize].clone(),
-            Node::Sram1Rw { .. } => match sig {
-                SIG_OUT | SIG_SRAM_MBIST_RDATA => i.srams[node as usize].rdata.clone(),
-                _ => Vec::new(),
-            },
+            Node::Sram1Rw { wires, .. } => {
+                let s = &i.srams[node as usize];
+                match sig {
+                    SIG_OUT | SIG_SRAM_MBIST_RDATA => s.rdata.clone(),
+                    // Zero-latency read of the (pre-edge) memory contents.
+                    // The caller must keep `raddr` within range, exactly like
+                    // the registered read.
+                    SIG_SRAM_RDATA_COMB => {
+                        let addr = self.addr_of(inst, wires.raddr) as usize;
+                        s.mem.get(addr).cloned().unwrap_or_default()
+                    }
+                    _ => Vec::new(),
+                }
+            }
             Node::StreamFifo { depth, width, .. } => {
                 let f = &i.fifos[node as usize];
                 match sig {
@@ -692,24 +720,44 @@ fn signed_negative(v: &[u64], width: u32) -> bool {
 }
 
 fn negate_inplace(v: &mut [u64], width: u32) {
-    let mut borrow: u128 = 1;
+    // Two's-complement negation: -x = !x + 1, schoolbook carry across the
+    // 64-bit chunks. `!(*c)` inverts the *chunk* (64 bits), which is then
+    // zero-extended for the add — inverting the u128 would set the upper
+    // half and overflow on a zero chunk.
+    let mut carry: u128 = 1;
     for c in v.iter_mut() {
-        let s = (!(*c as u128)) + borrow;
+        let s = (!(*c)) as u128 + carry;
         *c = s as u64;
-        borrow = s >> 64;
+        carry = s >> 64;
     }
     mask_top(v, width);
 }
 
 fn add_sub(out: &mut [u64], a: &[u64], b: &[u64], width: u32, sub: bool) {
-    let mut carry: u128 = if sub { 1 } else { 0 };
+    // For `sub`, `carry` is a borrow-in (1 = borrow). The two's-complement
+    // trick `av + !bv + 1` would overflow u128 for wide chunks, so compute
+    // the per-chunk difference directly.
+    let mut carry: u128 = 0;
     for (i, slot) in out.iter_mut().enumerate() {
         let av = a.get(i).copied().unwrap_or(0) as u128;
         let bv = b.get(i).copied().unwrap_or(0) as u128;
-        let (x, y) = if sub { (av, !bv) } else { (av, bv) };
-        let s = x + y + carry;
-        *slot = s as u64;
-        carry = s >> 64;
+        if sub {
+            let br = if av >= bv + carry {
+                let s = av - bv - carry;
+                *slot = s as u64;
+                0u128
+            } else {
+                // (bv + carry) - av is in 1..=2^64, so this cannot underflow.
+                let s = (1u128 << 64) - ((bv + carry) - av);
+                *slot = s as u64;
+                1u128
+            };
+            carry = br;
+        } else {
+            let s = av + bv + carry;
+            *slot = s as u64;
+            carry = s >> 64;
+        }
     }
     mask_top(out, width);
 }
@@ -787,20 +835,26 @@ fn shift_logical(out: &mut [u64], v: &[u64], width: u32, amount: u64, left: bool
     out.fill(0);
     for (i, slot) in out.iter_mut().enumerate() {
         if left {
+            // Result chunk i = old bits [64*i-amt, 64*i-amt+64): the low part
+            // is v[i-word] shifted up; the top `bit` bits spill down from
+            // v[i-word-1].
             if i >= word {
                 let src = i - word;
                 let mut val = v[src] << bit;
-                if bit != 0 && src + 1 < v.len() {
-                    val |= v[src + 1] >> (64 - bit);
+                if bit != 0 && src > 0 {
+                    val |= v[src - 1] >> (64 - bit);
                 }
                 *slot = val;
             }
         } else {
+            // Result chunk i = old bits [64*i+amt, 64*i+amt+64): the low part
+            // is v[i+word] shifted down; the top `bit` bits spill down from
+            // v[i+word+1].
             let src = i + word;
             if src < v.len() {
                 let mut val = v[src] >> bit;
-                if bit != 0 && src > 0 {
-                    val |= v[src - 1] << (64 - bit);
+                if bit != 0 && src + 1 < v.len() {
+                    val |= v[src + 1] << (64 - bit);
                 }
                 *slot = val;
             }
@@ -820,8 +874,8 @@ fn shift_arith(out: &mut [u64], v: &[u64], width: u32, amount: u64) {
         let src = i + word;
         if src < v.len() {
             val = v[src] >> bit;
-            if bit != 0 && src > 0 {
-                val |= v[src - 1] << (64 - bit);
+            if bit != 0 && src + 1 < v.len() {
+                val |= v[src + 1] << (64 - bit);
             }
         }
         if neg {
@@ -873,7 +927,7 @@ fn eval_op(op: Op, width: u32, out: &mut [u64], ins: &[Vec<u64>]) {
             }
             mask_top(out, w);
         }
-        Op::Eq => {
+        Op::Eq { .. } => {
             let n = ins[0].len().max(ins[1].len());
             let mut eq = true;
             for i in 0..n {
@@ -884,8 +938,8 @@ fn eval_op(op: Op, width: u32, out: &mut [u64], ins: &[Vec<u64>]) {
             }
             out[0] = u64::from(eq);
         }
-        Op::Lt { signed } => {
-            out[0] = u64::from(cmp_lt(&ins[0], &ins[1], w, signed));
+        Op::Lt { signed, ow } => {
+            out[0] = u64::from(cmp_lt(&ins[0], &ins[1], ow, signed));
         }
         Op::Shl => shift_logical(out, &ins[0], w, ins[1].first().copied().unwrap_or(0), true),
         Op::Shr => shift_logical(out, &ins[0], w, ins[1].first().copied().unwrap_or(0), false),
@@ -1325,6 +1379,50 @@ mod tests {
     }
 
     #[test]
+    fn signed_lt_uses_operand_width() {
+        // Regression: the sign bit of a signed comparison must come from the
+        // operand width, not the 1-bit output width of the Lt node.
+        let mut ctx = Context::new();
+        {
+            let mut b = ctx.build("slt_top");
+            b.input("clk", 1).expect("clk");
+            b.input("rst_n", 1).expect("rst");
+            let a = b.input("a", 32).expect("a");
+            let bb = b.input("b", 32).expect("b");
+            let l1 = b.lt("l1", &a, &bb).expect("l1");
+            let l2 = b.lt("l2", &bb, &a).expect("l2");
+            let l3 = b.lt_u("l3", &a, &bb).expect("l3");
+            let r1 = b.reg("r1", &l1, Word::from_u64(0, 1), None).expect("r1");
+            let r2 = b.reg("r2", &l2, Word::from_u64(0, 1), None).expect("r2");
+            let r3 = b.reg("r3", &l3, Word::from_u64(0, 1), None).expect("r3");
+            let o1 = b.output("o1", 1).expect("o1");
+            let o2 = b.output("o2", 1).expect("o2");
+            let o3 = b.output("o3", 1).expect("o3");
+            b.drive_output(o1, &r1).expect("o1");
+            b.drive_output(o2, &r2).expect("o2");
+            b.drive_output(o3, &r3).expect("o3");
+        }
+        let mut sim = CycleSim::new(&ctx, "slt_top").expect("sim");
+        // 50 vs -128 (both odd/even mix to defeat a bit-0 sign guess)
+        step_in(&mut sim, 1, &[("a", 50), ("b", 0xFFFF_FFFFu64 - 127)]);
+        assert_eq!(sim.output("o1").expect("o1").as_u64(), 0, "50 < -128");
+        assert_eq!(sim.output("o2").expect("o2").as_u64(), 1, "-128 < 50");
+        assert_eq!(sim.output("o3").expect("o3").as_u64(), 1, "unsigned");
+        // 127 vs 50: o1 = a<b (127<50 = 0), o2 = b<a (50<127 = 1)
+        step_in(&mut sim, 1, &[("a", 127), ("b", 50)]);
+        assert_eq!(
+            sim.output("o1").expect("o1").as_u64(),
+            0,
+            "127 < 50 is false"
+        );
+        assert_eq!(
+            sim.output("o2").expect("o2").as_u64(),
+            1,
+            "50 < 127 is true"
+        );
+    }
+
+    #[test]
     fn arith_signed_ops() {
         let mut ctx = Context::new();
         {
@@ -1403,6 +1501,64 @@ mod tests {
             m32b,
             "signed mul negative"
         );
+    }
+
+    #[test]
+    fn neg_zero_and_wide_chunks() {
+        // Regression: `neg(0)` used to overflow (the u128 invert set the upper
+        // half), and cross-chunk negation carried a bogus value.
+        let mut ctx = Context::new();
+        {
+            let mut b = ctx.build("neg_top");
+            b.input("clk", 1).expect("clk");
+            b.input("rst_n", 1).expect("rst");
+            let a8 = b.input("a8", 8).expect("a8");
+            let a128 = b.input("a128", 128).expect("a128");
+            let n8 = b.neg("n8", &a8).expect("n8");
+            let a8abs = b.abs("a8abs", &a8).expect("a8abs");
+            let n128 = b.neg("n128", &a128).expect("n128");
+            let o_n8 = b.output("o_n8", 8).expect("o_n8");
+            let o_a8 = b.output("o_a8", 8).expect("o_a8");
+            let o_n128 = b.output("o_n128", 128).expect("o_n128");
+            let rn8 = b.reg("rn8", &n8, Word::from_u64(0, 8), None).expect("rn8");
+            let ra8 = b
+                .reg("ra8", &a8abs, Word::from_u64(0, 8), None)
+                .expect("ra8");
+            let rn128 = b
+                .reg("rn128", &n128, Word::from_u64(0, 128), None)
+                .expect("rn128");
+            b.drive_output(o_n8, &rn8).expect("d");
+            b.drive_output(o_a8, &ra8).expect("d");
+            b.drive_output(o_n128, &rn128).expect("d");
+        }
+        let mut sim = CycleSim::new(&ctx, "neg_top").expect("sim");
+        // neg(0) / abs(0) must be 0 and must not overflow
+        step_in(&mut sim, 1, &[("a8", 0), ("a128", 0)]);
+        assert_eq!(sim.output("o_n8").expect("n8").as_u64(), 0, "neg(0)");
+        assert_eq!(sim.output("o_a8").expect("a8").as_u64(), 0, "abs(0)");
+        assert!(sim.output("o_n128").expect("n128").is_zero(), "neg(0) wide");
+        // 8-bit: neg(3) = -3, abs(-3) = 3
+        step_in(&mut sim, 1, &[("a8", 3), ("a128", 0)]);
+        assert_eq!(
+            sim.output("o_n8").expect("n8").as_u64(),
+            (-3i8) as u8 as u64,
+            "neg(3)"
+        );
+        step_in(&mut sim, 1, &[("a8", 0xFD), ("a128", 0)]);
+        assert_eq!(sim.output("o_a8").expect("a8").as_u64(), 3, "abs(-3)");
+        // 128-bit: low chunk non-zero, high zero — exercises the carry into
+        // the upper chunk (the old code overflowed here).
+        let low: u64 = 0x0123_4567_89AB_CDEF;
+        let mut w128 = Word::new(128);
+        w128.chunks[0] = low;
+        w128.chunks[1] = 0;
+        sim.set_input("a128", &w128).expect("set");
+        sim.set_input_u64("a8", 0).expect("set");
+        sim.step();
+        let expected = (low as u128).wrapping_neg();
+        let out = sim.output("o_n128").expect("n128");
+        let got: u128 = ((out.chunks[1] as u128) << 64) | (out.chunks[0] as u128);
+        assert_eq!(got, expected, "neg wide (cross-chunk carry)");
     }
 
     #[test]
@@ -1509,6 +1665,324 @@ mod tests {
             sim.output("o").expect("o").as_u64(),
             14,
             "two accumulations"
+        );
+    }
+
+    #[test]
+    fn sram_rmw_feedback_mux() {
+        // wdata = sel ? x : (rdata + x): the `zero_acc` overwrite branch
+        // must replace, not accumulate.
+        let mut ctx = Context::new();
+        {
+            let mut b = ctx.build("rmwm_top");
+            b.input("clk", 1).expect("clk");
+            b.input("rst_n", 1).expect("rst");
+            let ren = b.input("ren", 1).expect("ren");
+            let wen = b.input("wen", 1).expect("wen");
+            let sel = b.input("sel", 1).expect("sel");
+            let x = b.input("x", 8).expect("x");
+            let o = b.output("o", 8).expect("o");
+            let z1 = b.const_("z1", Word::from_u64(0, 1)).expect("z1");
+            let z2 = b.const_("z2", Word::from_u64(0, 2)).expect("z2");
+            let z8 = b.const_("z8", Word::from_u64(0, 8)).expect("z8");
+            let h = b
+                .sram1rw_rmw_add_mux(
+                    "u_sram",
+                    4,
+                    8,
+                    &sel,
+                    &x,
+                    SramWires {
+                        wen,
+                        waddr: z2,
+                        wdata: x, // overwritten by the RMW mux
+                        ren,
+                        raddr: z2,
+                        mbist_en: z1,
+                        mbist_wen: z1,
+                        mbist_waddr: z2,
+                        mbist_wdata: z8,
+                        mbist_raddr: z2,
+                    },
+                )
+                .expect("rmw sram");
+            b.drive_output(o, &h.rdata()).expect("o");
+        }
+        let mut sim = CycleSim::new(&ctx, "rmwm_top").expect("sim");
+        step_in(&mut sim, 0, &[("ren", 0), ("wen", 0), ("sel", 0), ("x", 0)]);
+        // accumulate: read (->0), write 0+7
+        step_in(&mut sim, 1, &[("ren", 1), ("wen", 0), ("sel", 0), ("x", 7)]);
+        step_in(&mut sim, 1, &[("ren", 0), ("wen", 1), ("sel", 0), ("x", 7)]);
+        // read -> 7
+        step_in(&mut sim, 1, &[("ren", 1), ("wen", 0), ("sel", 0), ("x", 0)]);
+        assert_eq!(sim.output("o").expect("o").as_u64(), 7, "accumulated");
+        // overwrite: read (->7), write sel=1 x=3 (not 7+3)
+        step_in(&mut sim, 1, &[("ren", 0), ("wen", 1), ("sel", 1), ("x", 3)]);
+        step_in(&mut sim, 1, &[("ren", 1), ("wen", 0), ("sel", 0), ("x", 0)]);
+        assert_eq!(sim.output("o").expect("o").as_u64(), 3, "overwritten");
+    }
+
+    fn rom_top() -> Context {
+        let mut ctx = Context::new();
+        {
+            let mut b = ctx.build("rom_top");
+            b.input("clk", 1).expect("clk");
+            b.input("rst_n", 1).expect("rst");
+            let idx = b.input("idx", 3).expect("idx");
+            let wen = b.input("wen", 1).expect("wen");
+            let waddr = b.input("waddr", 3).expect("waddr");
+            let wdata = b.input("wdata", 16).expect("wdata");
+            let ren = b.input("ren", 1).expect("ren");
+            let raddr = b.input("raddr", 3).expect("raddr");
+            let o_rom = b.output("o_rom", 16).expect("o_rom");
+            let o_comb = b.output("o_comb", 16).expect("o_comb");
+            let o_reg = b.output("o_reg", 16).expect("o_reg");
+            let z1 = b.const_("z1", Word::from_u64(0, 1)).expect("z1");
+            let z3 = b.const_("z3", Word::from_u64(0, 3)).expect("z3");
+            let z16 = b.const_("z16", Word::from_u64(0, 16)).expect("z16");
+            let lut = b
+                .rom("lut", 16, &[0, 3, 1, 4, 1, 5, 9, 2], &idx)
+                .expect("lut");
+            let h = b
+                .sram1rw(
+                    "u_mem",
+                    8,
+                    16,
+                    SramWires {
+                        wen,
+                        waddr,
+                        wdata,
+                        ren,
+                        raddr,
+                        mbist_en: z1,
+                        mbist_wen: z1,
+                        mbist_waddr: z3,
+                        mbist_wdata: z16,
+                        mbist_raddr: z3,
+                    },
+                )
+                .expect("mem");
+            let r_rom = b
+                .reg("r_rom", &lut, Word::from_u64(0, 16), None)
+                .expect("r_rom");
+            let r_comb = b
+                .reg("r_comb", &h.rdata_comb(), Word::from_u64(0, 16), None)
+                .expect("r_comb");
+            let r_reg = b
+                .reg("r_reg", &h.rdata(), Word::from_u64(0, 16), None)
+                .expect("r_reg");
+            b.drive_output(o_rom, &r_rom).expect("o_rom");
+            b.drive_output(o_comb, &r_comb).expect("o_comb");
+            b.drive_output(o_reg, &r_reg).expect("o_reg");
+        }
+        ctx
+    }
+
+    #[test]
+    fn rom_lookup_and_sram_comb_read() {
+        let ctx = rom_top();
+        let mut sim = CycleSim::new(&ctx, "rom_top").expect("sim");
+        let step = |sim: &mut CycleSim, idx: u64, wen: u64, waddr: u64, wdata: u64, raddr: u64| {
+            step_in(
+                sim,
+                1,
+                &[
+                    ("idx", idx),
+                    ("wen", wen),
+                    ("waddr", waddr),
+                    ("wdata", wdata),
+                    ("ren", 1),
+                    ("raddr", raddr),
+                ],
+            );
+        };
+        step_in(&mut sim, 0, &[]); // reset
+                                   // write mem[5] = 0xABCD; the comb read still sees the pre-write 0
+        step(&mut sim, 2, 1, 5, 0xABCD, 5);
+        assert_eq!(sim.output("o_rom").expect("o").as_u64(), 1, "lut[2]");
+        assert_eq!(
+            sim.output("o_comb").expect("o").as_u64(),
+            0,
+            "comb read: pre-write value"
+        );
+        assert_eq!(
+            sim.output("o_reg").expect("o").as_u64(),
+            0,
+            "registered read"
+        );
+        // after the edge the memory holds 0xABCD: the comb read is zero-latency,
+        // the registered read is one cycle behind
+        step(&mut sim, 4, 0, 0, 0, 5);
+        assert_eq!(sim.output("o_rom").expect("o").as_u64(), 1, "lut[4]");
+        assert_eq!(
+            sim.output("o_comb").expect("o").as_u64(),
+            0xABCD,
+            "comb read: post-write value, zero latency"
+        );
+        assert_eq!(
+            sim.output("o_reg").expect("o").as_u64(),
+            0,
+            "registered read latched the pre-write value"
+        );
+        // registered read catches up on the next read
+        step(&mut sim, 7, 0, 0, 0, 5);
+        assert_eq!(sim.output("o_rom").expect("o").as_u64(), 2, "lut[7]");
+        assert_eq!(
+            sim.output("o_comb").expect("o").as_u64(),
+            0xABCD,
+            "comb read"
+        );
+        assert_eq!(
+            sim.output("o_reg").expect("o").as_u64(),
+            0xABCD,
+            "registered read one cycle behind"
+        );
+    }
+
+    #[test]
+    fn comb_read_rejected_as_output_driver() {
+        // The comb read is not a registered boundary: driving a port with it
+        // must fail Context::check.
+        let mut ctx = Context::new();
+        {
+            let mut b = ctx.build("comb_out");
+            b.input("clk", 1).expect("clk");
+            b.input("rst_n", 1).expect("rst");
+            let raddr = b.input("raddr", 3).expect("raddr");
+            let o = b.output("o", 16).expect("o");
+            let z1 = b.const_("z1", Word::from_u64(0, 1)).expect("z1");
+            let z3 = b.const_("z3", Word::from_u64(0, 3)).expect("z3");
+            let z16 = b.const_("z16", Word::from_u64(0, 16)).expect("z16");
+            let h = b
+                .sram1rw(
+                    "u_mem",
+                    8,
+                    16,
+                    SramWires {
+                        wen: z1,
+                        waddr: z3,
+                        wdata: z16,
+                        ren: z1,
+                        raddr,
+                        mbist_en: z1,
+                        mbist_wen: z1,
+                        mbist_waddr: z3,
+                        mbist_wdata: z16,
+                        mbist_raddr: z3,
+                    },
+                )
+                .expect("mem");
+            b.drive_output(o, &h.rdata_comb()).expect("drive");
+        }
+        assert!(
+            ctx.check().is_err(),
+            "comb read must not drive an output port"
+        );
+    }
+
+    #[test]
+    fn rom_builder_validates_entry_count() {
+        let mut ctx = Context::new();
+        let mut b = ctx.build("rom_bad");
+        b.input("clk", 1).expect("clk");
+        b.input("rst_n", 1).expect("rst");
+        let idx = b.input("idx", 3).expect("idx");
+        assert!(
+            b.rom("lut", 8, &[0, 1, 2], &idx).is_err(),
+            "wrong entry count"
+        );
+        assert!(b.rom("lut", 0, &[0], &idx).is_err(), "zero width");
+    }
+
+    /// Wide (multi-chunk) shifts must carry bits across the 64-bit chunk
+    /// boundary in the right direction (regression: spill terms used the
+    /// wrong neighboring chunk).
+    #[test]
+    fn wide_shifts_cross_chunks() {
+        let mut ctx = Context::new();
+        {
+            let mut b = ctx.build("wshift_top");
+            b.input("clk", 1).expect("clk");
+            b.input("rst_n", 1).expect("rst");
+            let a = b.input("a", 128).expect("a");
+            let c8 = b.const_("c8", Word::from_u64(8, 8)).expect("c8");
+            let c16 = b.const_("c16", Word::from_u64(16, 8)).expect("c16");
+            let c72 = b.const_("c72", Word::from_u64(72, 8)).expect("c72");
+            let l = b.shl("l", &a, &c16).expect("l");
+            let r = b.shr("r", &a, &c8).expect("r");
+            let s = b.ashr("s", &a, &c8).expect("s");
+            let r72 = b.shr("r72", &a, &c72).expect("r72");
+            let ol = b.output("o_l", 128).expect("o_l");
+            let or_ = b.output("o_r", 128).expect("o_r");
+            let os = b.output("o_s", 128).expect("o_s");
+            let o72 = b.output("o_r72", 128).expect("o_r72");
+            let rl = b.reg("rl", &l, Word::from_u64(0, 128), None).expect("rl");
+            let rr = b.reg("rr", &r, Word::from_u64(0, 128), None).expect("rr");
+            let rs = b.reg("rs", &s, Word::from_u64(0, 128), None).expect("rs");
+            let rr72 = b
+                .reg("rr72", &r72, Word::from_u64(0, 128), None)
+                .expect("rr72");
+            b.drive_output(ol, &rl).expect("d");
+            b.drive_output(or_, &rr).expect("d");
+            b.drive_output(os, &rs).expect("d");
+            b.drive_output(o72, &rr72).expect("d");
+        }
+        let mut sim = CycleSim::new(&ctx, "wshift_top").expect("sim");
+        let set128 = |sim: &mut CycleSim, lo: u64, hi: u64| {
+            let mut w = Word::new(128);
+            w.chunks[0] = lo;
+            w.chunks[1] = hi;
+            sim.set_input("a", &w).expect("a");
+            sim.set_input_u64("rst_n", 1).expect("rst");
+            sim.step();
+        };
+        let get128 = |sim: &CycleSim, n: &str| -> (u64, u64) {
+            let w = sim.output(n).expect(n);
+            (w.chunks[0], w.chunks[1])
+        };
+
+        // shl 16: bit 63 must spill into bit 79 of the upper chunk.
+        set128(&mut sim, 0x8000_0000_0000_0001, 0);
+        let au = 0x8000_0000_0000_0001u128;
+        let lu = au << 16;
+        assert_eq!(
+            get128(&sim, "o_l"),
+            (lu as u64, (lu >> 64) as u64),
+            "shl16 cross"
+        );
+
+        // shr 8: byte 8 (upper chunk low byte) must land in byte 7 of the
+        // lower chunk.
+        let (lo, hi) = (0x0505_0505_0505_0505u64, 0xFF_FF_FF_FF_FF_FF_FF_FFu64);
+        set128(&mut sim, lo, hi);
+        let au = (u128::from(hi) << 64) | u128::from(lo);
+        let ru = au >> 8;
+        assert_eq!(
+            get128(&sim, "o_r"),
+            (ru as u64, (ru >> 64) as u64),
+            "shr8 cross"
+        );
+
+        // ashr 8 of a negative value: sign-filled, cross-chunk data intact.
+        let (lo, hi) = (0x8000_0000_0000_0001u64, 0xFF_FF_FF_FF_FF_FF_FF_FFu64);
+        set128(&mut sim, lo, hi);
+        let ai = (i128::from(hi as i64) << 64) | i128::from(lo as i64);
+        let si = ai >> 8;
+        assert_eq!(
+            get128(&sim, "o_s"),
+            (si as u64, (si >> 64) as u64),
+            "ashr8 cross"
+        );
+
+        // shr 72 (word + bit offset): only the top 56 bits survive.
+        let (lo, hi) = (0x0102_0304_0506_0708u64, 0x090A_0B0C_0D0E_0F10u64);
+        set128(&mut sim, lo, hi);
+        let au = (u128::from(hi) << 64) | u128::from(lo);
+        let ru = au >> 72;
+        assert_eq!(
+            get128(&sim, "o_r72"),
+            (ru as u64, (ru >> 64) as u64),
+            "shr72"
         );
     }
 }

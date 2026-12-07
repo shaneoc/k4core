@@ -139,6 +139,35 @@ impl MicroOp {
         .with_ext(ext_addr, len)
     }
 
+    /// DMA load with an explicit transfer shape: `rows` rows of `cols`
+    /// columns each (bytes for A/W loads, 32-bit words for C stores). The
+    /// hardware derives the byte remainder from `rows * cols`; `len` is set
+    /// to that product for bookkeeping.
+    pub fn dma_load_shape(dst: u8, ext_addr: u32, rows: u16, cols: u16) -> Self {
+        MicroOp {
+            kind: UopKind::DmaLoad,
+            dst,
+            m_off: rows,
+            n_off: cols,
+            len: u32::from(rows) * u32::from(cols),
+            ..Self::nop()
+        }
+        .with_ext(ext_addr, u32::from(rows) * u32::from(cols))
+    }
+
+    /// DMA store with an explicit transfer shape (see [`Self::dma_load_shape`]).
+    pub fn dma_store_shape(src: u8, ext_addr: u32, rows: u16, cols: u16) -> Self {
+        MicroOp {
+            kind: UopKind::DmaStore,
+            src,
+            m_off: rows,
+            n_off: cols,
+            len: u32::from(rows) * u32::from(cols),
+            ..Self::nop()
+        }
+        .with_ext(ext_addr, u32::from(rows) * u32::from(cols))
+    }
+
     fn with_ext(mut self, ext_addr: u32, len: u32) -> Self {
         self.ext_addr = ext_addr;
         self.len = len;

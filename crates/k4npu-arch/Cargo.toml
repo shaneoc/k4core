@@ -1,12 +1,13 @@
 [package]
 name = "k4npu-arch"
-description = "k4npu placeholder crate (implemented in a later milestone commit)"
+description = "NPU microarchitecture: emits the full hardware DAG (PE array, banks, DMA, vector pipe, uop sequencer, self-test/harvest) into a single k4npu-hdl Context"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
 k4npu-ir = { path = "../k4npu-ir" }
+k4npu-hdl = { path = "../k4npu-hdl" }
 anyhow.workspace = true
 
 [lints]

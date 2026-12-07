@@ -127,6 +127,7 @@ name = "k4npu-arch"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "k4npu-hdl",
  "k4npu-ir",
 ]
 

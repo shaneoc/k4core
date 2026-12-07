@@ -35,6 +35,11 @@ pub const SIG_FIFO_IN_READY: u32 = 1;
 pub const SIG_FIFO_OUT_VALID: u32 = 2;
 pub const SIG_FIFO_OUT_DATA: u32 = 3;
 pub const SIG_SRAM_MBIST_RDATA: u32 = 4;
+/// Combinational (zero-latency) read data of an `Sram1Rw` (`mem[raddr]`,
+/// pre-write value). Not a registered boundary — never drive a port with it.
+/// The array feed and the vector-pipe bank reads use it so the tile-cycle
+/// formulas hold without a fill bubble.
+pub const SIG_SRAM_RDATA_COMB: u32 = 5;
 
 impl Src {
     pub fn width(self) -> u32 {
@@ -87,11 +92,15 @@ pub enum Op {
     Not,
     /// `sel ? a : b` — inputs `[sel(1), a, b]`.
     Mux,
-    /// 1-bit output.
-    Eq,
-    /// 1-bit output.
+    /// 1-bit output. `ow` is the (equal) operand width — the sign bit of a
+    /// signed comparison lives at `ow - 1`, not at the 1-bit output width.
+    Eq {
+        ow: u32,
+    },
+    /// 1-bit output. `ow` is the (equal) operand width.
     Lt {
         signed: bool,
+        ow: u32,
     },
     /// Logical (zero-fill) shifts; amount is the second input.
     Shl,
@@ -178,6 +187,18 @@ pub enum Node {
         /// (child input port name, driving src)
         conns: Vec<(String, Src)>,
     },
+    /// A read-only lookup table: `data[index]` (combinational).
+    ///
+    /// `data.len()` must be `2^index.width()`; every entry is `width` bits
+    /// (truncated). The SV emitter inlines it as a `localparam` array
+    /// constant, so a Rom is zero-cost in the DAG (one comb node) and a
+    /// constant in the simulator.
+    Rom {
+        name: String,
+        width: u32,
+        data: Vec<u64>,
+        index: Src,
+    },
 }
 
 impl Node {
@@ -188,7 +209,8 @@ impl Node {
             | Node::Reg { name, .. }
             | Node::Sram1Rw { name, .. }
             | Node::StreamFifo { name, .. }
-            | Node::Instance { name, .. } => name,
+            | Node::Instance { name, .. }
+            | Node::Rom { name, .. } => name,
         }
     }
 
@@ -198,6 +220,7 @@ impl Node {
             Node::Const { width, .. } | Node::Op { width, .. } | Node::Reg { width, .. } => *width,
             Node::Sram1Rw { cols, .. } => *cols,
             Node::StreamFifo { width, .. } => *width,
+            Node::Rom { width, .. } => *width,
             Node::Instance { .. } => 0,
         }
     }
@@ -212,12 +235,16 @@ impl Node {
                 }
             }
             Node::Sram1Rw { cols, .. } => match sig {
-                SIG_OUT | SIG_SRAM_MBIST_RDATA => *cols,
+                SIG_OUT | SIG_SRAM_MBIST_RDATA | SIG_SRAM_RDATA_COMB => *cols,
                 _ => 0,
             },
             Node::StreamFifo { width, .. } => match sig {
                 SIG_FIFO_IN_READY | SIG_FIFO_OUT_VALID => 1,
                 SIG_FIFO_OUT_DATA => *width,
+                _ => 0,
+            },
+            Node::Rom { width, .. } => match sig {
+                SIG_OUT => *width,
                 _ => 0,
             },
             Node::Instance { .. } => 0,
@@ -227,11 +254,17 @@ impl Node {
     /// Combinational dependencies (for the topological sort).
     ///
     /// Only nodes whose values are read during the *combinational* phase
-    /// count: `Op` inputs and `Instance` pin connections. Reg/SRAM/FIFO wires
-    /// are sampled at the clock edge (after the network has settled), and
-    /// their outputs are state-derived — leaves of the combinational DAG.
-    /// Treating the wires as comb deps would report false loops for
+    /// count. Most Reg/SRAM/FIFO wires are sampled at the clock edge (after
+    /// the network has settled) and their state outputs are leaves of the
+    /// combinational DAG — counting them would report false loops for
     /// register/memory feedback (e.g. a drain RMW: `wdata = rdata + x`).
+    /// Two exceptions, both read during the comb phase:
+    /// - `Sram1Rw::raddr`: the zero-latency `rdata_comb` reads it on demand,
+    ///   so consumers of `rdata_comb` must evaluate after the address is
+    ///   settled. An `raddr` derived from `rdata_comb` is a genuine comb
+    ///   loop (rejected); address feedback must use the registered `rdata`.
+    /// - `StreamFifo` wires: the push/pop plan and the `in_data` snapshot
+    ///   are resolved during the comb phase.
     pub fn dep_nodes(&self) -> Vec<u32> {
         let mut out = Vec::new();
         let mut push = |s: &Src| match s {
@@ -242,8 +275,20 @@ impl Node {
             Node::Const { .. } => {}
             Node::Op { inputs, .. } => inputs.iter().for_each(push),
             Node::Reg { .. } => {}
-            Node::Sram1Rw { .. } => {}
-            Node::StreamFifo { .. } => {}
+            Node::Sram1Rw { wires, .. } => {
+                push(&wires.raddr);
+            }
+            Node::StreamFifo { wires, .. } => {
+                push(&wires.in_valid);
+                push(&wires.in_data);
+                push(&wires.out_ready);
+            }
+            Node::Rom { index, .. } => {
+                // The comb read follows the index (like an Op input). Note the
+                // registered `rdata` / `rdata_comb` outputs of a Sram1Rw still
+                // count as state-derived leaves.
+                push(index);
+            }
             Node::Instance { conns, .. } => {
                 for (_, s) in conns {
                     push(s);
@@ -417,13 +462,26 @@ impl Module {
     }
 
     /// Topological order of nodes (Kahn). Cached.
+    ///
+    /// Instance nodes never order after other nodes' *instance* drivers:
+    /// every signal crossing an instance boundary is state-derived
+    /// (Reg/SRAM/FIFO) inside the child — `Context::check` enforces the
+    /// registered-boundary rule on all module outputs — so reading a
+    /// sibling instance's output does not require that instance's comb
+    /// network to have settled in this pass. This is what makes registered
+    /// inter-instance feedback (core <-> sequencer status/launch) legal.
     pub fn node_order(&mut self) -> Result<&Vec<u32>> {
         if self.node_order.is_none() {
             let n = self.nodes.len();
+            let is_inst = |i: usize| matches!(self.nodes[i], Node::Instance { .. });
             let mut indeg = vec![0u32; n];
             let mut dependents: Vec<Vec<u32>> = vec![Vec::new(); n];
             for (i, node) in self.nodes.iter().enumerate() {
-                let deps: BTreeSet<u32> = node.dep_nodes().into_iter().collect();
+                let deps: BTreeSet<u32> = node
+                    .dep_nodes()
+                    .into_iter()
+                    .filter(|&d| !is_inst(d as usize))
+                    .collect();
                 for d in deps {
                     ensure!(
                         (d as usize) < n,

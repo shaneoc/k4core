@@ -356,106 +356,210 @@ allocation on the hot path.
 Built by `build_npu(ctx, &HwConfig, uop_count)` into a single `Context` whose
 top module is `npu_top`. All of it is plain `k4npu-hdl` DAG.
 
-### 4.1 Dataflow (K-streaming systolic, double-buffered)
+### 4.1 Dataflow (wire-systolic, K-streaming, double-buffered)
 
 For tile `(m_t, n_t, k_t)` with `m_t <= pe_rows`, `n_t <= pe_cols`,
-`k_t <= min(w_slice_depth, a_slice_depth, c_slice_depth)`:
+`k_t <= pe_rows` (there is one A-slice per `k`, so `k` cannot exceed the
+row/slice count):
 
-- **Columns = M dimension, rows = N dimension.**
-  - A-tile `A[m_t × k_t]` (Int8) lives in **A-bank**: `pe_rows` slices, slice `i`
-    = row `i` of A (depth `a_slice_depth`). The feed reads one `v_a[k]`
-    vector (m_t values, one per slice) per cycle.
-  - B-tile `B[k_t × n_t]` (weights) lives in **W-bank**: `pe_cols` slices,
-    slice `j` = column `j` of B (depth `w_slice_depth`). The feed reads one
-    `u_b[k]` vector (n_t values) per cycle.
-  - C-tile `C[m_t × n_t]` (Int32) lives in **C-bank**: `pe_cols` slices,
-    slice `j` = column `j` of C (depth `c_slice_depth`).
-- **Skew feed**: column `i` of the array receives `A[i, k]` at cycle `k + i`;
-  row `j` receives `B[k, j]` at cycle `k + j`. Implemented as per-column /
-  per-row register delay chains (depth `i` / `j`) on the feed vectors. PE
-  `(row j, col i)` then multiplies `A[i,k] * B[k,j]` at cycle `k+i+j` —
-  exactly the classical systolic alignment.
-- **PE** (`pe_int8` / `pe_int4` / `pe_ternary`):
-  `acc_q <= acc_q + a * b` (Int8/Int4: signed MAC; Ternary:
-  `acc <= acc + mux(w==0 ? 0 : w>0 ? a : -a)`, no multiplier).
-  `a` is delayed one stage down the column, `b` one stage right.
-  `defect_inj` (test hook) force-clears a PE's acc update (stuck-at-0).
-- **Staggered wake-up**: a per-row enable counter wakes rows one row per cycle
-  (di/dt wake) during the stream phase — power-spiking mitigation; it gates
-  acc updates and is emitted as documented counter logic.
-- **Drain**: after the stream, each PE row's accs stream out one row per cycle
-  (n_t × 32 bits) into the C-fifo, then a read-modify-write adder writes
-  `C[row] += drained` into the C-bank (`zero_acc` flag overwrites instead).
-- **Cycle count** (used identically by DSE and the array FSM):
+- **A is stored transposed.** A-tile `A[m_t × k_t]` (Int8) lives in the
+  **A-bank**: `pe_rows` slices, slice `k` holds column `k` of A (row `i` =
+  `A[i][k]`, depth `a_slice_depth`). At stream cycle `c`, slice `k` is read at
+  row `c-k`, giving `A[c-k][k]`, which feeds row `c-k`; equivalently row `i`
+  presents `A[i][c-i]` at cycle `c`. So the token `A[i][k]` enters the left
+  edge of row `i` at cycle `i+k` and streams right (A feeds left-to-right).
+- **B lives in the W-bank**: `pe_cols` slices, slice `s` = logical weight
+  column `s` (row `k` = `W[k][s]`, depth `w_slice_depth`). The B token
+  `W[k][s]` enters the top edge of the physical column that computes logical
+  column `s` (see §4.1 spares) at cycle `pos + k` and streams down (B feeds
+  top-to-bottom).
+- **C-tile `C[m_t × n_t]` (Int32)** lives in the **C-bank**: `pe_cols` slices,
+  slice `j` = C column `j` (row `i` = `C[i][j]`, depth `c_slice_depth`).
+- **PE** (`pe_int8` / `pe_int4` / `pe_ternary`): `acc_q <= acc_q + a*b`
+  (Int8/Int4 signed MAC; Ternary `acc += mux(w==0 ? 0 : w>0 ? a : -a)`, no
+  multiplier). `a` passes one stage **right** (along the row), `b` one stage
+  **down** (down the column). With the feed above, PE `(row i, phys col jp)`
+  meets `A[i][k]` and `W[k][·]` at cycle `c = i + jp + k` — the classical
+  K-streaming alignment — so `C[i][jp] = Σ_k A[i][k]·W[k][colinv[jp]]`.
+  `defect_inj` (test hook) force-holds a PE's accumulator at 0 (stuck-at-0);
+  the pass-throughs are unaffected, so one defective PE zeros only its own
+  output cell.
+- **Staggered wake-up**: a per-row enable `en[i] = st_stream & (c >= i)` wakes
+  each row once its first A token has entered — power-spiking mitigation. It
+  gates accumulator updates (and the `mac_count`).
+- **Drain**: after the stream, a row counter `a_d` walks the rows; each cycle
+  the `cols` physical-column accs of row `a_d` are selected, mapped to logical
+  columns by `colinv` (§4.1 spares), packed into `c_fifo`, and a
+  read-modify-write adder writes the C-bank (`zero_acc` overwrites instead of
+  accumulating for the first tile).
+- **Cycle count** (used identically by DSE and the array FSM). The stream
+  sweeps the **full physical width `pcols`** (not just `n_t`), because a
+  harvested spare sits at a physical position ≥ `cols` and its A/B tokens must
+  still propagate the full distance:
 
 ```
-tile_cycles(k_t, m_t, n_t) = (k_t + m_t + n_t - 2)      # stream (fill + drain of data)
-                            + (m_t + 1)                  # drain + RMW pipeline
-                            = k_t + 2*m_t + n_t - 1
+tile_cycles(k_t, m_t) = (k_t + m_t + pcols - 2)     # stream (fills the full width)
+                       + (m_t + 1)                  # drain + RMW pipeline
+                       = k_t + 2*m_t + pcols - 1
 ```
 
-- **Spare columns**: `spare_pe_cols` physical columns beyond `pe_cols` exist in
-  the array; a `col_map` register per logical column selects the physical
-  column feeding it (`col_map[j] = j` normally, a spare id after harvest).
-  Bypass mux = a (cols+spares+1)-to-1 mux on the B feed of logical column `j`.
+- **Spare columns & the harvest map**: `spare_pe_cols` physical columns beyond
+  `pe_cols` exist in the array (`pcols = pe_cols + spare_pe_cols`). The core
+  receives `colinv[jp]` — the logical column that physical column `jp`
+  computes, or `NONE (= pcols)` when `jp` is idle. Its inverse, `col_map[s]`
+  (the physical position for logical column `s`), is derived in the core and is
+  the single source of truth for three things that must agree: (a) the B-feed
+  read address and live window for slice `s` are timed for `col_map[s]` (so a
+  spare's B stream lands on the same systolic diagonal as its A stream),
+  (b) the drain maps `C[i][s]` from `PE(i, col_map[s]).acc`, and (c) the
+  `mac_count` only credits assigned (`colinv[jp] < cols`) non-defective PEs.
 
 ### 4.2 Banks & DMA
 
 - W/A/C are **double-buffered**: banks `W0/W1`, `A0/A1`, `C0/C1`
   (independent slice arrays; the array feed and the vector pipe select a bank
-  pair via the uop `dst`/`src` fields).
-- **DMA engine**: burst FSM, `dma_bus_bits/8` bytes per beat, 4-byte-aligned
-  offchip addresses. Offchip interface (simulated by the harness; in RTL it is
-  the SoC-side slave port):
+  pair via the uop `dst`/`src` fields). The A and W feeds are **zero-latency
+  combinational SRAM reads** (`rdata_comb`) addressed by the stream counter
+  (§4.1) — no A/W feed FIFOs. The only array FIFO is `c_fifo` (drain), a
+  `StreamFifo` of depth `fifo_depth` and width `cols*32`, between the PE acc
+  select and the C-bank RMW writer.
+- **DMA engine** (in the core): burst FSM, `dma_bus_bits/8` bytes per beat,
+  4-byte-aligned offchip addresses. Offchip interface (simulated by the
+  harness; in RTL it is the SoC-side slave port):
 
 ```
 out: dma_req_valid, dma_req_addr[31:0], dma_req_we, dma_req_data[dma_bus_bits-1:0]
 in:  dma_rdata[dma_bus_bits-1:0]      # 1-cycle read latency
 ```
 
-- Feed FIFOs (`a_fifo`, `w_fifo`, `c_fifo`): `StreamFifo`s between banks and
-  the array/vector pipe, depth `fifo_depth`, widths
-  `m_max*8`, `n_max*weight_bits`, `n_max*32`.
+  - **Load** (A/W): a byte-stream shift register de-packs beats into the
+    per-slice write ports (one row of `m_off`/`n_off` bytes per DMA row); a
+    1-cycle `rwait` absorbs the read latency. The load shape uop carries
+    `m_off` (= number of source rows) and `n_off` (= bytes per row), so the
+    same engine covers A (`m_off=m_t`, `n_off=k_t`) and W
+    (`m_off=k_t`, `n_off=cols`).
+  - **Store** (C): one beat per C row; `chm = cols*32 / dma_bus_bits` 32-bit
+    words per beat are streamed out over `chm` chunks per row.
 
 ### 4.3 Vector post pipe
 
 `vector_lanes` lanes of 32-bit data, fed from C-bank slice reads (one region
-row = `n_t` values per cycle). Ops per `ir::fp` semantics:
-`ScaleShift`, `SiLU` (LUT), `RmsNorm` (2 passes: SS accumulate -> scale),
-`Softmax` (3 passes: max -> exp/sum -> normalize), `Transpose` (m×n -> n×m,
-one output write per cycle), `SwiGLU` (reads gate bank + up bank, one pass).
-Per-row `isqrt` (32 cycles) and restoring division (33 cycles) run as small
-FSMs; the golden mirrors them exactly.
+row = `n` values per cycle, chunked by `lanes`). Ops per `ir::fp` semantics,
+one op per uop (`ScaleShift`/`SiLU`/`RmsNorm`/`Softmax`/`Transpose`/`SwiGLU`):
+
+- **LUTs**: a 12-bit **EXP ROM** (natural-exponential table for `Softmax`,
+  indexed by the reduced exponent/mantissa) and a 16-bit **SILU ROM**. Both are
+  `Rom` nodes (combinational, registered at the pipe boundary).
+- **Per-row integer `isqrt` (32 cycles) and restoring division (33 cycles)**
+  run as their own pipe states (`ISQ`, `DIV`); the golden mirrors them exactly.
+- `RmsNorm` (2 passes: SS-accumulate → scale) and `Softmax` (3 passes: max →
+  exp/sum → normalize) read the **32-bit** C region; `Transpose` (m×n → n×m,
+  one output write per cycle) and `SwiGLU` (reads gate + up bank, one pass)
+  are single-pass.
+
+**Tile-fit rules enforced by the compiler (doc §5.2):** `RmsNorm` needs
+`n < 2^10` (accumulator width); an A-bank destination is capped at `n <= rows`;
+`Softmax` needs `lanes | n` (whole rows per chunk); `n <= lanes` chunks the
+elementwise ops.
 
 **Cycle counts (DSE + sim agree):**
-`ScaleShift/SiLU/SwiGLU: ceil(m*n/lanes)`; `RmsNorm: 2*ceil(m*n/lanes) + m*32`;
-`Softmax: 3*ceil(m*n/lanes) + m*(33+32)`; `Transpose: m*n`.
+`ScaleShift/SiLU/SwiGLU: ceil(n/lanes) * m`; `RmsNorm: 2*ceil(n/lanes)*m + m*32`;
+`Softmax: 3*ceil(n/lanes)*m + m*(33+32)`; `Transpose: m*n`.
 
 ### 4.4 Uop sequencer
 
-`uop_rom` (`Sram1Rw`, `uop_count` × 192b, boot-loaded via the `uop_load_*`
-ports), PC register, decode + issue logic. A uop is *launched* (fire-and-forget)
-into its unit — DMA, array, or vector pipe — when the unit is ready; the PC
-advances on launch. Per-bank busy tracking serializes units on the same bank,
-which is what produces **double-buffered overlap** (DMA into bank B while the
-array computes from bank A). `HALT` raises the `halt` pulse.
+`uop_rom` (`Sram1Rw`, `rom_depth >= 2` × 192b, boot-loaded via the
+`uop_load_*` ports, one 192-bit word per uop), a PC register, and decode +
+issue logic. The FSM is `S_IDLE / S_FETCH / S_WAIT / S_HALT`. Each uop takes
+**two cycles** (a `FETCH` to present the decoded fields, a `WAIT` while its
+unit(s) run). A uop is *launched* (fire-and-forget) when every unit it touches
+is idle and its per-unit "need" is satisfied; the PC advances on launch. A
+`NOP` launches unconditionally (need = 0) and is the filler between real uops.
+
+- **Per-bank busy/mask atomicity (core contract).** Each unit's `(busy, mask)`
+  pair flips at the *same* register edge: the launch edge latches the mask from
+  the launch-time input bank field and holds it while `busy`. The mask is the
+  set of banks the unit occupies:
+  `load = 1<<dst`, `store = 1<<src`, `compute = {dst-4, dst-2, dst}` (W, A, C),
+  `vec = {dst, src}`, `self_test`/`harvest = all six`, `nop`/`halt = 0`.
+  The sequencer serializes units that share any bank, which is what produces
+  **double-buffered overlap** (a DMA into bank B while the array computes from
+  bank A) while forbidding a second compute on the same banks.
+- **`HALT`** is a *registered level* (sticky). `S_HALT` is entered only from
+  `S_IDLE`, and only when **every** unit (array, DMA, vector, self-test) is
+  idle; once entered it is sticky and drives the `halt` output. A ROM
+  exhaustion with the PC past the last valid uop also halts, gated by
+  `ge_idle = pc_ge & halt_idle` (the launch path requires the PC to be in
+  range, so this is the only way to observe a past-end PC).
+- **Self-test entry hole.** The self-test's `st_go`/`st_mode` are one-cycle
+  pulses from the sequencer but the self-test only becomes non-idle two edges
+  later (pulse → entry → non-idle), so `st_busy` lags the launch. The
+  sequencer tracks this with `st_pending_q` (set when it issues `st_go`,
+  cleared when `st_busy` rises) and treats the self-test as busy while
+  `st_pending_q | st_busy`, closing the hole where a following uop could launch
+  into the not-yet-busy self-test.
 
 ### 4.5 Self-test & harvest
 
-- `SELF_TEST` uop:
-  1. **MBIST**: per bank slice, checkerboard write (all rows) -> readback
-     compare -> inverted pattern -> compare; mismatch sets `defect_sram`.
-  2. **PE test**: one k_t=1, m_t=rows, n_t=cols compute with A=B=1 (test muxes
-     on the feed); drained acc must equal 1 at every PE; per-column mismatch
-     sets `defect_col[j]` (a column is defective if any PE in it fails).
-- `HARVEST` uop: for each logical column `j`, if `defect_col[j]` and a spare is
-  free, `col_map[j] = first free spare` (else identity). The bypass muxes from
-  4.1 take effect from the next compute.
+The self-test FSM is
+`IDLE → MB → MBF0 → PEL → PEW → PEC → IDLE` (mode 0, `SELF_TEST`) and
+`IDLE → HARV → IDLE` (mode 1, `HARVEST`); it accepts `st_go` only from `IDLE`
+and assumes the array is idle on entry (guaranteed by the sequencer bank masks,
+which hold all six banks for the whole self-test).
+
+- **MBIST (A/W/C in parallel).** Each bank's slices are swept row by row with a
+  two-phase checkerboard: even rows `P = 0xAAAAAAAA`, odd rows `~P = 0x55555555`
+  (the pattern is replicated across the full slice width). Four sub-phases per
+  row, `r` held for 4 cycles: write `P(r)`, write `~P(r)`, read back and check.
+  - **Readback latency (verified):** a `Sram1Rw` MBIST read shows during cycle
+    `t` the word at `mem[raddr during t−2]` (pre-write at edge `t−2`) — the
+    SRAM `rdata_q` plus the core's re-latch of `mb_*_q`. All checks are
+    scheduled two edges after the corresponding write.
+  - **Depth-constant width rule.** A slice's depth can be `2^ab_max` (one more
+    than fits in `ab_max` bits), so every `r < depth` comparison uses an
+    `ab_max+1`-bit constant and a zero-extended row register (`r_n2c`/`r0c` via
+    `width_fit`); the flush/terminal checks (`r_last`) use the same widened
+    constants and *hold* `r`/phase at `r_last`/`3` (no wrap) for the final
+    `MBF0`/`PEL` read-backs.
+  - A-bank mismatch is **fatal** (`selftest_fail`); W/C mismatches are
+    per-physical-column (`defect_col[jp]`), identity-mapped pre-harvest.
+- **PE test.** A single `k_t=1, m_t=rows, n_t=cols` compute with `zero_acc=1`
+  and the feed **muxed to 1** (the `arr_pe_test` → `petest_q` latch). The 1 is
+  substituted for the SRAM value *inside* the live-window gate, so each row/
+  column sees a single in-window pulse (not a continuous 1, which would
+  over-accumulate into a staircase); every PE therefore does exactly one MAC and
+  the drained C-tile is all-ones. A per-column mismatch flags
+  `defect_col[jp]`.
+- **PEC (PE check read-back).** After the array drains, PEC reads each C row
+  back through the C-bank combinational read port (`c_rd`), one row every two
+  cycles (the en pulse and the 1-edge-later read data alternate), comparing
+  against all-ones. **Entry-hole fix:** `arr_go` pulses in the first `PEW` cycle
+  (registered from `st_pel`) but the core's array launch is itself registered,
+  so `arr_idle` is still high in the launch cycle. `PEC` entry therefore
+  requires `pe_latched` (set on the launch cycle, cleared on the last `PEC` row
+  compare) in addition to `arr_idle`, or PEC would read C while the array is
+  still streaming — same race family as the sequencer's `st_pending_q`.
+- **`HARVEST`.** A one-cycle state: for each logical column `j`, if
+  `defect_col` marks its current physical column and a spare is free, the
+  harvested `colinv_q` maps `j` onto the first free spare (ascending), else
+  identity; `NONE` for idle spares. `colinv_q` resets to identity and updates
+  only on `HARVEST`; from the next compute the §4.1 B-feed timing, the drain
+  map, and the `mac_count` all follow it.
 - `defect_col` and `selftest_fail` are registered top outputs.
-- `defect_inj[rows*cols]` is a documented debug/test input (default 0) used by
-  tests to inject stuck-at-0 PEs; production binds it to 0.
+- `defect_inj[rows*pcols]` (bit `i*pcols+jp` sticks `PE(i, phys col jp)` at 0)
+  is a documented test input, default 0; production binds it to 0.
 
 ### 4.6 `npu_top` ports
+
+`npu_top` composes `npu_core` + `uop_seq` + `selftest`. The core's
+array-control inputs are **muxed by the self-test's `arr_go`** between the two
+mutually-exclusive launchers (the sequencer's compute launch and the self-test's
+PE-test launch): `arr_kt/mt/nt/zero/bank/pe_test` select the active launcher's
+values, and `arr_go = seq.arr_go | st.arr_go`. The sibling graph has two
+reference cycles (core↔sequencer: launch pulses vs. registered busy/mask;
+sequencer↔self-test: `st_go`/`st_mode` vs. `st_busy`), so instances are built
+with placeholder constants and patched with `reconnect` once their drivers
+exist.
 
 ```
 clk, rst_n
@@ -464,8 +568,8 @@ dma_rdata[bus-1:0]                                                    (in)
 uop_load_valid, uop_load_addr, uop_load_data[191:0]                  (in, boot)
 start                                                                (in, pulse)
 halt, array_busy, dma_busy, vec_busy, selftest_fail                  (out)
-defect_col[cols+spares-1:0], uop_pc[31:0]                            (out, status)
-defect_inj[rows*cols-1:0]                                            (in, test hook)
+defect_col[pcols-1:0], uop_pc[31:0], mac_count[39:0], sram_count[39:0] (out)
+defect_inj[rows*pcols-1:0]                                           (in, test hook)
 ```
 
 ### 4.7 `Harness` (Rust, used by CLI + tests)
@@ -496,12 +600,13 @@ pub struct Program { model: String, tensors: Vec<Tensor>, ops: Vec<PrimOp>,
 and the uop scheduler all consume it. Lowerings:
 
 - `MatMul` -> one `MatMul`.
-- `FusedAttention{m,d,heads}` (d_h = d/heads):
-  `Q=X·Wq`, `K=X·Wk`, `V=X·Wv` (each m×d×d); per head `h`:
+- `FusedAttention{m,d,heads}` (d_h = d/heads): `Q=X·Wq`, `K=X·Wk`, `V=X·Wv`
+  (each m×d×d, **all Int8** — the Q8/K8/V8 operands); per head `h`:
   `K_T[h] = Transpose(K[:, h*d_h..(h+1)*d_h])` (m×d_h -> d_h×m),
-  `S_h = Q_h · K_T[h]` (m×m×d_h), `ScaleShift(S_h, shift=14)`, `Softmax(S_h,
-  shift=14)`, `ScaleShift(P, shift=7)` -> Int8, `O[h] = P · V_h` (m×d_h×m);
-  finally `Y = O · Wo` (m×d×d). All matmul operands Int8; shifts per `ir::fp`.
+  `S_h = Q_h · K_T[h]` (m×m×d_h, **Int32**), then `Softmax(S_h, shift)` reads
+  the **32-bit S region** directly (no pre-scale) and emits **Int8** `P_h`,
+  `O[h] = P_h · V_h` (m×d_h×m); finally `Y = O · Wo` (m×d×d). Every matmul
+  operand is Int8; shifts per `ir::fp`.
 - `RmsNorm` -> `Vec RmsNorm` (Int8 in/out).
 - `SwiGLU{m,n}` -> `G32 = X·Wg` (m×n×2n), `ScaleShift(G32, shift_u16)` -> Int16,
   `SiLU` -> Int16, `U32 = X·Wu`, `ScaleShift(U32, shift_u8)` -> Int8,
@@ -515,8 +620,13 @@ Scale shifts (documented, in `ir::fp::shift_for`): matmul out Int32 (k-deep,
 ### 5.2 Tiler & scheduler — `Program + HwConfig -> Schedule`
 
 - Tiling per `MatMul`: `m_t = min(pe_rows, m)`, `n_t = min(pe_cols, n)`,
-  `k_t = min(k, w_slice_depth, a_slice_depth, c_slice_depth)`, exact last
-  k-tile (no padding).
+  `k_t = min(k, pe_rows)` (one A-slice per `k`, so `k` cannot exceed the
+  row/slice count), exact last k-tile (no padding). **Tile-fit rules** (rejected
+  with a reason when violated): `m_t <= pe_rows`, `n_t <= pe_cols`,
+  `k_t <= pe_rows`; vector ops — an A-bank destination needs `n <= rows`,
+  `RmsNorm` needs `n < 2^10`, `Softmax` needs `lanes | n`; `Transpose` is
+  placed on a bank disjoint from its source; a compute `dst` is one of the C
+  banks (`{C0, C1}`).
 - Offchip tensor plan: contiguous byte layout (input, all weights, staged
   intermediates, output); the scheduler emits `DMA_LOAD`/`DMA_STORE` around
   `COMPUTE_TILE`/`VEC_POST` with **double-buffered overlap** (a LOAD into bank
@@ -538,7 +648,8 @@ against bit-for-bit.
 Candidate sweep: `pe_rows, pe_cols ∈ {2,4,8,16,32,64}` (rows ≤ cols allowed),
 `{weight,act,acc}_sram_kb ∈ {16,32,64,128,256,512}`, `dma_bus_bits ∈
 {32,64,128,256,512}`; derived: `vector_lanes = pe_cols`,
-`fifo_depth = next_pow2(max(4, pe_cols/2))`,
+`fifo_depth = next_pow2(max(4, pe_rows))` (the drain holds up to `pe_rows` acc
+words, so the C-fifo is at least that deep),
 `spare_pe_cols = max(1, pe_cols/8)`, `spare_sram_rows = max(1, total_rows/8)`.
 
 **Area model** (µm², then `/ routing_utilization` = die area; must be ≤
@@ -559,8 +670,9 @@ die      = (pe + sram + vec + fifo + router) / routing_utilization
 
 ```
 MatMul(m,n,k):
-  m_t,n_t,k_t as in 5.2 (k_t also limited by a/c slice depth)
-  compute = Σ over all tiles of tile_cycles(k_tile, m_t, n_t)
+  m_t,n_t,k_t as in 5.2 (k_t <= pe_rows)
+  compute = Σ over all tiles of tile_cycles(k_tile, m_t)
+          = Σ (k_tile + 2*m_t + pcols - 1)          # full-width stream, §4.1
   dma_bytes = m*k*abits/8 + k*n*wbits/8 + m*n*4      (loads + final stores)
   dma = max(dma_bytes / (bus/8), dma_bytes / bw_bytes_per_cycle)
   layer = max(compute, dma) + dma_first_load
@@ -613,10 +725,12 @@ first diverging offset.
   `logic signed`.
 - SRAMs and FIFOs are the behavioral primitives of 3.1 (MBIST hooks on every
   SRAM; FIFOs are binary-pointer with reset).
-- Spare-column bypass muxes are `always_comb` `case` muxes keyed on the
-  harvested `col_map` registers.
-- Staggered wake-up: per-row enable = `wake_counter >= row` during the stream
-  phase (di/dt counter), emitted with a comment.
+- Spare-column routing is `always_comb` muxes keyed on the harvested `colinv`
+  table (and the `col_map` derived from it in the core): the B-feed, the drain
+  map, and the `mac_count` all follow `colinv`/`col_map`.
+- Staggered wake-up: per-row enable = `st_stream & (c >= i)` (the stream counter
+  `c` reaches row `i` once its first A token has entered), emitted with a
+  comment.
 - Every file header: `// AUTO-GENERATED by k4npu <ver> — do not edit.`
 
 ## 9. Test strategy

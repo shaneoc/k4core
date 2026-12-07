@@ -94,15 +94,22 @@ impl HwConfig {
 
     // ---- derived hardware geometry (single source of truth) ----
     //
-    // SRAM banks are slice-organized: W-bank has `pe_cols` slices (one per
-    // array column, each a B-column across K), A-bank has `pe_rows` slices
-    // (one per array row, each an A-row across K), C-bank has `pe_cols`
-    // slices (one per array column, each a C-column across M).
+    // SRAM banks are slice-organized: W-bank has `pe_cols + spare_pe_cols`
+    // slices (one per *physical* array column — spare columns carry their own
+    // B-column; a logical column reads the physical one `col_map` selects),
+    // A-bank has `pe_rows` slices (one per array row, each an A-row across K),
+    // C-bank has `pe_cols` slices (one per logical array column, each a
+    // C-column across M).
+
+    /// Number of physical array columns (logical + spares).
+    pub fn phys_cols(&self) -> u32 {
+        self.pe_cols + self.spare_pe_cols
+    }
 
     /// Maximum K-tile depth the W-bank supports.
     pub fn w_slice_depth(&self) -> u32 {
         let bits = u64::from(self.weight_sram_kb) * 1024 * 8;
-        let per = u64::from(self.pe_cols) * u64::from(self.precision.weight_bits());
+        let per = u64::from(self.phys_cols()) * u64::from(self.precision.weight_bits());
         (bits / per).max(1) as u32
     }
 
@@ -170,12 +177,14 @@ mod tests {
     #[test]
     fn slice_depths() {
         let c = cfg();
-        // W: 32KiB*8 / (8 cols * 8b) = 262144/64 = 4096
-        assert_eq!(c.w_slice_depth(), 4096);
+        // W: 32KiB*8 / ((8+1) cols * 8b) = 262144/72 = 3640 (spare column
+        // carries its own B slice, so the depth shrinks accordingly)
+        assert_eq!(c.w_slice_depth(), 3640);
         // A: 32KiB*8 / (8 rows * 8b) = 4096
         assert_eq!(c.a_slice_depth(), 4096);
         // C: 16KiB*8 / (8 cols * 32b) = 131072/256 = 512
         assert_eq!(c.c_slice_depth(), 512);
+        assert_eq!(c.phys_cols(), 9);
     }
 
     #[test]

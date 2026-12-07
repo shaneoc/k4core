@@ -3,9 +3,9 @@
 
 use crate::ir::{
     Context, FifoWires, Module, Node, Op, SramWires, Src, SIG_FIFO_IN_READY, SIG_FIFO_OUT_DATA,
-    SIG_FIFO_OUT_VALID, SIG_OUT, SIG_SRAM_MBIST_RDATA,
+    SIG_FIFO_OUT_VALID, SIG_OUT, SIG_SRAM_MBIST_RDATA, SIG_SRAM_RDATA_COMB,
 };
-use crate::word::Word;
+use crate::word::{width_mask, Word};
 use anyhow::{bail, ensure, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -44,6 +44,26 @@ impl SramHandle {
             sig: SIG_SRAM_MBIST_RDATA,
             lo: 0,
             hi: self.cols,
+        }
+    }
+
+    /// Combinational read data (`mem[raddr]`, zero latency, pre-write value).
+    /// Internal feeds only — never a registered module boundary.
+    pub fn rdata_comb(self) -> Src {
+        Src::Node {
+            id: self.node,
+            sig: SIG_SRAM_RDATA_COMB,
+            lo: 0,
+            hi: self.cols,
+        }
+    }
+
+    pub fn rdata_comb_slice(self, lo: u32, hi: u32) -> Src {
+        Src::Node {
+            id: self.node,
+            sig: SIG_SRAM_RDATA_COMB,
+            lo,
+            hi,
         }
     }
 }
@@ -132,6 +152,29 @@ impl InstanceHandle {
     }
 }
 
+/// A register under construction (placeholder input). For coupled FSM
+/// next-state logic: create every state register with `reg_new`, compute the
+/// next-state signals (reading [`out`](RegHandle::out)), then patch each
+/// with `reg_finish`.
+#[derive(Debug, Clone, Copy)]
+pub struct RegHandle {
+    pub node: u32,
+    pub width: u32,
+}
+
+impl RegHandle {
+    /// The register's output signal (valid once `reg_finish` has patched the
+    /// input; combinational consumers settle in the same eval pass).
+    pub fn out(self) -> Src {
+        Src::Node {
+            id: self.node,
+            sig: SIG_OUT,
+            lo: 0,
+            hi: self.width,
+        }
+    }
+}
+
 impl Context {
     /// Convenience: build a module, returning a `ModuleBuilder`.
     pub fn build(&mut self, name: &str) -> ModuleBuilder<'_> {
@@ -155,8 +198,10 @@ macro_rules! binop {
             let w = a.width();
             ensure!(
                 w == b.width(),
-                "{}: operand width mismatch",
-                stringify!($fn)
+                "{} `{name}`: operand width mismatch ({} vs {})",
+                stringify!($fn),
+                w,
+                b.width()
             );
             self.op(name, $op, w, &[*a, *b])
         }
@@ -256,6 +301,48 @@ impl ModuleBuilder<'_> {
         })
     }
 
+    /// A read-only lookup table `data[index]` (combinational).
+    ///
+    /// `data.len()` must be `2^index.width()`. Each entry is truncated to
+    /// `width` bits. Emitted as a `localparam` array + `assign` in SV.
+    pub fn rom(&mut self, name: &str, width: u32, data: &[u64], index: &Src) -> Result<Src> {
+        ensure!(width >= 1, "rom `{name}` width must be >= 1");
+        ensure!(
+            width <= 64,
+            "rom `{name}` width must be <= 64 (one entry per u64)"
+        );
+        let iw = index.width();
+        ensure!(
+            (1..=32).contains(&iw),
+            "rom `{name}` index width must be 1..=32"
+        );
+        let expected = 1u64 << iw;
+        ensure!(
+            data.len() as u64 == expected,
+            "rom `{name}`: {} entries for a {iw}-bit index (need {expected})",
+            data.len()
+        );
+        let m = self.mod_();
+        m.take_name(name)?;
+        let id = m.nodes.len() as u32;
+        let mask = width_mask(width);
+        let data: Vec<u64> = data.iter().map(|&v| v & mask).collect();
+        m.nodes.push(Node::Rom {
+            name: name.into(),
+            width,
+            data,
+            index: *index,
+        });
+        m.node_idx.insert(name.into(), id);
+        m.node_order = None;
+        Ok(Src::Node {
+            id,
+            sig: SIG_OUT,
+            lo: 0,
+            hi: width,
+        })
+    }
+
     /// Generic combinational op with operand width validation.
     pub fn op(&mut self, name: &str, op: Op, width: u32, inputs: &[Src]) -> Result<Src> {
         let m = self.mod_();
@@ -291,17 +378,33 @@ impl ModuleBuilder<'_> {
 
     pub fn eq(&mut self, name: &str, a: &Src, b: &Src) -> Result<Src> {
         ensure!(a.width() == b.width(), "eq: operand width mismatch");
-        self.op(name, Op::Eq, 1, &[*a, *b])
+        self.op(name, Op::Eq { ow: a.width() }, 1, &[*a, *b])
     }
 
     pub fn lt(&mut self, name: &str, a: &Src, b: &Src) -> Result<Src> {
         ensure!(a.width() == b.width(), "lt: operand width mismatch");
-        self.op(name, Op::Lt { signed: true }, 1, &[*a, *b])
+        self.op(
+            name,
+            Op::Lt {
+                signed: true,
+                ow: a.width(),
+            },
+            1,
+            &[*a, *b],
+        )
     }
 
     pub fn lt_u(&mut self, name: &str, a: &Src, b: &Src) -> Result<Src> {
         ensure!(a.width() == b.width(), "lt_u: operand width mismatch");
-        self.op(name, Op::Lt { signed: false }, 1, &[*a, *b])
+        self.op(
+            name,
+            Op::Lt {
+                signed: false,
+                ow: a.width(),
+            },
+            1,
+            &[*a, *b],
+        )
     }
 
     pub fn shl(&mut self, name: &str, a: &Src, b: &Src) -> Result<Src> {
@@ -431,6 +534,112 @@ impl ModuleBuilder<'_> {
         m.node_order = None;
         Ok(SramHandle {
             node: id,
+            rows,
+            cols,
+        })
+    }
+
+    /// Like [`sram1rw_rmw_add`](Self::sram1rw_rmw_add) but with an overwrite
+    /// select: `wdata = sel ? add : (rdata + add)` — the drain-accumulation
+    /// pattern plus the `zero_acc` first-tile overwrite.
+    pub fn sram1rw_rmw_add_mux(
+        &mut self,
+        name: &str,
+        rows: u32,
+        cols: u32,
+        sel: &Src,
+        add: &Src,
+        wires: SramWires,
+    ) -> Result<SramHandle> {
+        let m = self.mod_();
+        let abits = addr_bits(rows);
+        for (s, w) in [
+            (wires.wen, 1u32),
+            (wires.waddr, abits),
+            (wires.ren, 1),
+            (wires.raddr, abits),
+            (wires.mbist_en, 1),
+            (wires.mbist_wen, 1),
+            (wires.mbist_waddr, abits),
+            (wires.mbist_wdata, cols),
+            (wires.mbist_raddr, abits),
+        ] {
+            ensure!(
+                s.width() == w,
+                "sram `{name}` wire width {} != {w}",
+                s.width()
+            );
+        }
+        ensure!(sel.width() == 1, "sram `{name}` rmw sel must be 1 bit");
+        ensure!(
+            add.width() == cols,
+            "rmw add width {} != {cols}",
+            add.width()
+        );
+        m.take_name(name)?;
+        let add_name = format!("{name}_rmw_add");
+        m.take_name(&add_name)?;
+        let mux_name = format!("{name}_rmw_mux");
+        m.take_name(&mux_name)?;
+
+        // 1) SRAM node (wdata patched in step 4).
+        let sram_id = m.nodes.len() as u32;
+        m.nodes.push(Node::Sram1Rw {
+            name: name.into(),
+            rows,
+            cols,
+            wires,
+        });
+        m.node_idx.insert(name.into(), sram_id);
+        // 2) feedback adder: rdata + add.
+        let rdata = Src::Node {
+            id: sram_id,
+            sig: SIG_OUT,
+            lo: 0,
+            hi: cols,
+        };
+        let add_id = m.nodes.len() as u32;
+        m.node_idx.insert(add_name.clone(), add_id);
+        m.nodes.push(Node::Op {
+            name: add_name,
+            op: Op::Add { signed: false },
+            width: cols,
+            inputs: vec![rdata, *add],
+        });
+        // 3) overwrite mux: sel ? add : (rdata + add).
+        let add_src = Src::Node {
+            id: add_id,
+            sig: SIG_OUT,
+            lo: 0,
+            hi: cols,
+        };
+        let mux_id = m.nodes.len() as u32;
+        m.node_idx.insert(mux_name.clone(), mux_id);
+        m.nodes.push(Node::Op {
+            name: mux_name,
+            op: Op::Mux,
+            width: cols,
+            inputs: vec![*sel, *add, add_src],
+        });
+        // 4) wire the mux into wdata.
+        let wdata_src = Src::Node {
+            id: mux_id,
+            sig: SIG_OUT,
+            lo: 0,
+            hi: cols,
+        };
+        m.nodes[sram_id as usize] = Node::Sram1Rw {
+            name: name.into(),
+            rows,
+            cols,
+            wires: SramWires {
+                wdata: wdata_src,
+                ..wires
+            },
+        };
+        m.node_order = None;
+        Ok(SramHandle {
+            node: sram_id,
             rows,
             cols,
         })
@@ -622,6 +831,106 @@ impl ModuleBuilder<'_> {
         })
     }
 
+    /// Replace the connection of one input port of an already-created
+    /// instance. Used at the composition level to break reference cycles
+    /// between sibling instances (create the instance with a placeholder
+    /// connection, then reconnect once the real driver exists). The port
+    /// must exist on the child and the width must match.
+    pub fn reconnect(&mut self, inst_name: &str, port: &str, src: Src) -> Result<()> {
+        let id = {
+            let m = self.mod_();
+            *m.node_idx
+                .get(inst_name)
+                .ok_or_else(|| anyhow::anyhow!("no node named `{inst_name}`"))?
+        };
+        let child = {
+            let m = self.mod_();
+            match &m.nodes[id as usize] {
+                Node::Instance { child, .. } => child.clone(),
+                _ => bail!("node `{inst_name}` is not an instance"),
+            }
+        };
+        {
+            let child_mod = self.ctx.require(&child)?;
+            let w = child_mod
+                .input_ports()
+                .iter()
+                .find(|p| p.name == port)
+                .map(|p| p.width)
+                .ok_or_else(|| anyhow::anyhow!("child `{child}` has no input port `{port}`"))?;
+            ensure!(
+                src.width() == w,
+                "instance `{inst_name}` port `{port}` width {} != {w}",
+                src.width()
+            );
+        }
+        let m = self.mod_();
+        let Node::Instance { conns, .. } = &mut m.nodes[id as usize] else {
+            bail!("node `{inst_name}` is not an instance");
+        };
+        let entry = conns
+            .iter_mut()
+            .find(|(p, _)| p == port)
+            .ok_or_else(|| anyhow::anyhow!("instance `{inst_name}` port `{port}` not connected"))?;
+        entry.1 = src;
+        m.node_order = None;
+        Ok(())
+    }
+
+    /// Create a register with a placeholder input (see [`RegHandle`]).
+    pub fn reg_new(&mut self, name: &str, reset: Word, enable: Option<Src>) -> Result<RegHandle> {
+        let width = reset.width();
+        if let Some(e) = enable {
+            ensure!(e.width() == 1, "reg `{name}` enable must be 1 bit");
+        }
+        let m = self.mod_();
+        m.take_name(name)?;
+        let id = m.nodes.len() as u32;
+        m.nodes.push(Node::Reg {
+            name: name.into(),
+            width,
+            input: Src::Port {
+                id: 0,
+                lo: 0,
+                hi: 0,
+            },
+            reset,
+            enable,
+        });
+        m.node_idx.insert(name.into(), id);
+        m.node_order = None;
+        Ok(RegHandle { node: id, width })
+    }
+
+    /// Patch a `reg_new` register with its input signal.
+    pub fn reg_finish(&mut self, h: RegHandle, input: &Src) -> Result<Src> {
+        let m = self.mod_();
+        let Node::Reg {
+            name,
+            width,
+            reset,
+            enable,
+            ..
+        } = m.nodes[h.node as usize].clone()
+        else {
+            bail!("reg_finish: node {} is not a Reg", h.node);
+        };
+        ensure!(
+            input.width() == width,
+            "reg `{name}` input width {} != {width}",
+            input.width()
+        );
+        m.nodes[h.node as usize] = Node::Reg {
+            name,
+            width,
+            input: *input,
+            reset,
+            enable,
+        };
+        m.node_order = None;
+        Ok(h.out())
+    }
+
     /// A register whose input is its own output + `add` (accumulator
     /// feedback). Creates the reg and its feedback adder atomically; returns
     /// the register's output signal.
@@ -681,6 +990,181 @@ impl ModuleBuilder<'_> {
         m.node_order = None;
         Ok(reg_src)
     }
+
+    /// A gated read-modify-write register with a dominating clear:
+    /// `acc <= clear ? reset : (en ? acc + add : acc)`.
+    ///
+    /// The PE accumulator uses this: `clear` zeros the grid at tile start,
+    /// `en` is the staggered-wake/defect gate.
+    pub fn reg_rmw_add_en_clear(
+        &mut self,
+        name: &str,
+        add: &Src,
+        en: &Src,
+        clear: &Src,
+        reset: Word,
+    ) -> Result<Src> {
+        let width = add.width();
+        ensure!(
+            reset.width() == width,
+            "reg `{name}` reset width {} != input width {width}",
+            reset.width()
+        );
+        ensure!(en.width() == 1, "reg `{name}` enable must be 1 bit");
+        ensure!(clear.width() == 1, "reg `{name}` clear must be 1 bit");
+        let m = self.mod_();
+        m.take_name(name)?;
+        let add_name = format!("{name}_nxt");
+        m.take_name(&add_name)?;
+        let reg_id = m.nodes.len() as u32;
+        m.nodes.push(Node::Reg {
+            name: name.into(),
+            width,
+            input: Src::Port {
+                id: 0,
+                lo: 0,
+                hi: 0,
+            },
+            reset: reset.clone(),
+            enable: None,
+        });
+        m.node_idx.insert(name.into(), reg_id);
+        let reg_src = Src::Node {
+            id: reg_id,
+            sig: SIG_OUT,
+            lo: 0,
+            hi: width,
+        };
+        let add_id = m.nodes.len() as u32;
+        m.node_idx.insert(add_name.clone(), add_id);
+        m.nodes.push(Node::Op {
+            name: add_name,
+            op: Op::Add { signed: false },
+            width,
+            inputs: vec![reg_src, *add],
+        });
+        let add_src = Src::Node {
+            id: add_id,
+            sig: SIG_OUT,
+            lo: 0,
+            hi: width,
+        };
+        let hold_name = format!("{name}_hold");
+        m.take_name(&hold_name)?;
+        let hold_id = m.nodes.len() as u32;
+        m.node_idx.insert(hold_name.clone(), hold_id);
+        m.nodes.push(Node::Op {
+            name: hold_name,
+            op: Op::Mux,
+            width,
+            inputs: vec![*en, add_src, reg_src],
+        });
+        let hold_src = Src::Node {
+            id: hold_id,
+            sig: SIG_OUT,
+            lo: 0,
+            hi: width,
+        };
+        let rst_name = format!("{name}_rst");
+        m.take_name(&rst_name)?;
+        let rst_id = m.nodes.len() as u32;
+        m.node_idx.insert(rst_name.clone(), rst_id);
+        m.nodes.push(Node::Const {
+            name: rst_name,
+            width,
+            value: reset.clone(),
+        });
+        let rst_src = Src::Node {
+            id: rst_id,
+            sig: SIG_OUT,
+            lo: 0,
+            hi: width,
+        };
+        let clr_name = format!("{name}_clr");
+        m.take_name(&clr_name)?;
+        let clr_id = m.nodes.len() as u32;
+        m.node_idx.insert(clr_name.clone(), clr_id);
+        m.nodes.push(Node::Op {
+            name: clr_name,
+            op: Op::Mux,
+            width,
+            inputs: vec![*clear, rst_src, hold_src],
+        });
+        let clr_src = Src::Node {
+            id: clr_id,
+            sig: SIG_OUT,
+            lo: 0,
+            hi: width,
+        };
+        m.nodes[reg_id as usize] = Node::Reg {
+            name: name.into(),
+            width,
+            input: clr_src,
+            reset,
+            enable: None,
+        };
+        m.node_order = None;
+        Ok(reg_src)
+    }
+
+    /// Like [`reg_rmw_add`](Self::reg_rmw_add) but gated: `acc <= en ? acc+add
+    /// : acc`. With `reset` = 0 and `en` = `wake && !defect`, this is also the
+    /// PE stuck-at-0 fault model (a disabled accumulator holds its reset value).
+    pub fn reg_rmw_add_en(&mut self, name: &str, add: &Src, en: &Src, reset: Word) -> Result<Src> {
+        let width = add.width();
+        ensure!(
+            reset.width() == width,
+            "reg `{name}` reset width {} != {width}",
+            reset.width()
+        );
+        ensure!(en.width() == 1, "reg `{name}` enable must be 1 bit");
+        let m = self.mod_();
+        m.take_name(name)?;
+        let add_name = format!("{name}_nxt");
+        m.take_name(&add_name)?;
+        let reg_id = m.nodes.len() as u32;
+        m.nodes.push(Node::Reg {
+            name: name.into(),
+            width,
+            input: Src::Port {
+                id: 0,
+                lo: 0,
+                hi: 0,
+            },
+            reset: reset.clone(),
+            enable: Some(*en),
+        });
+        m.node_idx.insert(name.into(), reg_id);
+        let reg_src = Src::Node {
+            id: reg_id,
+            sig: SIG_OUT,
+            lo: 0,
+            hi: width,
+        };
+        let add_id = m.nodes.len() as u32;
+        m.node_idx.insert(add_name.clone(), add_id);
+        m.nodes.push(Node::Op {
+            name: add_name,
+            op: Op::Add { signed: false },
+            width,
+            inputs: vec![reg_src, *add],
+        });
+        let add_src = Src::Node {
+            id: add_id,
+            sig: SIG_OUT,
+            lo: 0,
+            hi: width,
+        };
+        m.nodes[reg_id as usize] = Node::Reg {
+            name: name.into(),
+            width,
+            input: add_src,
+            reset,
+            enable: Some(*en),
+        };
+        m.node_order = None;
+        Ok(reg_src)
+    }
 }
 
 /// Address width for `rows` entries.
@@ -703,10 +1187,10 @@ fn validate_op(m: &Module, op: Op, width: u32, inputs: &[Src]) -> Result<()> {
         | Op::Not
         | Op::Neg
         | Op::Abs => {
-            let expect = if matches!(op, Op::Add { .. } | Op::Sub { .. }) {
-                inputs.len() == 2
-            } else {
-                inputs.len() == 1
+            // Add/Sub/And/Or/Xor are binary; Not/Neg/Abs are unary.
+            let expect = match op {
+                Op::Not | Op::Neg | Op::Abs => inputs.len() == 1,
+                _ => inputs.len() == 2,
             };
             ensure!(expect, "op {op:?} arity");
             for s in inputs {
@@ -735,12 +1219,17 @@ fn validate_op(m: &Module, op: Op, width: u32, inputs: &[Src]) -> Result<()> {
                 "mux arm width"
             );
         }
-        Op::Eq | Op::Lt { .. } => {
+        Op::Eq { ow } | Op::Lt { ow, .. } => {
             ensure!(inputs.len() == 2, "compare arity");
             ensure!(width == 1, "compare output must be 1 bit");
             ensure!(
                 inputs[0].width() == inputs[1].width(),
                 "compare operand width mismatch"
+            );
+            ensure!(
+                ow == inputs[0].width(),
+                "compare ow {} != operand width",
+                ow
             );
         }
         Op::Shl | Op::Shr | Op::Ashr => {

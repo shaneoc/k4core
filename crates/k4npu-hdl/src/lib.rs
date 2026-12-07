@@ -16,7 +16,7 @@ pub mod sim;
 pub mod sv;
 pub mod word;
 
-pub use build::{addr_bits, FifoHandle, InstanceHandle, ModuleBuilder, SramHandle};
+pub use build::{addr_bits, FifoHandle, InstanceHandle, ModuleBuilder, RegHandle, SramHandle};
 pub use cosim::CosimSpec;
 pub use ir::{
     Context, FifoWires, Module, Node, Op, Port, SramWires, Src, SIG_FIFO_IN_READY,

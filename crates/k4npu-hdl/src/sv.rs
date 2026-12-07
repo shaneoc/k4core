@@ -2,6 +2,11 @@
 //! synthesizable `.sv` file (registered module boundaries, explicit widths,
 //! MBIST hooks, behavioral SRAM/FIFO primitives).
 //!
+//! SRAM note: `k4npu_sram_1rw` exposes both a registered `rdata` and a
+//! zero-latency `rdata_c = mem[raddr]` (pre-write value). `rdata_c` is for
+//! internal feed paths (systolic array, vector pipe); registered module
+//! boundaries still use `rdata`.
+//!
 //! Signed arithmetic note: internal nets are emitted as unsigned `logic`
 //! (two's-complement bit patterns). Only the ops whose result bits depend on
 //! SystemVerilog's signed/unsigned expression rules (`Mul`, `Lt`, and `Abs`
@@ -10,7 +15,7 @@
 
 use crate::ir::{
     Context, Module, Node, Op, Src, SIG_FIFO_IN_READY, SIG_FIFO_OUT_DATA, SIG_FIFO_OUT_VALID,
-    SIG_OUT, SIG_SRAM_MBIST_RDATA,
+    SIG_OUT, SIG_SRAM_MBIST_RDATA, SIG_SRAM_RDATA_COMB,
 };
 use crate::word::Word;
 use anyhow::{bail, Result};
@@ -24,6 +29,8 @@ pub const SRAM_1RW_SV: &str = r#"// ============================================
 // Behavioral 1-read/1-write SRAM with MBIST wrapper hooks.
 // - Read: 1-cycle registered (rdata <= mem[raddr] when ren). On a same-cycle
 //   read/write to the same address, rdata is the PRE-write value.
+// - rdata_c: zero-latency combinational read of mem[raddr] (also pre-write
+//   value). For internal feed paths only; not a registered boundary.
 // - MBIST: when mbist_en is high, the mbist_* ports override the normal ports
 //   and every MBIST cycle latches a read (mbist_rvalid is always high).
 // - rdata resets to 0; the memory array is not reset (matches a real SRAM).
@@ -41,6 +48,7 @@ module k4npu_sram_1rw #(
     input  logic            ren,
     input  logic [AW-1:0]   raddr,
     output logic [COLS-1:0] rdata,
+    output logic [COLS-1:0] rdata_c,
     input  logic            mbist_en,
     input  logic            mbist_wen,
     input  logic [AW-1:0]   mbist_waddr,
@@ -65,6 +73,7 @@ module k4npu_sram_1rw #(
   end
 
   assign rdata        = rdata_q;
+  assign rdata_c      = mem[raddr];
   assign mbist_rdata  = rdata_q;
   assign mbist_rvalid = 1'b1;
 endmodule
@@ -276,10 +285,12 @@ fn base_of(ctx: &Context, m: &Module, src: &Src) -> (String, u32, u32) {
                     let sig_name = match *sig {
                         SIG_OUT => "rdata",
                         SIG_SRAM_MBIST_RDATA => "mbist_rdata",
+                        SIG_SRAM_RDATA_COMB => "rdata_c",
                         _ => "",
                     };
                     (format!("{name}_{sig_name}"), n.sig_width(*sig), lo)
                 }
+                Node::Rom { name, .. } => (name.clone(), n.sig_width(*sig), lo),
                 Node::StreamFifo { name, .. } => {
                     let sig_name = match *sig {
                         SIG_FIFO_IN_READY => "in_ready",
@@ -354,6 +365,7 @@ fn collect_used(m: &Module) -> BTreeSet<(u32, u32)> {
             Node::StreamFifo { wires, .. } => [&wires.in_valid, &wires.in_data, &wires.out_ready]
                 .iter()
                 .for_each(|s| add(s)),
+            Node::Rom { index, .. } => add(index),
             Node::Const { .. } => {}
         }
     }
@@ -401,6 +413,25 @@ fn emit_node(
             let e = expr_for_op(ctx, m, op, *width, inputs);
             s.push_str(&format!("  assign {name} = {e};\n"));
         }
+        Node::Rom {
+            name,
+            width,
+            data,
+            index,
+        } => {
+            // Inlined as a `localparam` array constant + one `assign`.
+            let idx = expr(ctx, m, index);
+            let entries: Vec<String> = data.iter().map(|v| format!("{}'h{:x}", width, v)).collect();
+            s.push_str(&format!(
+                "  localparam logic{} {}_mem [0:{}] = '{{{}}};\n",
+                range(*width),
+                name,
+                data.len() - 1,
+                entries.join(", ")
+            ));
+            s.push_str(&format!("  logic{} {};\n", range(*width), name));
+            s.push_str(&format!("  assign {name} = {name}_mem[{idx}];\n"));
+        }
         Node::Reg {
             name,
             width,
@@ -429,12 +460,19 @@ fn emit_node(
             cols,
             wires,
         } => {
-            let (rdata_n, mb_rdata_n, mb_rvalid_n) = (
+            let (rdata_n, rdata_c_n, mb_rdata_n, mb_rvalid_n) = (
                 format!("{name}_rdata"),
+                format!("{name}_rdata_c"),
                 format!("{name}_mbist_rdata"),
                 format!("{name}_mbist_rvalid"),
             );
             emit_out_wire(s, &rdata_n, *cols, used.contains(&(nid, SIG_OUT)));
+            emit_out_wire(
+                s,
+                &rdata_c_n,
+                *cols,
+                used.contains(&(nid, SIG_SRAM_RDATA_COMB)),
+            );
             emit_out_wire(
                 s,
                 &mb_rdata_n,
@@ -454,6 +492,7 @@ fn emit_node(
                 ("ren", expr(ctx, m, &wires.ren)),
                 ("raddr", expr(ctx, m, &wires.raddr)),
                 ("rdata", rdata_n),
+                ("rdata_c", rdata_c_n),
                 ("mbist_en", expr(ctx, m, &wires.mbist_en)),
                 ("mbist_wen", expr(ctx, m, &wires.mbist_wen)),
                 ("mbist_waddr", expr(ctx, m, &wires.mbist_waddr)),
@@ -562,8 +601,8 @@ fn expr_for_op(ctx: &Context, m: &Module, op: &Op, out_width: u32, inputs: &[Src
         Op::Xor => format!("({}) ^ ({})", a(0), a(1)),
         Op::Not => format!("~({})", a(0)),
         Op::Mux => format!("({}) ? ({}) : ({})", a(0), a(1), a(2)),
-        Op::Eq => format!("({}) === ({})", a(0), a(1)),
-        Op::Lt { signed } => {
+        Op::Eq { .. } => format!("({}) === ({})", a(0), a(1)),
+        Op::Lt { signed, .. } => {
             if *signed {
                 format!("($signed({}) < $signed({}))", a(0), a(1))
             } else {
@@ -747,6 +786,62 @@ mod tests {
         assert!(sv.contains("(-("), "neg");
         assert!(sv.contains("$signed(a) < 0"), "abs signed compare");
         assert!(sv.contains("? ("), "mux");
+    }
+
+    #[test]
+    fn sv_rom_and_comb_read() {
+        let mut ctx = Context::new();
+        {
+            let mut b = ctx.build("rom_top");
+            b.input("clk", 1).expect("clk");
+            b.input("rst_n", 1).expect("rst");
+            let idx = b.input("idx", 3).expect("idx");
+            let raddr = b.input("raddr", 3).expect("raddr");
+            let o = b.output("o", 16).expect("o");
+            let z1 = b.const_("z1", Word::from_u64(0, 1)).expect("z1");
+            let z3 = b.const_("z3", Word::from_u64(0, 3)).expect("z3");
+            let z16 = b.const_("z16", Word::from_u64(0, 16)).expect("z16");
+            let lut = b.rom("lut", 16, &[0xAB, 0xCD], &idx.bit(0)).expect("lut");
+            let h = b
+                .sram1rw(
+                    "u_mem",
+                    8,
+                    16,
+                    SramWires {
+                        wen: z1,
+                        waddr: z3,
+                        wdata: z16,
+                        ren: z1,
+                        raddr,
+                        mbist_en: z1,
+                        mbist_wen: z1,
+                        mbist_waddr: z3,
+                        mbist_wdata: z16,
+                        mbist_raddr: z3,
+                    },
+                )
+                .expect("mem");
+            let s = b.add("s", &lut, &h.rdata_comb()).expect("s");
+            let r = b.reg("r", &s, Word::from_u64(0, 16), None).expect("r");
+            b.drive_output(o, &r).expect("o");
+        }
+        let sv = emit_all_sv(&ctx).expect("emit");
+        // Rom: localparam array + assign (name collision avoided via _mem)
+        assert!(
+            sv.contains("localparam logic[15:0]  lut_mem [0:1] = '{16'hab, 16'hcd};"),
+            "rom localparam array"
+        );
+        assert!(sv.contains("assign lut = lut_mem[idx[0:0]];"), "rom assign");
+        // Sram comb read wired to the new rdata_c port
+        assert!(
+            sv.contains("output logic [COLS-1:0] rdata_c"),
+            "rdata_c port"
+        );
+        assert!(
+            sv.contains("assign rdata_c      = mem[raddr];"),
+            "rdata_c assign"
+        );
+        assert!(sv.contains(".rdata_c(u_mem_rdata_c)"), "rdata_c pin");
     }
 
     #[test]
