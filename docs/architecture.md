@@ -753,6 +753,8 @@ Candidate sweep: `pe_rows, pe_cols ∈ {2,4,8,16,32,64}` (rows ≤ cols allowed)
 `fifo_depth = next_pow2(max(4, pe_rows))` (the drain holds up to `pe_rows` acc
 words, so the C-fifo is at least that deep),
 `spare_pe_cols = max(1, pe_cols/8)`, `spare_sram_rows = max(1, total_rows/8)`.
+The array precision is fixed by the model (the widest weight precision used,
+one precision mode per build) — not a sweep dimension.
 
 **Area model** (µm², then `/ routing_utilization` = die area; must be ≤
 `max_die_area_mm2 * 1e6`):
@@ -760,22 +762,35 @@ words, so the C-fifo is at least that deep),
 ```
 pe_area  = (rows*cols + rows*spare_cols) * pe_area_um2(precision)
            * (1 + spare_overhead_factor * spare_cols/cols)
-sram     = (w_kb + a_kb + c_kb) * 8192 * sram_area_per_kib_um2/8192 * 8 * 1024
-           (== bits * sram_bit_area) * (1 + spare_sram_rows * row_fraction)
+sram     = total_sram_bits * sram_bit_area
+           * (1 + spare_sram_rows / total_rows)
+           # total_rows = pe_rows*a_depth + phys_cols*w_depth + pe_cols*c_depth
 vec      = lanes * std_cell_area_um2 * 32
-fifo     = (a+w+c)_fifo_bits * sram_bit_area
+fifo     = fifo_depth * (pe_rows*8 + phys_cols*wbits + pe_cols*32) * sram_bit_area
 router   = rows*cols*2 * std_cell_area_um2 * 8
 die      = (pe + sram + vec + fifo + router) / routing_utilization
 ```
 
-**Cycle model**: the same per-uop estimate as §5.2 (`est_cycles`), applied
-to the uop sequence the scheduler emits for the candidate config — per uop,
-2 (FETCH+WAIT) + busy, no DMA/compute overlap. A matmul contributes
-`Σ over m-tiles (k + 2·m_t + pcols − 1)` (only `m` is tiled; `n` and `k`
-never are, §5.2) plus its A/W-load and, for the final output, its store
-busy; vec ops contribute their per-kind busy (§4.3). The estimate is
-deliberately pessimistic, but every candidate is scored with the same
-formula, so the ranking is consistent.
+**Cycle model** (per layer — the layer's standard lowering, §5.1, scored
+without running the scheduler, which the DSE must not depend on):
+
+```
+m_t, m_tiles: the §5.2 m-tiling (only m is tiled; n, k are fit-checked)
+compute  = Σ over m-tiles (k + 2·m_t + pcols − 1)          # matmuls, §4.1
+           + the vec counts from §4.3
+dma_bytes: MatMul m·k + k·n + 4·m·n;
+           SwiGLU 2·n·m + 2·(2n·n) + m·n;
+           FusedAttention m·d + 4·d·d + 4·m·d;
+           RmsNorm/Softmax 0  (in-chip re-pack traffic is not counted)
+dma      = max(⌈dma_bytes/(bus/8)⌉, ⌈dma_bytes/offchip_bytes_per_cycle⌉)
+layer    = max(compute, dma) + 2·nops
+```
+
+with `nops` = the standard lowering's op count (MatMul: `2·m_tiles+3`;
+SwiGLU: `4·m_tiles+10`; RmsNorm/Softmax: `2`; FusedAttention:
+`heads·(14+9)+3` — program ops plus one DMA per operand block). The model
+total is `Σ over layers`; deliberately pessimistic, but every candidate is
+scored with the same formula, so the ranking is consistent.
 
 `explore(model, tech) -> Report`: evaluates all candidates, rejects
 infeasible (area or tile fit) with a reason, selects minimum total cycles,

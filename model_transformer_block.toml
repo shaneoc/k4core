@@ -1,0 +1,52 @@
+# Fast sim/test path (AGENTS.md): one transformer block at m=32 tokens,
+# d=64 embedding.
+#
+# Fit notes (doc §5.2, `ir::tiling`):
+# - FusedAttention{m=32, d=64} needs pe_rows >= 64 (the QKV projections
+#   reduce over k=d) and pe_cols >= 64 (the n=d outputs are bank-wide C
+#   rows); the S/P regions are m x m = 32 x 32.
+# - SwiGLU{m=32, n=32} keeps the FFN projections at k2 = 2n = 64 (<= 64),
+#   so every matmul in the model fits pe_rows = 64; the output projection
+#   (MatMul 32x64x32) restores the d=64 width.
+# - DSE: only the (pe_rows, pe_cols) = (64, 64) grid point is feasible;
+#   the sweep then trades SRAM size and bus width within the budget.
+
+[meta]
+description = "fast transformer block (m=32, d=64): RmsNorm, FusedAttention, SwiGLU FFN"
+
+[[model]]
+name = "transformer_block"
+seed = 7
+
+  [[model.layers]]
+  kind = "RmsNorm"
+  m = 32
+  n = 64
+
+  [[model.layers]]
+  kind = "FusedAttention"
+  m = 32
+  d = 64
+  heads = 4
+  weight = "Int8"
+  act = "Int8"
+
+  [[model.layers]]
+  kind = "SwiGLU"
+  m = 32
+  n = 32
+  weight = "Int8"
+  act = "Int8"
+
+  [[model.layers]]
+  kind = "MatMul"
+  m = 32
+  n = 64
+  k = 32
+  weight = "Int8"
+  act = "Int8"
+
+  [[model.layers]]
+  kind = "RmsNorm"
+  m = 32
+  n = 64

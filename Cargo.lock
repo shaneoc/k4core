@@ -159,6 +159,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "k4npu-ir",
+ "serde",
+ "serde_json",
+ "toml",
 ]
 
 [[package]]

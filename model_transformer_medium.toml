@@ -1,0 +1,74 @@
+# DSE-only workload (AGENTS.md): m=256 tokens, d=512 embedding, expressed
+# as width-64 stages. Do NOT run this in cycle-sim e2e tests (too slow);
+# it exists to sweep the 4-16 mm² budgets.
+#
+# Fit notes (doc §5.2, `ir::tiling`):
+# - The d=512 embedding is decomposed into width-64 matmul stages: every
+#   matmul must satisfy n <= pe_cols and k <= pe_rows (grid max 64), and a
+#   k >= 261 reduction would need a >15-bit quantization shift (the 4-bit
+#   uop shift field) — so no d=512 matmul can appear directly.
+# - No FusedAttention: S is m x m = 256 x 256, which exceeds pe_cols.
+# - RmsNorm{256, 64} reads a C region of 256 rows, so the selected config
+#   needs c_slice_depth >= 256 (at pe_cols = 64: c_depth = acc_kb*4, so
+#   acc_sram_kb >= 64).
+
+[meta]
+description = "medium transformer workload (m=256, d=512): 3 width-64 matmul stages + SwiGLU FFN"
+
+[[model]]
+name = "transformer_medium"
+seed = 7
+
+  [[model.layers]]
+  kind = "MatMul"
+  m = 256
+  n = 64
+  k = 64
+  weight = "Int8"
+  act = "Int8"
+
+  [[model.layers]]
+  kind = "RmsNorm"
+  m = 256
+  n = 64
+
+  [[model.layers]]
+  kind = "MatMul"
+  m = 256
+  n = 64
+  k = 64
+  weight = "Int8"
+  act = "Int8"
+
+  [[model.layers]]
+  kind = "SwiGLU"
+  m = 256
+  n = 32
+  weight = "Int8"
+  act = "Int8"
+
+  [[model.layers]]
+  kind = "MatMul"
+  m = 256
+  n = 64
+  k = 32
+  weight = "Int8"
+  act = "Int8"
+
+  [[model.layers]]
+  kind = "RmsNorm"
+  m = 256
+  n = 64
+
+  [[model.layers]]
+  kind = "MatMul"
+  m = 256
+  n = 64
+  k = 64
+  weight = "Int8"
+  act = "Int8"
+
+  [[model.layers]]
+  kind = "RmsNorm"
+  m = 256
+  n = 64
