@@ -289,6 +289,11 @@ Two reference workloads ship in the repo root (`model_transformer_block.toml`,
 NPU microarchitecture, the microcode encoding, and the fixed-point and
 RTL conventions.
 
+## Acknowledgments
+
+The hardware DAG syntax implemented by the `k4core-hdl` crate was inspired by
+the [kaze project](https://github.com/yupferris/kaze).
+
 ## License
 
 k4core is dual-licensed: you may use it under the terms of either the

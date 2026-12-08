@@ -25,7 +25,7 @@ k4core/
 ├── docs/architecture.md        # this file
 ├── crates/
 │   ├── k4core-ir/               # IR types + fixed-point spec + microcode encoding
-│   ├── k4core-hdl/              # "kaze"-style hardware DAG + emit_sv + CycleSim
+│   ├── k4core-hdl/              # hardware DAG + emit_sv + CycleSim
 │   ├── k4core-arch/             # builds the concrete NPU DAG from HwConfig
 │   ├── k4core-compiler/         # lowering, tiler, microcode scheduler, golden model
 │   ├── k4core-dse/              # roofline + area-budget DSE, JSON/MD reports
@@ -297,7 +297,7 @@ Rules (enforced by the builder at construction time):
   push when `in_valid && in_ready`, pop when `out_valid && out_ready`.
   Depth is a power of two (binary pointer FIFO).
 
-### 3.2 Builder API (kaze-style)
+### 3.2 Builder API
 
 ```rust
 let mut ctx = Context::new();
