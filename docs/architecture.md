@@ -866,12 +866,14 @@ first diverging offset.
    (module/always_ff/assign presence, balanced begin/end, FIFO/SRAM/MBIST
    constructs). **Verilator integration** (skip if absent from PATH):
    - `--lint-only -Wall --sv` over emitted files;
-   - `--cc --exe --build` co-sim of a `StreamFifo` top and a 2×2 PE-array
-     tile: identical output traces to `CycleSim` for a shared stimulus.
+   - `--cc --exe --build` co-sim of a `StreamFifo` backpressure top and a
+     signed 16x16->32 MAC/accumulator top: identical output traces to
+     `CycleSim` for a shared per-cycle stimulus.
 3. **`k4core-arch`**: build for a small `HwConfig`, tick smoke, harness
    DMA round-trip (load/store a pattern through ext memory).
 4. **`k4core-compiler`**: tiler bounds (tiles fit SRAMs), schedule legality
-   (uop word round-trip, bank conflicts), golden self-consistency (matmul vs
+   (uop word round-trip, per-uop bank/geometry legality via the static
+   verifier), golden self-consistency (matmul vs
    naive nested loops).
 5. **`k4core-dse`**: hand-computed roofline for a tiny model/tech (assert exact
    cycle count of the selected candidate); area enforcement (impossible budget
