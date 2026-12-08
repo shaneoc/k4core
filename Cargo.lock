@@ -148,6 +148,8 @@ name = "k4npu-compiler"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "k4npu-arch",
+ "k4npu-hdl",
  "k4npu-ir",
 ]
 

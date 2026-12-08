@@ -229,9 +229,10 @@ Bank ids are in the **microcode space and unified across every unit** (DMA,
 4=Transpose, 5=SwiGLU, 6=Extend; `shift` (4 bits) parameterizes
 ScaleShift/Softmax.
 For `VEC_POST`, `m_off`/`n_off` carry the region shape (m, n).
-SwiGLU reads banks `dst` (gate, Int16 domain) and `src` (up, Int8 domain);
-Extend reads the `src` bank (Int8 domain) and writes the `dst` bank (Int32
-C domain).
+SwiGLU reads the `src` C bank (silued gate, Int16-in-C domain) and the
+`dst` A bank (up, Int8 domain); the result overwrites the `dst` A bank.
+Extend reads the `src` bank (Int8 domain) and writes the `dst` C bank
+(sign-extended words).
 
 The compiler emits uops; `k4npu-arch`'s uop sequencer consumes the same words.
 
@@ -607,60 +608,140 @@ sram_accesses, macs }` for utilization/TOPS/W reporting.
 ### 5.1 Lowering — `ModelGraph -> Program`
 
 ```rust
-pub struct Tensor { id, name, rows, cols, bits /*8|16|32*/ }
+pub enum Domain { A8 /*Int8 A-bank bytes*/, C /*8/16/32-bit values in 32-bit
+                       C words*/, W /*RNG-drawn weights*/ }
+pub struct Tensor { id, name, rows, cols, bits /*8|16|32*/, domain }
 pub enum PrimOp {
     MatMul { a, b, c, m, n, k, a_off, b_off, c_off, weight: Precision },
     Vec { kind: VecKind, in1, in2, out, m, n, off1, off2, off_out,
           shift, in1_bits, in2_bits, out_bits },
 }
-pub struct Program { model: String, tensors: Vec<Tensor>, ops: Vec<PrimOp>,
-                     input: u32, output: u32 }
+pub struct Program { model: String, seed: u64, tensors: Vec<Tensor>,
+                     ops: Vec<PrimOp>, input: u32, output: u32 }
 ```
 
-`Program` is the **single semantic source**: the golden interpreter, the tiler,
-and the uop scheduler all consume it. Lowerings:
+`Program` is the **single semantic source**: the golden interpreter, the
+offchip plan, and the uop scheduler all walk the same op list, so they
+cannot disagree about the dataflow. Every data movement is an op in the
+list — `Extend`, `ScaleShift`, `Transpose` are explicit, and the scheduler
+emits them 1:1 (it adds only *placement*: bank choice, DMA, A-store
+evictions). In-place ops use `out == in1`. Lowerings:
 
-- `MatMul` -> one `MatMul`.
-- `FusedAttention{m,d,heads}` (d_h = d/heads): `Q=X·Wq`, `K=X·Wk`, `V=X·Wv`
-  (each m×d×d, **all Int8** — the Q8/K8/V8 operands); per head `h`:
-  `K_T[h] = Transpose(K[:, h*d_h..(h+1)*d_h])` (m×d_h -> d_h×m),
-  `S_h = Q_h · K_T[h]` (m×m×d_h, **Int32**), then `Softmax(S_h, shift)` reads
-  the **32-bit S region** directly (no pre-scale) and emits **Int8** `P_h`,
-  `O[h] = P_h · V_h` (m×d_h×m); finally `Y = O · Wo` (m×d×d). Every matmul
-  operand is Int8; shifts per `ir::fp`.
-- `RmsNorm` -> `Vec RmsNorm` (Int8 in/out).
-- `SwiGLU{m,n}` -> `G32 = X·Wg` (m×n×2n), `ScaleShift(G32, shift_u16)` -> Int16,
-  `SiLU` -> Int16, `U32 = X·Wu`, `ScaleShift(U32, shift_u8)` -> Int8,
-  `SwiGLU(gate16, up8)` -> Int8.
-- `Softmax` -> `ScaleShift(shift=14)` + `Vec Softmax(shift=14)`.
+- `MatMul{m,n,k}` -> `ensure_a8(cur)` + one `MatMul` (A8 × W -> Int32 C).
+  `ensure_a8` moves a C producer into the A-bank byte domain: an Int32
+  C region gets the quantizing `ScaleShift(shift_to_bits(k', 8))`
+  (k' = the producer matmul's depth), an Int8-in-C region gets
+  `ScaleShift(shift=0)` (the Int8 clamp — the identity for in-range
+  values).
+- `RmsNorm{m,n}` -> **in-place** `Vec RmsNorm` on an Int8-in-C region
+  (`ensure_int8_c` inserts an `Extend` for an A8 producer, `ScaleShift` +
+  `Extend` for an Int32 producer); the pipe latches each row before
+  overwriting it.
+- `Softmax{m,n}` -> `Vec Softmax(shift=14)` reading the **Int32 C row
+  directly** (no pre-scale op) and writing Int8 bytes straight into the
+  A bank.
+- `SwiGLU{m,n}` (k2 = 2n) -> 7 ops: `G32 = X·Wg` (m×n×k2),
+  `ScaleShift(G32, shift_to_bits(k2,8))` -> Int8 `g8`, `Extend(g8)` ->
+  Int16-in-C `g16`, `SiLU(g16)` in place, `U32 = X·Wu`,
+  `ScaleShift(U32, shift_to_bits(k2,8))` -> Int8 `u8`,
+  `SwiGLU(g16, u8)` -> Int8 (overwrites `u8`). There is **no Int16 matmul
+  output**: the gate is quantized to Int8, sign-extended into a C word,
+  and SiLU runs in Q10.2 on that word.
+- `FusedAttention{m,d,heads}` (d_h = d/heads) -> a **two-pass, per-head**
+  expansion. **Pass A** (per head `h`, no live Y):
+  `Q_h = X·Wq[:, h·d_h..]`, `K_h = X·Wk[...]`, `V_h = X·Wv[...]` (each
+  m×d_h, k=d; `b_off = h·d_h` selects the head's weight block), each
+  followed by `ScaleShift(shift_to_bits(d,8))` -> Int8; then the K^T
+  re-pack chain on the *quantized* K8 — `Extend` (A->C), `Transpose`
+  (C->C), `ScaleShift(0)` (C->A) — producing the A8 tensor `ktr8`;
+  `S_h = Q8_h·ktr8` (m×m×d_h; B is the A->W re-pack of `ktr8`);
+  `Softmax(S_h, shift_to_bits(d_h,8))` -> Int8 `P8_h`;
+  `O_h = P8_h·v8` (m×d_h×m; B is the A->W re-pack of `v8`);
+  `ScaleShift(shift_to_bits(m,8))` -> Int8 `O8_h`. **Pass B** (per head):
+  `Y += O8_h·Wo[...]` into one **shared** Int32 C tensor `Y` (m×d) — the
+  scheduler zero-accumulates only the first head's write. A final
+  `ScaleShift(shift_to_bits(d,8))` quantizes `Y` to the Int8 `y8` output.
 
-Scale shifts (documented, in `ir::fp::shift_for`): matmul out Int32 (k-deep,
-|acc| <= k·127²) -> Int16: `shift = 1 + log2(k)`; -> Int8: `shift = 9 + log2(k)`
-(clamped 0..31, `log2` = floor of log2 for exact powers, else rounded up).
+Scale shifts (`ir::fp::shift_to_bits`): a k-deep Int8×Int8 accumulator has
+|acc| ≤ k·127², so `shift_to_bits(k, out) = clamp(ceil_log2(k·16129) + 1
+− out, 0, 31)`. The uop `shift` field is 4 bits, so a matmul whose
+quantization needs more than 15 (k = 512 at Int8 out) is rejected at
+tiling with a reason.
 
-### 5.2 Tiler & scheduler — `Program + HwConfig -> Schedule`
+### 5.2 Plan & scheduler — `Program + HwConfig -> (TensorPlan, Schedule)`
 
-- Tiling per `MatMul`: `m_t = min(pe_rows, m)`, `n_t = min(pe_cols, n)`,
-  `k_t = min(k, pe_rows)` (one A-slice per `k`, so `k` cannot exceed the
-  row/slice count), exact last k-tile (no padding). **Tile-fit rules** (rejected
-  with a reason when violated): `m_t <= pe_rows`, `n_t <= pe_cols`,
-  `k_t <= pe_rows`; vector ops — an A-bank destination needs `n <= rows`,
-  `RmsNorm` needs `n < 2^10`, `Softmax` needs `lanes | n`; `Transpose` is
-  placed on a bank disjoint from its source; a compute `dst` is one of the C
-  banks (`{C0, C1}`).
-- Offchip tensor plan: contiguous byte layout (input, all weights, staged
-  intermediates, output); the scheduler emits `DMA_LOAD`/`DMA_STORE` around
-  `COMPUTE_TILE`/`VEC_POST` with **double-buffered overlap** (a LOAD into bank
-  B is scheduled as soon as the array/pipe are done with bank A).
-- Output: `Schedule { uops: Vec<MicroOp>, plan: TensorPlan, est_cycles: u64 }`
-  where `est_cycles` uses the exact 4.1/4.3 formulas.
+**Offchip tensor plan** (`plan::build_plan`): contiguous, 4-byte-aligned
+byte layout, regions assigned in tensor-id order (deterministic
+addresses): the model input (`Dense`, row-major `stride = cols` bytes),
+every weight (`Dense` for a single consumer, `HeadSliced` when several
+matmuls consume head slices of it — FusedAttention: `heads` blocks of
+`k × d_h` bytes, block `b_off/off_step`), every other A8 intermediate
+(`ASlot`: one A-store row per region row, `stride = a_slot = chm_a·bus/8`,
+first `cols` bytes data), the C-domain final output (`CSlot`:
+`stride = c_slot = chm·bus/8`, first `4·cols` bytes data). The slot
+padding bytes are never re-read as data.
+
+**Tiling** (`ir::tiling::matmul_tiles`, shared with the DSE): only `m` is
+tiled — `m_t = min(m, pe_rows, a_depth, c_depth)`,
+`m_tiles = ceil(m/m_t)`, `n_t = n`, `k_t = k` (fit-checked, not
+min-clamped): `n ≤ pe_cols` (the C store is bank-wide — `pe_cols` words
+per offchip row, so the output width cannot be tiled), `k ≤ pe_rows` and
+`k` ≤ the A/W slice depths (one A-slice per k element; the tile reads
+bank address (0,0)), and `shift_to_bits(k, 8) ≤ 15` (the 4-bit uop shift
+field). A live C output region cannot be m-tiled at all (there is no
+C load): `m > m_t` with a live dst is a hard error. `vec_fit` checks the
+vec ops the same way (ScaleShift/Softmax: C-read + A-write fit;
+SiLU/RmsNorm: C-read fit, RmsNorm `n < 2^10`; Transpose: the (n,m)
+output fits; SwiGLU/Extend: A/C fit).
+
+**Scheduling** (`scheduler::schedule`): a sequential uop program — no
+DMA/compute overlap is emitted (the hardware's bank-conflict masks still
+guard every launch, so the emitted program is correct by construction).
+Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
+
+- *tenants & liveness* — the six banks hold tenants (A regions, W weights,
+  C regions); `alive(t, i) = last_use(t) > i`. Live C tenants never leave
+  their C bank (at most 2 live C regions); dead C is silently
+  overwritten; nonzero `a_off`/`c_off` are not expressible (the tile
+  reads/writes bank address (0,0)) and are rejected.
+- *compute pair* — `COMPUTE_TILE` with dst `C{0,1}` reads the **paired**
+  `A{0,1}`/`W{0,1}` banks (pair 0 = W0/A0/C0, pair 1 = W1/A1/C1). Pair
+  choice: (1) the dst C tenant's pair (accumulation pins it), (2) the
+  pair whose A bank holds the A operand full (direct use), (3) pair 0,
+  (4) pair 1, else bail.
+- *A operand* — used directly from its A bank when it holds the full
+  region and `m ≤ m_t`; otherwise the region is staged (A-stored into
+  its `ASlot` — the **lazy A-store**) and A-loaded per m-tile (Dense:
+  `cols = stride`; ASlot: `cols = slot_a`).
+- *B operand* — a weight W-loads its block (HeadSliced: `k × d_h`); an
+  A8 B (the A->W re-pack, e.g. the attention `ktr8`/`v8`) is A-stored
+  first, then W-loaded with `rows = k`, `cols = slot_a` (needs
+  `slot_a ≤ phys_cols`).
+- *evictions* — A tenants evict in order dead > staged/partial >
+  live-unstaged; W tenants always evict (re-loadable from offchip).
+- *output* — the model output is stored at the end: A8 via A-store
+  (its producer is the final op, so the A tenant is still resident),
+  C-domain via the bank-wide C-store. Then `HALT` (sticky).
+
+Output: `Schedule { uops: Vec<MicroOp>, plan: TensorPlan, est_cycles: u64 }`.
+`est_cycles` is a documented *estimate* (the DSE reuses it verbatim): per
+uop, the 2-cycle FETCH+WAIT plus the busy cycles — compute
+`k_t + 2·m_t + pcols − 1` (§4.1 full-width stream); ScaleShift/SiLU/
+SwiGLU/Extend `m·ceil(n/lanes)`; RmsNorm `m·(2·ceil(n/lanes)+32)`;
+Softmax `m·(3·ceil(n/lanes)+65)`; Transpose `m·n`; A-load
+`rows·cols + rows·(1 + ceil(cols·8/bus)) + 8`; A/C-store
+`rows·ceil(row_bits/bus) + rows + 8` (`row_bits` = 32·pe_cols for a C
+bank, 8·pe_rows for an A bank); SELF_TEST
+`4·(pe_rows·a_depth + pcols·w_depth + pe_cols·c_depth)`; HARVEST `pcols`.
 
 ### 5.3 Golden reference — `golden::run`
 
-A Rust interpreter over `Program` + tensor data (the exact `ir::fp` formulas,
-i64 intermediates, `ir::rng`-generated Int8 inputs and per-precision weights).
-`golden::run(program, inputs) -> outputs` is what every e2e test compares
-against bit-for-bit.
+A Rust interpreter over `Program` (the exact `ir::fp` formulas, i64
+intermediates). Inputs and weights are drawn from `ir::rng` by tensor id /
+Program op index — `golden::run(&Program) -> Vec<i32>` (the output tensor's
+i32 words) is what every e2e test compares against bit-for-bit, and
+`golden::fill_ext` writes the input/weight regions into offchip memory at
+the plan's offsets for the simulator.
 
 ---
 
@@ -687,18 +768,14 @@ router   = rows*cols*2 * std_cell_area_um2 * 8
 die      = (pe + sram + vec + fifo + router) / routing_utilization
 ```
 
-**Cycle model** (per layer, double-buffered roofline):
-
-```
-MatMul(m,n,k):
-  m_t,n_t,k_t as in 5.2 (k_t <= pe_rows)
-  compute = Σ over all tiles of tile_cycles(k_tile, m_t)
-          = Σ (k_tile + 2*m_t + pcols - 1)          # full-width stream, §4.1
-  dma_bytes = m*k*abits/8 + k*n*wbits/8 + m*n*4      (loads + final stores)
-  dma = max(dma_bytes / (bus/8), dma_bytes / bw_bytes_per_cycle)
-  layer = max(compute, dma) + dma_first_load
-Vec ops: counts from 4.3
-```
+**Cycle model**: the same per-uop estimate as §5.2 (`est_cycles`), applied
+to the uop sequence the scheduler emits for the candidate config — per uop,
+2 (FETCH+WAIT) + busy, no DMA/compute overlap. A matmul contributes
+`Σ over m-tiles (k + 2·m_t + pcols − 1)` (only `m` is tiled; `n` and `k`
+never are, §5.2) plus its A/W-load and, for the final output, its store
+busy; vec ops contribute their per-kind busy (§4.3). The estimate is
+deliberately pessimistic, but every candidate is scored with the same
+formula, so the ranking is consistent.
 
 `explore(model, tech) -> Report`: evaluates all candidates, rejects
 infeasible (area or tile fit) with a reason, selects minimum total cycles,

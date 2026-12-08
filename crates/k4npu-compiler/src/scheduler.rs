@@ -1,0 +1,1143 @@
+//! The uop scheduler (doc §5.2): `Program` + off-chip plan + config ->
+//! `Schedule` (the boot-loadable uop list + a cycle estimate).
+//!
+//! The scheduler adds *placement* only — every Program op maps to its uop
+//! 1:1, plus the DMA movements the hardware needs around it. Placement
+//! rules, all consequences of the bank geometry (doc §4):
+//!
+//! - a `COMPUTE_TILE` with dst `Cx` reads the *paired* `Ax`/`Wx` banks
+//!   (x = 0|1), so a matmul's operands and output must fit one pair. A
+//!   matmul accumulating into an existing C tenant is pinned to that
+//!   tenant's pair (the FusedAttention Y pass); any other matmul takes
+//!   pair 0 unless its C bank holds a live region (pair 1 then);
+//! - the A bank has one slice per column and the tile always reads the A
+//!   region at bank address (0,0): an A operand is used *directly* only
+//!   when its full region is resident and `m <= m_t`; otherwise it is
+//!   A-loaded per m-tile from its off-chip region (dense input, or the
+//!   A-store slot of an A8 intermediate);
+//! - there is no C load: a live C region must stay single-tile in its C
+//!   bank, and evicting a *live* C tenant is an error (only dead C data
+//!   can be discarded). A matmul whose C output is the model output is
+//!   C-stored per tile (bank-wide rows) — that is the only C-store;
+//! - an A8 tenant is evictable whenever its region is staged off-chip
+//!   (A-stored) or it is the dense model input; otherwise the scheduler
+//!   emits the A-store *lazily*, exactly when a placement would overwrite
+//!   it while it is still live;
+//! - the A->W re-pack (FusedAttention K^T/V/O8 operands) is an A-store of
+//!   the A8 region followed by a `W-load(rows = k, cols = slot_a)` — the
+//!   slot padding bytes land in W slices the tile never feeds.
+//!
+//! The program is framed by `SELF_TEST` + `HARVEST` (yield-hardening,
+//! doc §4.6) and ends with `HALT`. `Schedule::verify` re-checks the
+//! encoded words and the per-kind bank validity of every uop.
+
+use anyhow::{anyhow, bail, ensure, Result};
+use k4npu_ir::microcode::{
+    MicroOp, UopKind, VecKind, BANK_A0, BANK_A1, BANK_C0, BANK_C1, BANK_W0, BANK_W1,
+};
+use k4npu_ir::tiling::{a_slot_bytes, c_slot_bytes, matmul_tiles, vec_fit};
+use k4npu_ir::HwConfig;
+
+use crate::plan::{Region, RegionLayout, TensorPlan};
+use crate::program::{Domain, MatMul, PrimOp, Program, VecOp};
+
+/// A scheduled program: the uop list + a model-estimate cycle count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Schedule {
+    pub uops: Vec<MicroOp>,
+    /// Estimated total cycles: per uop, the 2-cycle FETCH+WAIT of the
+    /// sequencer plus the unit's busy cycles (doc §5.2, a model estimate
+    /// — the harness measures the exact count).
+    pub est_cycles: u64,
+}
+
+impl Schedule {
+    /// Re-encode every uop and check the word round-trip, the field
+    /// ranges, the per-kind bank validity, and the SELF_TEST/HARVEST
+    /// prefix + HALT suffix.
+    pub fn verify(&self, cfg: &HwConfig) -> Result<()> {
+        let uops = &self.uops;
+        ensure!(!uops.is_empty(), "empty schedule");
+        ensure!(
+            matches!(uops[0].kind, UopKind::SelfTest),
+            "schedule must start with SELF_TEST"
+        );
+        ensure!(
+            uops.len() > 1 && matches!(uops[1].kind, UopKind::Harvest),
+            "schedule must run HARVEST after SELF_TEST"
+        );
+        ensure!(
+            matches!(uops[uops.len() - 1].kind, UopKind::Halt),
+            "schedule must end with HALT"
+        );
+        for (i, u) in uops.iter().enumerate() {
+            let back = MicroOp::from_words(u.to_words())?;
+            ensure!(back == *u, "uop {i} does not round-trip through its words");
+            let is_c = |b: u8| b == BANK_C0 || b == BANK_C1;
+            let is_a = |b: u8| b == BANK_A0 || b == BANK_A1;
+            match u.kind {
+                UopKind::DmaLoad => {
+                    ensure!(
+                        is_a(u.dst) || u.dst < BANK_A0,
+                        "uop {i}: C loads do not exist"
+                    );
+                    ensure!(u.m_off >= 1, "uop {i}: zero-row DMA transfer");
+                }
+                UopKind::DmaStore => {
+                    ensure!(is_a(u.src) || is_c(u.src), "uop {i}: only A/C stores exist");
+                    ensure!(u.m_off >= 1, "uop {i}: zero-row DMA transfer");
+                }
+                UopKind::ComputeTile => {
+                    ensure!(is_c(u.dst), "uop {i}: compute dst must be a C bank");
+                    ensure!(
+                        u32::from(u.n_t) <= cfg.pe_cols
+                            && u32::from(u.k_t) <= cfg.pe_rows
+                            && u32::from(u.m_t) <= cfg.pe_rows,
+                        "uop {i}: tile (m={}, n={}, k={}) exceeds the bank geometry",
+                        u.m_t,
+                        u.n_t,
+                        u.k_t
+                    );
+                }
+                UopKind::VecPost => match u.vec_kind()? {
+                    VecKind::ScaleShift | VecKind::Softmax => {
+                        ensure!(
+                            is_c(u.src) && is_a(u.dst),
+                            "uop {i}: {:?} reads a C bank and writes an A bank",
+                            u.vec_kind()?
+                        );
+                    }
+                    VecKind::Silu | VecKind::RmsNorm => {
+                        ensure!(
+                            is_c(u.src) && is_c(u.dst),
+                            "uop {i}: {:?} is a C-bank operation",
+                            u.vec_kind()?
+                        );
+                    }
+                    VecKind::Extend => {
+                        ensure!(
+                            is_a(u.src) && is_c(u.dst),
+                            "uop {i}: Extend reads an A bank and writes a C bank"
+                        );
+                    }
+                    VecKind::Transpose => {
+                        ensure!(
+                            is_c(u.src) && is_c(u.dst) && u.src != u.dst,
+                            "uop {i}: Transpose needs two disjoint C banks"
+                        );
+                    }
+                    VecKind::SwiGLU => {
+                        ensure!(
+                            is_c(u.src) && is_a(u.dst),
+                            "uop {i}: SwiGLU reads the gate from C and the up from A"
+                        );
+                    }
+                },
+                UopKind::SelfTest | UopKind::Harvest | UopKind::Nop | UopKind::Halt => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Bank-occupancy state: one tenant per bank, typed by the bank family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tenant {
+    /// An A8 tensor region in an A bank. `full` = the whole region
+    /// (rows 0..m-1) is resident; false = one m-tile (rows 0..t-1) of a
+    /// multi-tile A-load.
+    A { t: u32, full: bool },
+    /// A C tensor region in a C bank (always the whole region: a live C
+    /// region is single-tile by construction).
+    C { t: u32 },
+    /// A W block in a W bank: `t` a W tensor (or an A8 tensor for the
+    /// A->W re-pack), `off` the head-block offset (W tensors only).
+    W { t: u32, off: u32 },
+}
+
+struct Ctx<'a> {
+    program: &'a Program,
+    plan: &'a TensorPlan,
+    cfg: &'a HwConfig,
+    uops: Vec<MicroOp>,
+    banks: [Option<Tenant>; 6],
+    /// Per tensor: its off-chip region is staged (input/weight regions are
+    /// staged by `golden::fill_ext` before the run; A/CSlot regions are
+    /// staged by the scheduler's stores).
+    ext_written: Vec<bool>,
+    /// Per tensor: the last Program op index referencing it.
+    last_use: Vec<usize>,
+    /// The C-domain output was C-stored by the matmul that produced it
+    /// (multi-tile outputs store per tile).
+    output_c_stored: bool,
+}
+
+/// Schedule a program on a concrete configuration (doc §5.2).
+pub fn schedule(program: &Program, plan: &TensorPlan, cfg: &HwConfig) -> Result<Schedule> {
+    let mut s = Ctx::new(program, plan, cfg);
+    s.uops.push(MicroOp::self_test());
+    s.uops.push(MicroOp::harvest());
+    for (i, op) in program.ops.iter().enumerate() {
+        match op {
+            PrimOp::MatMul(mm) => s.matmul(i, mm)?,
+            PrimOp::Vec(v) => s.vec(i, v)?,
+        }
+    }
+    s.finalize()?;
+    let est_cycles = est_cycles(&s.uops, cfg);
+    let sched = Schedule {
+        uops: s.uops,
+        est_cycles,
+    };
+    sched.verify(cfg)?;
+    Ok(sched)
+}
+
+impl<'a> Ctx<'a> {
+    fn new(program: &'a Program, plan: &'a TensorPlan, cfg: &'a HwConfig) -> Self {
+        let n = program.tensors.len();
+        let mut ext_written = vec![false; n];
+        ext_written[program.input as usize] = true;
+        for t in &program.tensors {
+            if t.domain == Domain::W {
+                ext_written[t.id as usize] = true;
+            }
+        }
+        let mut last_use = vec![0usize; n];
+        for (i, op) in program.ops.iter().enumerate() {
+            match op {
+                PrimOp::MatMul(mm) => {
+                    last_use[mm.a as usize] = i;
+                    last_use[mm.b as usize] = i;
+                    last_use[mm.c as usize] = i;
+                }
+                PrimOp::Vec(v) => {
+                    last_use[v.in1 as usize] = i;
+                    last_use[v.out as usize] = i;
+                    if v.in2 != crate::program::NO_TENSOR {
+                        last_use[v.in2 as usize] = i;
+                    }
+                }
+            }
+        }
+        Ctx {
+            program,
+            plan,
+            cfg,
+            uops: Vec::new(),
+            banks: [None; 6],
+            ext_written,
+            last_use,
+            output_c_stored: false,
+        }
+    }
+
+    /// Whether tensor `t` is referenced by a Program op after index `i`.
+    fn alive(&self, t: u32, i: usize) -> bool {
+        self.last_use[t as usize] > i
+    }
+
+    fn bank_of_c(&self, t: u32) -> Option<u8> {
+        [BANK_C0, BANK_C1]
+            .into_iter()
+            .find(|&b| matches!(self.banks[b as usize], Some(Tenant::C { t: x }) if x == t))
+    }
+
+    /// The A bank holding tensor `t` (a full region preferred), if any.
+    fn bank_of_a(&self, t: u32) -> Option<(u8, bool)> {
+        let mut partial: Option<(u8, bool)> = None;
+        for b in [BANK_A0, BANK_A1] {
+            if let Some(Tenant::A { t: x, full }) = self.banks[b as usize] {
+                if x == t {
+                    if full {
+                        return Some((b, true));
+                    }
+                    if partial.is_none() {
+                        partial = Some((b, false));
+                    }
+                }
+            }
+        }
+        partial
+    }
+
+    /// Clear an A bank, A-storing a live *full* tenant whose region is not
+    /// staged yet (lazy A-store, doc §5.2). A partial tenant's data is in
+    /// the ext region by construction (tile A-loads only fire for staged
+    /// regions), so it clears store-free.
+    fn evict_a(&mut self, bank: u8, i: usize) -> Result<()> {
+        match self.banks[bank as usize] {
+            Some(Tenant::A { t, full })
+                if self.alive(t, i) && full && !self.ext_written[t as usize] =>
+            {
+                self.a_store(t, bank)?;
+            }
+            Some(Tenant::A { .. }) | None => {}
+            other => bail!("bank {bank} holds {other:?} during an A eviction"),
+        }
+        self.banks[bank as usize] = None;
+        Ok(())
+    }
+
+    /// Clear a C bank. A *live* C tenant cannot be evicted: there is no C
+    /// load to stage it off-chip.
+    fn evict_c(&mut self, bank: u8, i: usize) -> Result<()> {
+        match self.banks[bank as usize] {
+            Some(Tenant::C { t }) if self.alive(t, i) => {
+                bail!(
+                    "C tensor `{}` (id {t}) is needed by later ops but its C bank is \
+                     required — a live C region cannot be evicted (there is no C load)",
+                    self.program.tensor(t)?.name
+                )
+            }
+            Some(Tenant::C { .. }) | None => {}
+            other => bail!("bank {bank} holds {other:?} during a C eviction"),
+        }
+        self.banks[bank as usize] = None;
+        Ok(())
+    }
+
+    fn evict_w(&mut self, bank: u8) -> Result<()> {
+        match self.banks[bank as usize] {
+            Some(Tenant::W { .. }) | None => {}
+            other => bail!("bank {bank} holds {other:?} during a W eviction"),
+        }
+        self.banks[bank as usize] = None;
+        Ok(())
+    }
+
+    /// Emit an A-store of tensor `t`'s region from `bank`.
+    fn a_store(&mut self, t: u32, bank: u8) -> Result<()> {
+        let region = self
+            .plan
+            .region(t)
+            .ok_or_else(|| anyhow!("tensor {t} has no off-chip region for A-store"))?;
+        self.uops.push(MicroOp::dma_store_shape(
+            bank,
+            region.ext_addr,
+            region.rows as u16,
+            region.cols as u16,
+        ));
+        self.ext_written[t as usize] = true;
+        Ok(())
+    }
+
+    /// Ensure tensor `t`'s region is staged before an A-load / W re-pack
+    /// load of it: A8 regions need the A-store; the dense input is staged
+    /// from the start.
+    fn ensure_a_staged(&mut self, t: u32, i: usize) -> Result<()> {
+        let region = self
+            .plan
+            .region(t)
+            .ok_or_else(|| anyhow!("A tensor {t} has no off-chip region"))?;
+        if matches!(region.layout, RegionLayout::ASlot) && !self.ext_written[t as usize] {
+            match self.bank_of_a(t) {
+                Some((b, true)) => self.a_store(t, b)?,
+                Some((b, false)) => bail!(
+                    "op {i}: A8 tensor {t} has only a partial region in bank {b}; \
+                     cannot A-store the full region"
+                ),
+                None => bail!("op {i}: A8 tensor {t} is not staged off-chip and not in a bank"),
+            }
+        }
+        Ok(())
+    }
+
+    /// The A-load `cols` for a region (bytes per off-chip row).
+    fn a_load_cols(&self, region: &Region) -> Result<u32> {
+        match region.layout {
+            RegionLayout::ASlot => Ok(a_slot_bytes(self.cfg)),
+            RegionLayout::Dense => Ok(region.stride),
+            _ => bail!("region of tensor {} is not A-loadable", region.tensor),
+        }
+    }
+
+    /// Load the full region of A8 tensor `t` into `bank` (region must be
+    /// staged by the caller).
+    fn a_load_full(&mut self, t: u32, bank: u8, rows: u32) -> Result<()> {
+        let region = self
+            .plan
+            .region(t)
+            .ok_or_else(|| anyhow!("A tensor {t} has no off-chip region"))?;
+        let cols = self.a_load_cols(region)?;
+        self.uops.push(MicroOp::dma_load_shape(
+            bank,
+            region.ext_addr,
+            rows as u16,
+            cols as u16,
+        ));
+        Ok(())
+    }
+
+    /// Choose an A bank for a new A tenant: a free bank first, else the
+    /// cheaper eviction (dead > staged/partial > live-unstaged).
+    fn choose_a_bank(&self, i: usize) -> Result<u8> {
+        for b in [BANK_A0, BANK_A1] {
+            if self.banks[b as usize].is_none() {
+                return Ok(b);
+            }
+        }
+        let score = |b: u8| -> u8 {
+            match self.banks[b as usize] {
+                Some(Tenant::A { t, full }) => {
+                    if !self.alive(t, i) {
+                        0
+                    } else if !full || self.ext_written[t as usize] {
+                        1
+                    } else {
+                        2
+                    }
+                }
+                _ => 0,
+            }
+        };
+        Ok(if score(BANK_A0) <= score(BANK_A1) {
+            BANK_A0
+        } else {
+            BANK_A1
+        })
+    }
+
+    /// Choose a C bank for a new C tenant, avoiding `avoid` (Transpose
+    /// disjointness). Live tenants block their bank.
+    fn choose_c_bank(&self, i: usize, avoid: Option<u8>) -> Result<u8> {
+        for b in [BANK_C0, BANK_C1] {
+            if Some(b) == avoid {
+                continue;
+            }
+            if !matches!(self.banks[b as usize], Some(Tenant::C { t }) if self.alive(t, i)) {
+                return Ok(b);
+            }
+        }
+        bail!("no C bank for the vector output: both hold live regions")
+    }
+
+    /// Choose the compute pair for a matmul: an accumulating C tenant pins
+    /// its pair; otherwise the pair where the A operand is already resident
+    /// (no A-load, no staging of a possibly-dead region); else pair 0,
+    /// else pair 1. Returns (A bank, W bank, C bank).
+    fn choose_pair(&self, c: u32, i: usize, a: u32, m: u32, m_t: u32) -> Result<(u8, u8, u8)> {
+        let pair_of = |b: u8| match b {
+            BANK_C1 => (BANK_A1, BANK_W1, BANK_C1),
+            _ => (BANK_A0, BANK_W0, BANK_C0),
+        };
+        let occupied =
+            |b: u8| matches!(self.banks[b as usize], Some(Tenant::C { t }) if self.alive(t, i));
+        let direct_in = |ab: u8| {
+            matches!(self.banks[ab as usize], Some(Tenant::A { t, full: true }) if t == a)
+                && m <= m_t
+        };
+        if let Some(b) = self.bank_of_c(c) {
+            if self.alive(c, i) {
+                return Ok(pair_of(b));
+            }
+        }
+        for (ab, cb) in [(BANK_A0, BANK_C0), (BANK_A1, BANK_C1)] {
+            if direct_in(ab) && !occupied(cb) {
+                return Ok(pair_of(cb));
+            }
+        }
+        if !occupied(BANK_C0) {
+            return Ok(pair_of(BANK_C0));
+        }
+        if !occupied(BANK_C1) {
+            return Ok(pair_of(BANK_C1));
+        }
+        bail!("no compute pair: both C banks hold live regions")
+    }
+
+    // ---- ops -------------------------------------------------------------
+
+    fn matmul(&mut self, i: usize, mm: &MatMul) -> Result<()> {
+        let p = self.program;
+        let a_t = p.tensor(mm.a)?;
+        let b_t = p.tensor(mm.b)?;
+        ensure!(
+            a_t.domain == Domain::A8,
+            "op {i}: matmul A tensor must be A8 (lowering inserts the movement)"
+        );
+        ensure!(
+            b_t.domain == Domain::W || b_t.domain == Domain::A8,
+            "op {i}: matmul B tensor must be a weight or an A8 re-pack"
+        );
+        ensure!(
+            p.tensor(mm.c)?.domain == Domain::C,
+            "op {i}: matmul C tensor must be C-domain"
+        );
+        ensure!(
+            mm.a_off == 0 && mm.c_off == 0,
+            "op {i}: the tile reads/writes bank address (0,0); nonzero a_off/c_off are not expressible"
+        );
+        let t = matmul_tiles(mm.m, mm.n, mm.k, self.cfg)?;
+        if self.alive(mm.c, i) && mm.m > t.m_t {
+            bail!(
+                "op {i}: matmul output `{}` is live and m={} exceeds the single-tile \
+                 depth {} — a live C region cannot be tiled (there is no C load)",
+                p.tensor(mm.c)?.name,
+                mm.m,
+                t.m_t
+            );
+        }
+        let (a_bank, w_bank, c_bank) = self.choose_pair(mm.c, i, mm.a, mm.m, t.m_t)?;
+
+        // ---- A operand: direct use or per-tile A-load ----
+        let a_direct = matches!(
+            self.banks[a_bank as usize],
+            Some(Tenant::A { t, full: true }) if t == mm.a
+        ) && mm.m <= t.m_t;
+        if !a_direct {
+            self.evict_a(a_bank, i)?;
+            self.ensure_a_staged(mm.a, i)?;
+        }
+        let a_region = self
+            .plan
+            .region(mm.a)
+            .ok_or_else(|| anyhow!("op {i}: A tensor {} has no off-chip region", mm.a))?;
+
+        // ---- W operand: W-load (weight block or A->W re-pack) ----
+        self.evict_w(w_bank)?;
+        if b_t.domain == Domain::W {
+            let region = self
+                .plan
+                .region(mm.b)
+                .ok_or_else(|| anyhow!("op {i}: weight tensor {} has no region", mm.b))?;
+            match region.layout {
+                RegionLayout::Dense => {
+                    ensure!(mm.b_off == 0, "op {i}: b_off != 0 on a dense weight region");
+                    self.uops.push(MicroOp::dma_load_shape(
+                        w_bank,
+                        region.ext_addr,
+                        mm.k as u16,
+                        mm.n as u16,
+                    ));
+                }
+                RegionLayout::HeadSliced { .. } => {
+                    let (rows, cols) = region.w_load_shape(mm.b_off);
+                    self.uops.push(MicroOp::dma_load_shape(
+                        w_bank,
+                        region.block_addr(mm.b_off),
+                        rows as u16,
+                        cols as u16,
+                    ));
+                }
+                _ => bail!("op {i}: weight region of tensor {} is not loadable", mm.b),
+            }
+        } else {
+            // A->W re-pack: stage the A8 region, then W-load it (rows = k,
+            // cols = the A-store slot; padding bytes land in W slices the
+            // tile never feeds).
+            self.ensure_a_staged(mm.b, i)?;
+            let region = self
+                .plan
+                .region(mm.b)
+                .ok_or_else(|| anyhow!("op {i}: re-pack tensor {} has no region", mm.b))?;
+            ensure!(
+                matches!(region.layout, RegionLayout::ASlot),
+                "op {i}: re-pack region of tensor {} is not an A-store slot",
+                mm.b
+            );
+            self.uops.push(MicroOp::dma_load_shape(
+                w_bank,
+                region.ext_addr,
+                mm.k as u16,
+                a_slot_bytes(self.cfg) as u16,
+            ));
+        }
+
+        // ---- compute (+ per-tile C-store for the model output) ----
+        // Multi-tile: every tile overwrites stale bank rows (zero_acc); a
+        // single tile accumulates iff the bank already holds this C
+        // tenant's value (the Y head-group pass).
+        let zero_acc = if t.m_tiles > 1 {
+            true
+        } else {
+            !matches!(self.banks[c_bank as usize], Some(Tenant::C { t }) if t == mm.c)
+        };
+        let c_region = match mm.c == p.output {
+            true => Some(
+                self.plan
+                    .region(mm.c)
+                    .ok_or_else(|| anyhow!("op {i}: output C tensor {} has no region", mm.c))?,
+            ),
+            false => None,
+        };
+        let slot_c = c_slot_bytes(self.cfg);
+        for tile in 0..t.m_tiles {
+            let tile_rows = (mm.m - tile * t.m_t).min(t.m_t);
+            if !a_direct {
+                let cols = self.a_load_cols(a_region)?;
+                let addr = a_region.ext_addr + tile * t.m_t * a_region.stride;
+                self.uops.push(MicroOp::dma_load_shape(
+                    a_bank,
+                    addr,
+                    tile_rows as u16,
+                    cols as u16,
+                ));
+            }
+            self.uops.push(MicroOp::compute(
+                c_bank,
+                zero_acc,
+                0,
+                0,
+                0,
+                tile_rows as u8,
+                t.n_t as u8,
+                t.k_t as u16,
+            ));
+            if let Some(cr) = &c_region {
+                let addr = cr.ext_addr + tile * t.m_t * slot_c;
+                self.uops.push(MicroOp::dma_store_shape(
+                    c_bank,
+                    addr,
+                    tile_rows as u16,
+                    t.n_t as u16,
+                ));
+                self.output_c_stored = true;
+            }
+        }
+
+        // ---- tenants ----
+        if !a_direct {
+            self.banks[a_bank as usize] = Some(Tenant::A {
+                t: mm.a,
+                full: t.m_tiles == 1,
+            });
+        }
+        self.banks[w_bank as usize] = Some(Tenant::W {
+            t: mm.b,
+            off: mm.b_off,
+        });
+        self.banks[c_bank as usize] = Some(Tenant::C { t: mm.c });
+        Ok(())
+    }
+
+    fn vec(&mut self, i: usize, v: &VecOp) -> Result<()> {
+        vec_fit(v.kind, v.m, v.n, self.cfg)?;
+        let in1_t = self.program.tensor(v.in1)?;
+        match v.kind {
+            // C read -> A write (byte).
+            VecKind::ScaleShift | VecKind::Softmax => {
+                ensure!(
+                    in1_t.domain == Domain::C,
+                    "op {i}: {:?} input must be C-domain",
+                    v.kind
+                );
+                let src = self
+                    .bank_of_c(v.in1)
+                    .ok_or_else(|| anyhow!("op {i}: in1 C tensor {} is not in a C bank", v.in1))?;
+                let dst = self.choose_a_bank(i)?;
+                self.evict_a(dst, i)?;
+                self.uops.push(MicroOp::vec_post(
+                    dst, src, v.kind, v.shift, v.m as u16, v.n as u16,
+                ));
+                self.banks[dst as usize] = Some(Tenant::A {
+                    t: v.out,
+                    full: true,
+                });
+            }
+            // C read -> C write (in place when out == in1).
+            VecKind::Silu | VecKind::RmsNorm => {
+                ensure!(
+                    in1_t.domain == Domain::C,
+                    "op {i}: {:?} input must be C-domain",
+                    v.kind
+                );
+                let src = self
+                    .bank_of_c(v.in1)
+                    .ok_or_else(|| anyhow!("op {i}: in1 C tensor {} is not in a C bank", v.in1))?;
+                let dst = if v.out == v.in1 {
+                    src
+                } else {
+                    let dst = self.choose_c_bank(i, Some(src))?;
+                    self.evict_c(dst, i)?;
+                    dst
+                };
+                self.uops.push(MicroOp::vec_post(
+                    dst, src, v.kind, v.shift, v.m as u16, v.n as u16,
+                ));
+                self.banks[dst as usize] = Some(Tenant::C { t: v.out });
+            }
+            // A read (src) -> C write (dst), sign-extend.
+            VecKind::Extend => {
+                ensure!(
+                    in1_t.domain == Domain::A8,
+                    "op {i}: Extend input must be A8"
+                );
+                let src = match self.bank_of_a(v.in1) {
+                    Some((b, true)) => b,
+                    _ => {
+                        // Partial or absent: A-load the full region.
+                        let b = self.choose_a_bank(i)?;
+                        self.evict_a(b, i)?;
+                        self.ensure_a_staged(v.in1, i)?;
+                        self.a_load_full(v.in1, b, v.m)?;
+                        self.banks[b as usize] = Some(Tenant::A {
+                            t: v.in1,
+                            full: true,
+                        });
+                        b
+                    }
+                };
+                let dst = self.choose_c_bank(i, None)?;
+                self.evict_c(dst, i)?;
+                self.uops.push(MicroOp::vec_post(
+                    dst, src, v.kind, 0, v.m as u16, v.n as u16,
+                ));
+                self.banks[dst as usize] = Some(Tenant::C { t: v.out });
+            }
+            // (m,n) C read -> (n,m) C write, disjoint banks.
+            VecKind::Transpose => {
+                let src = self
+                    .bank_of_c(v.in1)
+                    .ok_or_else(|| anyhow!("op {i}: in1 C tensor {} is not in a C bank", v.in1))?;
+                let dst = if src == BANK_C0 { BANK_C1 } else { BANK_C0 };
+                self.evict_c(dst, i)?;
+                self.uops.push(MicroOp::vec_post(
+                    dst, src, v.kind, 0, v.m as u16, v.n as u16,
+                ));
+                self.banks[dst as usize] = Some(Tenant::C { t: v.out });
+            }
+            // gate from the src C bank, up from the dst A bank (overwritten
+            // in place: out == in2).
+            VecKind::SwiGLU => {
+                ensure!(
+                    in1_t.domain == Domain::C,
+                    "op {i}: SwiGLU gate must be C-domain"
+                );
+                ensure!(
+                    v.out == v.in2,
+                    "op {i}: SwiGLU must overwrite its up operand (out == in2)"
+                );
+                let src = self.bank_of_c(v.in1).ok_or_else(|| {
+                    anyhow!("op {i}: SwiGLU gate tensor {} is not in a C bank", v.in1)
+                })?;
+                let dst = match self.bank_of_a(v.in2) {
+                    Some((b, true)) => b,
+                    _ => {
+                        let b = self.choose_a_bank(i)?;
+                        self.evict_a(b, i)?;
+                        self.ensure_a_staged(v.in2, i)?;
+                        self.a_load_full(v.in2, b, v.m)?;
+                        self.banks[b as usize] = Some(Tenant::A {
+                            t: v.in2,
+                            full: true,
+                        });
+                        b
+                    }
+                };
+                self.uops.push(MicroOp::vec_post(
+                    dst, src, v.kind, 0, v.m as u16, v.n as u16,
+                ));
+                self.banks[dst as usize] = Some(Tenant::A {
+                    t: v.out,
+                    full: true,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Frame the program: the model output must be staged off-chip
+    /// (A-store for an A8 output; C-store for a C output — by its matmul
+    /// when produced there, here when produced by a vector op), then HALT.
+    fn finalize(&mut self) -> Result<()> {
+        let out = self.program.output;
+        match self.program.tensor(out)?.domain {
+            Domain::A8 => {
+                if !self.ext_written[out as usize] {
+                    let (b, full) = self
+                        .bank_of_a(out)
+                        .ok_or_else(|| anyhow!("output A8 tensor {out} is not in a bank"))?;
+                    ensure!(
+                        full,
+                        "output A8 tensor {out} has only a partial region in a bank"
+                    );
+                    self.a_store(out, b)?;
+                }
+            }
+            Domain::C => {
+                if !self.output_c_stored {
+                    let rows = self.program.tensor(out)?.rows;
+                    let b = self
+                        .bank_of_c(out)
+                        .ok_or_else(|| anyhow!("output C tensor {out} is not in a C bank"))?;
+                    let region = self
+                        .plan
+                        .region(out)
+                        .ok_or_else(|| anyhow!("output C tensor {out} has no region"))?;
+                    self.uops
+                        .push(MicroOp::dma_store_shape(b, region.ext_addr, rows as u16, 0));
+                }
+            }
+            Domain::W => bail!("the model output cannot be a weight tensor"),
+        }
+        self.uops.push(MicroOp::halt());
+        Ok(())
+    }
+}
+
+/// Per-uop busy cycles (doc §5.2 model estimate).
+fn uop_busy(u: &MicroOp, cfg: &HwConfig) -> u64 {
+    match u.kind {
+        UopKind::ComputeTile => {
+            u64::from(u.k_t) + 2 * u64::from(u.m_t) + u64::from(cfg.phys_cols()) - 1
+        }
+        UopKind::VecPost => {
+            let m = u64::from(u.m_off);
+            let n = u64::from(u.n_off);
+            let lanes = u64::from(cfg.vector_lanes.max(1));
+            let chunks = n.div_ceil(lanes);
+            match VecKind::from_u8(u.vec_op) {
+                Ok(VecKind::ScaleShift)
+                | Ok(VecKind::Silu)
+                | Ok(VecKind::SwiGLU)
+                | Ok(VecKind::Extend) => m * chunks,
+                Ok(VecKind::RmsNorm) => m * (2 * chunks + 32),
+                Ok(VecKind::Softmax) => m * (3 * chunks + 65),
+                Ok(VecKind::Transpose) => m * n,
+                Err(_) => 0,
+            }
+        }
+        UopKind::DmaLoad => {
+            let rows = u64::from(u.m_off);
+            let cols = u64::from(u.n_off);
+            let bus = u64::from(cfg.dma_bus_bits);
+            rows * cols + rows * (1 + (cols * 8).div_ceil(bus)) + 8
+        }
+        UopKind::DmaStore => {
+            let rows = u64::from(u.m_off);
+            let bus = u64::from(cfg.dma_bus_bits);
+            let row_bits = if u.src >= BANK_C0 {
+                32 * u64::from(cfg.pe_cols)
+            } else {
+                8 * u64::from(cfg.pe_rows)
+            };
+            rows * row_bits.div_ceil(bus) + rows + 8
+        }
+        // MBIST sweep: four passes over every bank slice.
+        UopKind::SelfTest => {
+            4 * (u64::from(cfg.pe_rows) * u64::from(cfg.a_slice_depth())
+                + u64::from(cfg.phys_cols()) * u64::from(cfg.w_slice_depth())
+                + u64::from(cfg.pe_cols) * u64::from(cfg.c_slice_depth()))
+        }
+        UopKind::Harvest => u64::from(cfg.phys_cols()),
+        UopKind::Nop | UopKind::Halt => 0,
+    }
+}
+
+/// Total estimated cycles: per uop, the 2-cycle FETCH+WAIT plus busy.
+pub fn est_cycles(uops: &[MicroOp], cfg: &HwConfig) -> u64 {
+    uops.iter().map(|u| 2 + uop_busy(u, cfg)).sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lowering::lower;
+    use crate::plan::build_plan;
+    use crate::program::{Domain, MatMul, PrimOp, Program, Tensor, VecOp, NO_TENSOR};
+    use k4npu_ir::microcode::{UopKind, VecKind};
+    use k4npu_ir::model::LayerSpec;
+    use k4npu_ir::{ModelGraph, Precision};
+
+    /// The e2e cross-check config: 8x8 Int8, 1 KiB scratchpads (short MBIST),
+    /// 64-bit bus (A-slot 8 bytes: A->W re-packable), 8 lanes.
+    pub fn e2e_cfg() -> HwConfig {
+        HwConfig {
+            model: "compiler-e2e".into(),
+            tech: "t".into(),
+            pe_rows: 8,
+            pe_cols: 8,
+            precision: Precision::Int8,
+            weight_sram_kb: 1,
+            act_sram_kb: 1,
+            acc_sram_kb: 1,
+            dma_bus_bits: 64,
+            vector_lanes: 8,
+            fifo_depth: 16,
+            spare_pe_cols: 1,
+            spare_sram_rows: 1,
+            dse: Default::default(),
+        }
+    }
+
+    fn graph(layers: Vec<LayerSpec>) -> ModelGraph {
+        ModelGraph {
+            name: "t".into(),
+            seed: 7,
+            layers,
+        }
+    }
+
+    fn mm(m: u32, n: u32, k: u32) -> LayerSpec {
+        LayerSpec::MatMul {
+            m,
+            n,
+            k,
+            weight: Precision::Int8,
+            act: Precision::Int8,
+        }
+    }
+
+    fn schedule_model(layers: Vec<LayerSpec>) -> Result<(Program, TensorPlan, Schedule)> {
+        let p = lower(&graph(layers))?;
+        let plan = build_plan(&p, &e2e_cfg())?;
+        let s = schedule(&p, &plan, &e2e_cfg())?;
+        Ok((p, plan, s))
+    }
+
+    fn count(uops: &[MicroOp], pred: impl Fn(&MicroOp) -> bool) -> usize {
+        uops.iter().filter(|u| pred(u)).count()
+    }
+
+    #[test]
+    fn single_matmul_schedule_shape() {
+        let (p, _plan, s) = schedule_model(vec![mm(8, 8, 8)]).expect("schedules");
+        // SELF_TEST, HARVEST, A-load, W-load, compute, C-store (output),
+        // HALT.
+        let kinds: Vec<UopKind> = s.uops.iter().map(|u| u.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                UopKind::SelfTest,
+                UopKind::Harvest,
+                UopKind::DmaLoad,
+                UopKind::DmaLoad,
+                UopKind::ComputeTile,
+                UopKind::DmaStore,
+                UopKind::Halt
+            ],
+            "single matmul: {kinds:?}"
+        );
+        assert!(s.est_cycles > 0);
+        // The compute is a full 8x8x8 tile with zero_acc (first write).
+        let comp = &s.uops[4];
+        assert_eq!(comp.m_t, 8);
+        assert_eq!(comp.n_t, 8);
+        assert_eq!(comp.k_t, 8);
+        assert_eq!(comp.flags, 1, "zero_acc on the first write");
+        // The C store goes to the CSlot region (stride 32 at bus=64).
+        let store = &s.uops[5];
+        let c_region = _plan.region(p.output).expect("output region");
+        assert_eq!(store.ext_addr, c_region.ext_addr);
+        assert_eq!(c_region.stride, 32, "c_slot at bus=64");
+    }
+
+    #[test]
+    fn two_matmul_inserts_scale_shift_and_reuses_banks() {
+        let (p, _plan, s) = schedule_model(vec![mm(8, 8, 8), mm(8, 8, 8)]).expect("schedules");
+        // Ops: mm, SS (C->A), mm. The second matmul's A operand is the SS
+        // output already in its A bank: no A-load for it.
+        let vecs = count(&s.uops, |u| u.kind == UopKind::VecPost);
+        let loads = count(&s.uops, |u| {
+            matches!(u.dst, 2 | 3) && u.kind == UopKind::DmaLoad
+        });
+        let comps = count(&s.uops, |u| u.kind == UopKind::ComputeTile);
+        assert_eq!(vecs, 1, "one ScaleShift: {p:?}");
+        assert_eq!(comps, 2);
+        assert_eq!(
+            loads, 1,
+            "A-load only for the model input; c1_q is reused from its A bank"
+        );
+        // Two W-loads total (one per matmul).
+        assert_eq!(
+            count(&s.uops, |u| u.kind == UopKind::DmaLoad && u.dst < BANK_A0),
+            2,
+            "W-loads: {p:?}"
+        );
+        // The SS reads the C0 bank and writes an A bank.
+        let ss = s
+            .uops
+            .iter()
+            .find(|u| u.kind == UopKind::VecPost)
+            .expect("vec");
+        assert_eq!(ss.vec_kind().expect("kind"), VecKind::ScaleShift);
+        assert!(ss.src >= BANK_C0 && (ss.dst == BANK_A0 || ss.dst == BANK_A1));
+    }
+
+    #[test]
+    fn matmul_rmsnorm_schedule() {
+        let (p, _plan, s) = schedule_model(vec![mm(8, 8, 8), LayerSpec::RmsNorm { m: 8, n: 8 }])
+            .expect("schedules");
+        let kinds: Vec<(UopKind, Option<VecKind>)> = s
+            .uops
+            .iter()
+            .map(|u| {
+                (
+                    u.kind,
+                    (u.kind == UopKind::VecPost)
+                        .then(|| u.vec_kind().ok())
+                        .flatten(),
+                )
+            })
+            .collect();
+        // SELF_TEST, HARVEST, A-load, W-load, compute, SS (quantize),
+        // Extend (A->C), RmsNorm (C->C in place), C-store, HALT.
+        assert_eq!(kinds[0], (UopKind::SelfTest, None));
+        assert_eq!(kinds[5], (UopKind::VecPost, Some(VecKind::ScaleShift)));
+        assert_eq!(kinds[6], (UopKind::VecPost, Some(VecKind::Extend)));
+        assert_eq!(kinds[7], (UopKind::VecPost, Some(VecKind::RmsNorm)));
+        assert_eq!(kinds[8].0, UopKind::DmaStore);
+        assert_eq!(kinds[kinds.len() - 1], (UopKind::Halt, None));
+        // The in-place RmsNorm reads and writes the same C bank.
+        let rn = &s.uops[7];
+        assert_eq!(rn.src, rn.dst, "RmsNorm is in place");
+        let _ = p;
+    }
+
+    #[test]
+    fn attention_schedule_is_legal_and_stages_o8() {
+        let (p, _plan, s) = schedule_model(vec![LayerSpec::FusedAttention {
+            m: 8,
+            d: 8,
+            heads: 2,
+            weight: Precision::Int8,
+            act: Precision::Int8,
+        }])
+        .expect("schedules");
+        s.verify(&e2e_cfg()).expect("legal");
+        // Pass B: the two Y matmuls (the last two computes — pass B runs
+        // after every pass-A op) share the y C tenant: the first
+        // zero-accumulates, the second does not.
+        let comps: Vec<&MicroOp> = s
+            .uops
+            .iter()
+            .filter(|u| u.kind == UopKind::ComputeTile)
+            .collect();
+        assert_eq!(comps.len(), 12, "2 heads x (Q,K,V,S,O) + 2 Y");
+        let y_comps = &comps[comps.len() - 2..];
+        assert_eq!(y_comps[0].flags, 1, "first Y head zero-accumulates");
+        assert_eq!(y_comps[1].flags, 0, "second Y head accumulates");
+        // Both Y matmuls target the same C bank (the y tenant's pair).
+        assert_eq!(y_comps[0].dst, y_comps[1].dst);
+        // Y tiles are (m=8, n=d=8, k=d_h=4).
+        assert_eq!((y_comps[0].m_t, y_comps[0].n_t, y_comps[0].k_t), (8, 8, 4));
+        // A-stores: each ktr8 and v8 is stored once (staging for the
+        // A->W re-pack / lazy eviction), each o8 once (pass B reloads it),
+        // plus the final y8 output store: 2+2+2+1 = 7.
+        let stores = count(&s.uops, |u| u.kind == UopKind::DmaStore && u.src < BANK_C0);
+        assert_eq!(stores, 7, "A-stores for the re-packs, pass B, and output");
+        let _ = p;
+    }
+
+    /// A hand-built program that pins both C banks with live regions and
+    /// then asks for a third C output: the scheduler must bail (no C load
+    /// exists to stage a live region off-chip).
+    fn live_c_pressure_program() -> (Program, TensorPlan) {
+        // Tensors: 0 x (A8 8x8, input), 1 x2 (A8 8x8), 2 w (W 8x8),
+        // 3 w2 (W 8x8), 4 c0 (C 8x8), 5 c1 (C 8x8), 6 c3 (C 8x8).
+        let tensors = vec![
+            Tensor::new(0, "x", 8, 8, 8, Domain::A8),
+            Tensor::new(1, "x2", 8, 8, 8, Domain::A8),
+            Tensor::new(2, "w", 8, 8, 8, Domain::W),
+            Tensor::new(3, "w2", 8, 8, 8, Domain::W),
+            Tensor::new(4, "c0", 8, 8, 32, Domain::C),
+            Tensor::new(5, "c1", 8, 8, 8, Domain::C),
+            Tensor::new(6, "c3", 8, 8, 32, Domain::C),
+        ];
+        let mm_op = |b: u32, c: u32| {
+            PrimOp::MatMul(MatMul {
+                a: 0,
+                b,
+                c,
+                m: 8,
+                n: 8,
+                k: 8,
+                a_off: 0,
+                b_off: 0,
+                c_off: 0,
+                weight: Precision::Int8,
+            })
+        };
+        let v = |kind: VecKind, in1: u32, out: u32| {
+            PrimOp::Vec(VecOp {
+                kind,
+                in1,
+                in2: NO_TENSOR,
+                out,
+                m: 8,
+                n: 8,
+                off1: 0,
+                off2: 0,
+                off_out: 0,
+                shift: 0,
+                in1_bits: 16,
+                in2_bits: 0,
+                out_bits: 16,
+            })
+        };
+        let ops = vec![
+            // c0 -> C0 (live: SiLU at op 3), the input x extended to c1 ->
+            // C1 (live: RmsNorm at op 4): both C banks hold live regions
+            // when op 2 needs a pair for c3.
+            mm_op(2, 4),
+            v(VecKind::Extend, 0, 5),
+            mm_op(3, 6),
+            v(VecKind::Silu, 4, 4),
+            v(VecKind::RmsNorm, 5, 5),
+        ];
+        let program = Program {
+            model: "pressure".into(),
+            seed: 7,
+            tensors,
+            ops,
+            input: 0,
+            output: 4,
+        };
+        let plan = build_plan(&program, &e2e_cfg()).expect("plan");
+        (program, plan)
+    }
+
+    #[test]
+    fn live_c_pair_pressure_errors() {
+        let (program, plan) = live_c_pressure_program();
+        let err = schedule(&program, &plan, &e2e_cfg()).expect_err("must bail");
+        assert!(
+            err.to_string().contains("both C banks hold live regions"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn live_c_eviction_errors() {
+        // Same program minus the third matmul: the RmsNorm wants a C bank,
+        // but the non-in-place path is forced by giving it a distinct out
+        // tensor whose bank is the live c0 bank... instead, check the
+        // eviction path directly: an in-place RmsNorm on c1 keeps c1 alive
+        // and the *transpose* variant needs the other bank. Build c0 live
+        // + c1 live + a Transpose(c1 -> c0') whose dst is c0's bank.
+        let (mut program, plan) = live_c_pressure_program();
+        // Replace op 2 (the third matmul) with a Transpose c1 -> c3:
+        // dst must be disjoint from src (C0) — C0 holds live c0 -> bail.
+        program.ops[2] = PrimOp::Vec(VecOp {
+            kind: VecKind::Transpose,
+            in1: 5,
+            in2: NO_TENSOR,
+            out: 6,
+            m: 8,
+            n: 8,
+            off1: 0,
+            off2: 0,
+            off_out: 0,
+            shift: 0,
+            in1_bits: 8,
+            in2_bits: 0,
+            out_bits: 8,
+        });
+        let err = schedule(&program, &plan, &e2e_cfg()).expect_err("must bail");
+        assert!(
+            err.to_string().contains("needed by later ops"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn est_cycles_counts_every_uop() {
+        let (_, _plan, s) = schedule_model(vec![mm(8, 8, 8)]).expect("schedules");
+        let cfg = e2e_cfg();
+        let manual: u64 = s.uops.iter().map(|u| 2 + uop_busy(u, &cfg)).sum();
+        assert_eq!(s.est_cycles, manual);
+        // The self-test dominates the 1 KiB config.
+        assert!(s.est_cycles > 2 * s.uops.len() as u64);
+    }
+}

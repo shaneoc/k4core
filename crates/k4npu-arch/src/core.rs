@@ -857,11 +857,17 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let vec_busy_f = b.reg_finish(h_vb, &vec_busy_n)?;
     b.drive_output(o_vec_busy, &vec_busy_f)?;
     let vec_busy_c = b.not_("v_busy", &st_vidle)?;
+    // Banks touched = dst OR src (a bank that is both, like an in-place C op,
+    // is one bit, not two). An AND would leave the mask empty for every
+    // dst!=src op and blind the sequencer's bank-conflict check to the vec
+    // pipe (e.g. an A-store into the SwiGLU's A bank would launch mid-write,
+    // and the A SRAM raddr priority `vec_a_rd > a_store` would then feed the
+    // store the pipe's prefetch rows).
     let mut mask_bits: Vec<Src> = Vec::with_capacity(6);
     for i in 0..6u32 {
         let md = onehot(&mut b, &format!("v_mkd{i}"), &dst_now, i)?;
         let ms = onehot(&mut b, &format!("v_mks{i}"), &src_now, i)?;
-        let t149 = b.and_(&format!("v_mk{i}"), &md, &ms)?;
+        let t149 = b.or_(&format!("v_mk{i}"), &md, &ms)?;
         mask_bits.push(t149);
     }
     let mask_c = concat(&mut b, "v_mk_all", &mask_bits, 1)?;
@@ -871,7 +877,7 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     for i in 0..6u32 {
         let md = onehot(&mut b, &format!("v_mkdi{i}"), &vec_dst, i)?;
         let ms = onehot(&mut b, &format!("v_mkis{i}"), &vec_src, i)?;
-        let t148 = b.and_(&format!("v_mki{i}"), &md, &ms)?;
+        let t148 = b.or_(&format!("v_mki{i}"), &md, &ms)?;
         mask_in_bits.push(t148);
     }
     let mask_in_c = concat(&mut b, "v_mk_all_in", &mask_in_bits, 1)?;
@@ -1748,7 +1754,8 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
             // Beat word w of chunk c holds global A bytes
             // c*bbytes + 4w .. c*bbytes + 4w + 3.
             let mut word_c = z32;
-            for bpos in 0..(bbytes / 4) {
+            // Four bytes per 32-bit word (bpos = byte position in the word).
+            for bpos in 0..4 {
                 let idx = c * bbytes + w * 4 + bpos;
                 if idx < rows {
                     let arm = slc(
@@ -1993,6 +2000,7 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
 mod tests {
     use super::*;
     use k4npu_hdl::sim::CycleSim;
+    use k4npu_ir::rng::XorShift64;
     use k4npu_ir::Precision;
 
     fn test_cfg() -> HwConfig {
@@ -2282,17 +2290,31 @@ mod tests {
     // Vector pipe golden tests (vs k4npu_ir::fp, bit-exact)
     // =================================================================
 
-    fn v_dma_load(sim: &mut CycleSim, ext: &mut Ext, bus: u32, bank: u64, addr: u64) {
+    /// DMA-load a `rows x cols` block from `addr` into `bank` (op 0),
+    /// waiting for the transfer to complete.
+    fn v_dma_load_shape(
+        sim: &mut CycleSim,
+        ext: &mut Ext,
+        bus: u32,
+        bank: u64,
+        addr: u64,
+        rows: u64,
+        cols: u64,
+    ) {
         sim.set_input_u64("dma_go", 1).expect("dma_go");
         sim.set_input_u64("dma_op", 0).expect("dma_op");
         sim.set_input_u64("dma_bank", bank).expect("dma_bank");
         sim.set_input_u64("dma_ext", addr).expect("dma_ext");
-        sim.set_input_u64("dma_rows", 8).expect("dma_rows");
-        sim.set_input_u64("dma_cols", 8).expect("dma_cols");
+        sim.set_input_u64("dma_rows", rows).expect("dma_rows");
+        sim.set_input_u64("dma_cols", cols).expect("dma_cols");
         ext.step(sim, bus);
         sim.set_input_u64("dma_go", 0).expect("dma_go");
         ext.run_until(sim, bus, |s| s.output("dma_busy").expect("b").as_u64() == 1);
         ext.run_until(sim, bus, |s| s.output("dma_busy").expect("b").as_u64() == 0);
+    }
+
+    fn v_dma_load(sim: &mut CycleSim, ext: &mut Ext, bus: u32, bank: u64, addr: u64) {
+        v_dma_load_shape(sim, ext, bus, bank, addr, 8, 8);
     }
 
     fn v_compute(sim: &mut CycleSim, ext: &mut Ext, bus: u32, zero: u64) {
@@ -2369,6 +2391,22 @@ mod tests {
                 ((data.chunks[chunk] >> shift) & 0xff) as u8 as i8
             })
             .collect()
+    }
+
+    /// Read one W element (bank, physical col, row) through the MBIST port.
+    fn v_w_elem(sim: &mut CycleSim, ext: &mut Ext, bus: u32, bank: u64, col: u64, row: u64) -> i32 {
+        let pcols = 9u64; // test cfg: pe_cols 8 + 1 spare
+        let mask = 1u64 << (bank * pcols + col);
+        sim.set_input_u64("mb_en_w", mask).expect("mb_en_w");
+        sim.set_input_u64("mb_raddr", row).expect("mb_raddr");
+        ext.step(sim, bus);
+        sim.set_input_u64("mb_en_w", 0).expect("mb_en_w");
+        ext.step(sim, bus);
+        let data = sim.output("mb_rdata_w").expect("mbw").clone();
+        let pos = 8u64 * (bank * pcols + col);
+        let chunk = (pos / 64) as usize;
+        let shift = (pos % 64) as u32;
+        ((data.chunks[chunk] >> shift) & 0xff) as u8 as i8 as i32
     }
 
     /// Launch one vector uop and wait for the pipe to return to IDLE.
@@ -2608,6 +2646,229 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn core_a_load_store_roundtrip_bus64() {
+        // A-load x into A0, A-store A0 back: roundtrip at bus=64 (one 8-byte
+        // beat per row, no zero padding). Guards the A-store chunk builder
+        // against dropping bytes of the row (it must copy all 4 byte
+        // positions of every 32-bit word, not just `bbytes/4`).
+        let mut cfg = test_cfg();
+        cfg.dma_bus_bits = 64;
+        let bus = cfg.dma_bus_bits;
+        let mut ctx = Context::new();
+        build_core(&mut ctx, &cfg).expect("build");
+        ctx.check().expect("check");
+        let mut sim = CycleSim::new(&ctx, CORE).expect("sim");
+        let mut ext = Ext::new(384);
+        // Fill ext[0..64] with a_val.
+        for i in 0..8u32 {
+            for k in 0..8u32 {
+                ext.mem[i as usize * 8 + k as usize] = a_val(i, k) as u8;
+            }
+        }
+        // Reset.
+        for _ in 0..2 {
+            sim.set_input_u64("rst_n", 0).expect("rst");
+            sim.step();
+        }
+        sim.set_input_u64("rst_n", 1).expect("rst");
+        // A-load A0 (bank 2) from ext@0, 8x8.
+        v_dma_load(&mut sim, &mut ext, bus, 2, 0);
+        // A-store A0 (bank 2) to ext@256, 8x8.
+        sim.set_input_u64("dma_go", 1).expect("dma_go");
+        sim.set_input_u64("dma_op", 1).expect("dma_op");
+        sim.set_input_u64("dma_bank", 2).expect("dma_bank");
+        sim.set_input_u64("dma_ext", 256).expect("dma_ext");
+        sim.set_input_u64("dma_rows", 8).expect("dma_rows");
+        sim.set_input_u64("dma_cols", 8).expect("dma_cols");
+        ext.step(&mut sim, bus);
+        sim.set_input_u64("dma_go", 0).expect("dma_go");
+        ext.run_until(&mut sim, bus, |s| {
+            s.output("dma_busy").expect("b").as_u64() == 1
+        });
+        ext.run_until(&mut sim, bus, |s| {
+            s.output("dma_busy").expect("b").as_u64() == 0
+        });
+        for i in 0..8u32 {
+            for k in 0..8u32 {
+                let got = ext.mem[256 + i as usize * 8 + k as usize];
+                let want = a_val(i, k) as u8;
+                assert_eq!(got, want, "a-roundtrip bus64 [{i}][{k}]");
+            }
+        }
+    }
+
+    #[test]
+    fn core_swiglu_partial_width_stages_exact() {
+        // Core-level SwiGLU at n=4 (partial width: ops touch only the first
+        // `n` of `pe_cols` columns): x(8x8) -> A0; wg(8x4) -> W0; compute
+        // C0 (nt=4); SS C0->A1 (g8); Extend A1->C0 (g16); SiLU C0->C0;
+        // x -> A1; wu(8x4) -> W1; compute C1 (nt=4); SS C1->A0 (u8);
+        // SwiGLU C0/A0->A0. Every stage's row 0 must match the fp:: golden
+        // in the valid columns, and untouched columns stay stale-but-untouched.
+        let cfg = test_cfg();
+        let bus = cfg.dma_bus_bits;
+        let mut ctx = Context::new();
+        build_core(&mut ctx, &cfg).expect("build");
+        ctx.check().expect("check");
+        let mut sim = CycleSim::new(&ctx, CORE).expect("sim");
+        let mut ext = Ext::new(512);
+        // Reset.
+        for _ in 0..2 {
+            sim.set_input_u64("rst_n", 0).expect("rst");
+            sim.step();
+        }
+        sim.set_input_u64("rst_n", 1).expect("rst");
+        // Identity harvest map (no defects): colinv[jp] = jp for jp < 8,
+        // clamped to 8 for the spare column (4-bit entries, pcols = 9).
+        let mut colinv_val = 0u64;
+        for jp in 0..9u64 {
+            let val = if jp < 8 { jp } else { 8 };
+            colinv_val |= val << (4 * jp);
+        }
+        sim.set_input_u64("colinv", colinv_val).expect("colinv");
+        let mut rng = XorShift64::new(7);
+        let x: Vec<i32> = (0..64).map(|_| rng.int8()).collect();
+        let wg: Vec<i32> = (0..32).map(|_| rng.int8()).collect();
+        let wu: Vec<i32> = (0..32).map(|_| rng.int8()).collect();
+        for i in 0..8u32 {
+            for k in 0..8u32 {
+                ext.mem[i as usize * 8 + k as usize] = x[i as usize * 8 + k as usize] as i8 as u8;
+            }
+        }
+        for k in 0..8u32 {
+            for j in 0..4u32 {
+                // W rows are contiguous (DMA row stride = cols bytes).
+                ext.mem[64 + k as usize * 4 + j as usize] =
+                    wg[k as usize * 4 + j as usize] as i8 as u8;
+            }
+        }
+        for k in 0..8u32 {
+            for j in 0..4u32 {
+                ext.mem[96 + k as usize * 4 + j as usize] =
+                    wu[k as usize * 4 + j as usize] as i8 as u8;
+            }
+        }
+        // A-load x -> A0 (8x8), W-load wg -> W0 (8x4).
+        v_dma_load_shape(&mut sim, &mut ext, bus, 2, 0, 8, 8);
+        v_dma_load_shape(&mut sim, &mut ext, bus, 0, 64, 8, 4);
+        // W0 roundtrip: the W-load beat buffer must place byte c in W slice c.
+        for k in 0..8u32 {
+            for j in 0..4u32 {
+                assert_eq!(
+                    v_w_elem(&mut sim, &mut ext, bus, 0, j as u64, k as u64),
+                    wg[k as usize * 4 + j as usize],
+                    "W0[{k}][{j}]"
+                );
+            }
+        }
+        // compute C0, k=8 m=8 n=4, zero_acc.
+        sim.set_input_u64("arr_go", 1).expect("arr_go");
+        sim.set_input_u64("arr_kt", 8).expect("arr_kt");
+        sim.set_input_u64("arr_mt", 8).expect("arr_mt");
+        sim.set_input_u64("arr_nt", 4).expect("arr_nt");
+        sim.set_input_u64("arr_zero", 1).expect("arr_zero");
+        sim.set_input_u64("arr_bank", 0).expect("arr_bank");
+        ext.step(&mut sim, bus);
+        sim.set_input_u64("arr_go", 0).expect("arr_go");
+        ext.run_until(&mut sim, bus, |s| {
+            s.output("arr_busy").expect("b").as_u64() == 0
+        });
+        let g32_row0: Vec<i32> = (0..4u32)
+            .map(|j| {
+                let mut r = 0i32;
+                for t in 0..8u32 {
+                    r += x[t as usize] * wg[t as usize * 4 + j as usize];
+                }
+                r
+            })
+            .collect();
+        let c0_row0: Vec<i32> = v_c_row(&mut sim, &mut ext, bus, 0, 0)
+            .iter()
+            .take(4)
+            .copied()
+            .collect();
+        assert_eq!(c0_row0, g32_row0, "g32 row0");
+        // SS C0 -> A1 (g8), shift=10, n=4.
+        v_run_vec(&mut sim, &mut ext, bus, 0, 10, 8, 4, 3, 4);
+        let a1_row0: Vec<i8> = v_a_row(&mut sim, &mut ext, bus, 1, 0)
+            .iter()
+            .take(4)
+            .copied()
+            .collect();
+        let g8_row0: Vec<i32> = g32_row0
+            .iter()
+            .map(|v| fp::scale_shift(*v, 10, 0, 8))
+            .collect();
+        let g8_row0_i8: Vec<i8> = g8_row0.iter().map(|v| *v as i8).collect();
+        assert_eq!(a1_row0, g8_row0_i8, "g8 row0");
+        // Extend A1 -> C0, n=4.
+        v_run_vec(&mut sim, &mut ext, bus, 6, 0, 8, 4, 4, 3);
+        // SiLU C0 -> C0 in place, n=4.
+        v_run_vec(&mut sim, &mut ext, bus, 1, 0, 8, 4, 4, 4);
+        let c0c_row0: Vec<i32> = v_c_row(&mut sim, &mut ext, bus, 0, 0)
+            .iter()
+            .take(4)
+            .copied()
+            .collect();
+        let g16_row0: Vec<i32> = g8_row0.iter().map(|v| fp::silu16(*v)).collect();
+        assert_eq!(c0c_row0, g16_row0, "g16 row0 (Extend+SiLU)");
+        // x -> A1, wu -> W1, compute C1 (nt=4).
+        v_dma_load_shape(&mut sim, &mut ext, bus, 3, 0, 8, 8);
+        v_dma_load_shape(&mut sim, &mut ext, bus, 1, 96, 8, 4);
+        sim.set_input_u64("arr_go", 1).expect("arr_go");
+        sim.set_input_u64("arr_kt", 8).expect("arr_kt");
+        sim.set_input_u64("arr_mt", 8).expect("arr_mt");
+        sim.set_input_u64("arr_nt", 4).expect("arr_nt");
+        sim.set_input_u64("arr_zero", 1).expect("arr_zero");
+        sim.set_input_u64("arr_bank", 1).expect("arr_bank");
+        ext.step(&mut sim, bus);
+        sim.set_input_u64("arr_go", 0).expect("arr_go");
+        ext.run_until(&mut sim, bus, |s| {
+            s.output("arr_busy").expect("b").as_u64() == 0
+        });
+        let c1_row0: Vec<i32> = v_c_row(&mut sim, &mut ext, bus, 1, 0)
+            .iter()
+            .take(4)
+            .copied()
+            .collect();
+        let u32_row0: Vec<i32> = (0..4u32)
+            .map(|j| {
+                let mut r = 0i32;
+                for t in 0..8u32 {
+                    r += x[t as usize] * wu[t as usize * 4 + j as usize];
+                }
+                r
+            })
+            .collect();
+        assert_eq!(c1_row0, u32_row0, "u32 row0");
+        // SS C1 -> A0 (u8), shift=10, n=4.
+        v_run_vec(&mut sim, &mut ext, bus, 0, 10, 8, 4, 2, 5);
+        let a0_row0: Vec<i8> = v_a_row(&mut sim, &mut ext, bus, 0, 0)
+            .iter()
+            .take(4)
+            .copied()
+            .collect();
+        let u8_row0: Vec<i32> = u32_row0
+            .iter()
+            .map(|v| fp::scale_shift(*v, 10, 0, 8))
+            .collect();
+        let u8_row0_i8: Vec<i8> = u8_row0.iter().map(|v| *v as i8).collect();
+        assert_eq!(a0_row0, u8_row0_i8, "u8 row0");
+        // SwiGLU g=C0, u=A0, dst=A0, n=4.
+        v_run_vec(&mut sim, &mut ext, bus, 5, 0, 8, 4, 2, 4);
+        let a0f_row0: Vec<i8> = v_a_row(&mut sim, &mut ext, bus, 0, 0)
+            .iter()
+            .take(4)
+            .copied()
+            .collect();
+        let fin_row0: Vec<i32> = (0..4)
+            .map(|j| fp::swiglu(g16_row0[j], u8_row0[j]))
+            .collect();
+        let fin_row0_i8: Vec<i8> = fin_row0.iter().map(|v| *v as i8).collect();
+        assert_eq!(a0f_row0, fin_row0_i8, "swiglu row0");
     }
 
     #[test]

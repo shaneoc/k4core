@@ -1,0 +1,126 @@
+//! `Program` — the single semantic source for the golden interpreter, the
+//! tiler, and the uop scheduler (doc §5.1). Lowering maps `ModelGraph`
+//! layers to a flat list of primitive ops over named tensors; every
+//! consumer (golden, tiler, scheduler) walks the same list, so they cannot
+//! disagree about the dataflow.
+
+use k4npu_ir::microcode::VecKind;
+use k4npu_ir::Precision;
+
+/// The storage domain of a tensor (which bank family it lives in).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Domain {
+    /// Signed 8-bit bytes in the A bank (activation byte domain).
+    A8,
+    /// Signed 8/16/32-bit values in 32-bit C words.
+    C,
+    /// Weight tensor: drawn from the RNG, staged offchip -> W bank.
+    W,
+}
+
+/// A named tensor in the program. `rows × cols` elements, each `bits` wide
+/// (8, 16 or 32 — the value domain, e.g. an Int16 SiLU region stored in a
+/// 32-bit C word still has `bits = 16`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tensor {
+    pub id: u32,
+    pub name: String,
+    pub rows: u32,
+    pub cols: u32,
+    pub bits: u32,
+    pub domain: Domain,
+}
+
+impl Tensor {
+    pub(crate) fn new(
+        id: u32,
+        name: &str,
+        rows: u32,
+        cols: u32,
+        bits: u32,
+        domain: Domain,
+    ) -> Self {
+        Tensor {
+            id,
+            name: name.into(),
+            rows,
+            cols,
+            bits,
+            domain,
+        }
+    }
+}
+
+/// `C = A·B` over the sub-views `A[m×k] @ (0, a_off)`, `B[k×n] @ (0, b_off)`
+/// into `C[m×n] @ (0, c_off)`. Exact integer matmul (i64 accumulation,
+/// i32 result) — no rounding in the op itself; the quantization happens in
+/// the following `Vec ScaleShift` (doc §5.1).
+///
+/// `b` is always a *weight* tensor: the golden and the offchip plan draw
+/// its values from `XorShift64::new(weight_seed(seed, op_index))`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MatMul {
+    pub a: u32,
+    pub b: u32,
+    pub c: u32,
+    pub m: u32,
+    pub n: u32,
+    pub k: u32,
+    pub a_off: u32,
+    pub b_off: u32,
+    pub c_off: u32,
+    pub weight: Precision,
+}
+
+/// One vector-post op (doc §4.3/§5.1). `in1`/`in2` are sub-viewed by
+/// `off1`/`off2` (row 0, column offset); the result lands in `out` at
+/// `off_out`. `shift` parameterizes `ScaleShift`/`Softmax`. `in2` is
+/// `0xFFFF..` (unset) for single-input ops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VecOp {
+    pub kind: VecKind,
+    pub in1: u32,
+    pub in2: u32,
+    pub out: u32,
+    pub m: u32,
+    pub n: u32,
+    pub off1: u32,
+    pub off2: u32,
+    pub off_out: u32,
+    pub shift: u8,
+    pub in1_bits: u32,
+    pub in2_bits: u32,
+    pub out_bits: u32,
+}
+
+/// A primitive program op.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrimOp {
+    MatMul(MatMul),
+    Vec(VecOp),
+}
+
+/// A lowered model: the tensor list, the flat op list, and the model's
+/// input/output tensor ids. `seed` is the model seed (weight generation).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Program {
+    pub model: String,
+    pub seed: u64,
+    pub tensors: Vec<Tensor>,
+    pub ops: Vec<PrimOp>,
+    pub input: u32,
+    pub output: u32,
+}
+
+impl Program {
+    /// The tensor with `id`, or an error (lowering assigns ids
+    /// 0..tensors.len(), so this is a bounds check).
+    pub fn tensor(&self, id: u32) -> anyhow::Result<&Tensor> {
+        self.tensors
+            .get(id as usize)
+            .ok_or_else(|| anyhow::anyhow!("program tensor id {id} out of range"))
+    }
+}
+
+/// The "unset" id for `VecOp::in2` on single-input ops.
+pub const NO_TENSOR: u32 = u32::MAX;
