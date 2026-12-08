@@ -55,3 +55,18 @@ verilator --cc --exe --build ...                    # co-sim vs CycleSim (Stream
   gate. Large PE arrays and full-sized models are the RTL's domain: the
   generated SystemVerilog is checked by `verilator --lint-only -Wall` (and
   co-sim) and is what runs on FPGA/ASIC.
+
+## Git Commit Attribution
+
+- When creating Git commits, always append an `Assisted-by:` trailer at the
+  very bottom of the commit message (separated by a blank line) using the
+  format:
+
+```text
+Assisted-by: <client-tool-name> (<active-model-id>)
+```
+
+- Substitute `<client-tool-name>` with the actual coding agent/client you are
+  running inside (for example, OpenCode).
+- Substitute `<active-model-id>` with the exact model identifier currently
+  active in your session (for example, unsloth/Qwen3.8-27B-GGUF:Q6_K_XL).
