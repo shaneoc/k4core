@@ -656,7 +656,7 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
         let t198 = b.lt_u(&format!("v_lt256{l}"), &dsh, &c256)?;
         // The LUT index is 8 bits (dsh < 256 or clamped to 255): do the
         // clamp mux at 8 bits instead of 32.
-        let dsh8 = slc(&mut b, &format!("v_dsh8{l}"), &dsh, 0, 8)?;
+        let dsh8 = slc(&mut b, &format!("v_dsh8b{l}"), &dsh, 0, 8)?;
         let idx8 = b.mux(&format!("v_idxm{l}"), &t198, &dsh8, &c255_8)?;
         // 12 bits: EXP_LUT[0] = 2048 = 2^11 (an 11-bit mask would zero it).
         let ev = b.rom(&format!("v_exp{l}"), 12, &exp_data, &idx8)?;
@@ -1056,7 +1056,7 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let mut beat_nxt = h_beat.out();
     for k in 0..cols {
         let mk = onehot(&mut b, &format!("bmk{k}"), &dcol0, k)?;
-        let t102 = b.and_(&format!("bfk2{k}"), &consume_en, &d_is_w)?;
+        let t102 = b.and_(&format!("bfken{k}"), &consume_en, &d_is_w)?;
         let fk = b.and_(&format!("bfk{k}"), &t102, &mk)?;
         let merged = merge_byte_at(&mut b, &format!("bm{k}"), &beat_nxt, &byte0, k, cols * 8)?;
         beat_nxt = b.mux(&format!("bx{k}"), &fk, &merged, &beat_nxt)?;
@@ -1238,8 +1238,8 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
         let vec_match = onehot(&mut b, &format!("vama{bb}"), &v_cbb, bb)?;
         for k in 0..rows {
             let t66 = onehot(&mut b, &format!("awc{bb}_{k}"), &dcol0, k)?;
-            let t67 = b.and_(&format!("awen3{bb}_{k}"), &bank_match, &t66)?;
-            let t68 = b.and_(&format!("awen2{bb}_{k}"), &consume_en, &d_is_a)?;
+            let t67 = b.and_(&format!("awenc{bb}_{k}"), &bank_match, &t66)?;
+            let t68 = b.and_(&format!("awenb{bb}_{k}"), &consume_en, &d_is_a)?;
             let wen_dma = b.and_(&format!("awen{bb}_{k}"), &t68, &t67)?;
             // vec pipe A write (ScaleShift/Softmax/SwiGLU dst): outreg byte
             let k16 = b.const_(&format!("vk16{bb}_{k}"), Word::from_u64(u64::from(k), 16))?;
@@ -1311,7 +1311,7 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
             let wen = if in_cols {
                 let t60 = b.const_(&format!("wwck{bb}_{jp}"), Word::from_u64(jp as u64, 16))?;
                 let t61 = b.lt_u(&format!("wwc{bb}_{jp}"), &t60, &d_cols_q)?;
-                let t62 = b.and_(&format!("wwen2{bb}_{jp}"), &w_write_en, &bank_match)?;
+                let t62 = b.and_(&format!("wwenb{bb}_{jp}"), &w_write_en, &bank_match)?;
                 b.and_(&format!("wwen{bb}_{jp}"), &t62, &t61)?
             } else {
                 z1
@@ -1393,7 +1393,7 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
         // a staircase (C[i][j] = kt+mt+nt-2-max(i,j)), while the in-window
         // pulse (a single k for k_t = 1) yields the intended all-1s.
         let comb_p = b.mux(&format!("apet{k}"), &petest_q, &one8q, &comb)?;
-        let t56 = b.and_(&format!("agatk2{k}"), &a_busy, &st_stream)?;
+        let t56 = b.and_(&format!("agatke{k}"), &a_busy, &st_stream)?;
         let gate = b.and_(&format!("agatk{k}"), &t56, &a_live[k as usize])?;
         let t55 = b.mux(&format!("agatv{k}"), &gate, &comb_p, &z8q)?;
         a_feed_val.push(t55);
@@ -1433,7 +1433,7 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
         let dk = b.sub_u(&format!("wvkd{s}"), &a_c, pos)?;
         let t48 = b.lt_u(&format!("wvlk{s}"), &dk, &kt17)?;
         let live = b.and_(&format!("wvlv{s}"), &c_ge, &t48)?;
-        let t47 = b.and_(&format!("wgat2{s}"), &a_busy, &st_stream)?;
+        let t47 = b.and_(&format!("wgatb{s}"), &a_busy, &st_stream)?;
         let gate = b.and_(&format!("wgat{s}"), &t47, &live)?;
         let t46 = b.mux(&format!("wgtv{s}"), &gate, &comb_p, &zwb)?;
         w_feed_val.push(t46);
@@ -1585,16 +1585,16 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
         for s in 0..cols {
             let t32 = b.const_(&format!("crz{bb}_{s}"), Word::from_u64(0, ab_c))?;
             let t33 = addr_w(&mut b, &format!("crdrain{bb}_{s}"), &a_d, ab_c)?;
-            let t34 = b.mux(&format!("craddr3{bb}_{s}"), &arr_on, &t33, &t32)?;
+            let t34 = b.mux(&format!("craddrc{bb}_{s}"), &arr_on, &t33, &t32)?;
             let t35 = addr_w(&mut b, &format!("crstore{bb}_{s}"), &d_row, ab_c)?;
-            let t36 = b.mux(&format!("craddr2{bb}_{s}"), &store_on, &t35, &t34)?;
+            let t36 = b.mux(&format!("craddrb{bb}_{s}"), &store_on, &t35, &t34)?;
             // raddr priority: c_rd > vec read > store > drain (mutually
             // exclusive per the sequencer bank masks)
             let t146 = b.mux(&format!("cradv{bb}_{s}"), &vec_crd, &vec_craddr, &t36)?;
             let raddr = b.mux(&format!("craddr{bb}_{s}"), &crd_on, &c_rd_addr, &t146)?;
             // Registered read: the drain RMW (row a_d) or the selftest c_rd
             // (row c_rd_addr). Mutually exclusive per the bank masks.
-            let ren_drain = b.and_(&format!("cren2{bb}_{s}"), &dr_push, &arr_on)?;
+            let ren_drain = b.and_(&format!("crenb{bb}_{s}"), &dr_push, &arr_on)?;
             let t145 = b.or_(&format!("crenv{bb}_{s}"), &ren_drain, &vec_crd)?;
             let ren = b.or_(&format!("cren{bb}_{s}"), &crd_on, &t145)?;
             let mb_e = slc(
@@ -1614,11 +1614,11 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
             let t31 = b.const_(&format!("sntc{bb}_{s}"), Word::from_u64(s as u64, 8))?;
             let s_lt_nt = b.lt_u(&format!("snt{bb}_{s}"), &t31, &nt_q)?;
             let t29 = b.and_(
-                &format!("cwen3{bb}_{s}"),
+                &format!("cwenc{bb}_{s}"),
                 &s_lt_nt,
                 &assigned[s as usize].clone(),
             )?;
-            let t30 = b.and_(&format!("cwen2{bb}_{s}"), &dr_write, &bank_match_c)?;
+            let t30 = b.and_(&format!("cwenb{bb}_{s}"), &dr_write, &bank_match_c)?;
             let wen_drain = b.and_(&format!("cwen{bb}_{s}"), &t30, &t29)?;
             let s16 = b.const_(&format!("vs16{bb}_{s}"), Word::from_u64(u64::from(s), 16))?;
             let t143 = b.lt_u(&format!("vcwenk{bb}_{s}"), &s16, &v_n)?;
@@ -1818,11 +1818,11 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
             )?;
             let t20 = b.const_(&format!("mcc{i}_{jp}"), Word::from_u64(cols as u64, cbw))?;
             let assigned_jp = b.lt_u(&format!("mca{i}_{jp}"), &cj, &t20)?;
-            let t16 = b.and_(&format!("mef5{i}_{jp}"), &c_lt, &assigned_jp)?;
-            let t17 = b.and_(&format!("mef4{i}_{jp}"), &c_ge, &t16)?;
-            let t18 = b.not_(&format!("mef3{i}_{jp}"), &def_sig[i as usize][jp as usize])?;
-            let t19a = b.and_(&format!("mef2a{i}_{jp}"), &en_row[i as usize], &t18)?;
-            let t19 = b.and_(&format!("mef2{i}_{jp}"), &t19a, &i_lt_mt)?;
+            let t16 = b.and_(&format!("mefe{i}_{jp}"), &c_lt, &assigned_jp)?;
+            let t17 = b.and_(&format!("mefd{i}_{jp}"), &c_ge, &t16)?;
+            let t18 = b.not_(&format!("mefc{i}_{jp}"), &def_sig[i as usize][jp as usize])?;
+            let t19a = b.and_(&format!("mefba{i}_{jp}"), &en_row[i as usize], &t18)?;
+            let t19 = b.and_(&format!("mefb{i}_{jp}"), &t19a, &i_lt_mt)?;
             let eff = b.and_(&format!("mef{i}_{jp}"), &t19, &t17)?;
             eff_bits.push(eff);
         }
@@ -1845,7 +1845,7 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
         )?;
         for k in 0..rows {
             let t15 = b.or_(
-                &format!("sact_a2{bb}_{k}"),
+                &format!("sact_ab{bb}_{k}"),
                 &feed_a,
                 &a_wen[bb as usize][k as usize].clone(),
             )?;
@@ -1858,7 +1858,7 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
         }
         for jp in 0..pcols {
             let t14 = b.or_(
-                &format!("sact_w2{bb}_{jp}"),
+                &format!("sact_wb{bb}_{jp}"),
                 &feed_w,
                 &w_wen[bb as usize][jp as usize].clone(),
             )?;
@@ -1878,10 +1878,10 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
         let t12 = onehot(&mut b, &format!("scrb{bb}"), &c_rd_bank, bb)?;
         let crd_on = b.and_(&format!("scrd{bb}"), &c_rd_en, &t12)?;
         for s in 0..cols {
-            let t9 = b.or_(&format!("sact_c4{bb}_{s}"), &store_on, &crd_on)?;
-            let t10 = b.or_(&format!("sact_c3{bb}_{s}"), &dr_ren, &t9)?;
+            let t9 = b.or_(&format!("sact_cd{bb}_{s}"), &store_on, &crd_on)?;
+            let t10 = b.or_(&format!("sact_cc{bb}_{s}"), &dr_ren, &t9)?;
             let t11 = b.or_(
-                &format!("sact_c2{bb}_{s}"),
+                &format!("sact_cb{bb}_{s}"),
                 &t10,
                 &c_wen[bb as usize][s as usize].clone(),
             )?;

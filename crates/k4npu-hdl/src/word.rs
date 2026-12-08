@@ -34,6 +34,21 @@ impl Word {
         Word::from_u64(v as u64, width)
     }
 
+    /// All-ones in `width` bits (any width, not just <= 64).
+    pub fn ones(width: u32) -> Self {
+        let mut w = Word::new(width);
+        let full = (width / 64) as usize;
+        for c in w.chunks.iter_mut().take(full) {
+            *c = u64::MAX;
+        }
+        if width % 64 != 0 {
+            if let Some(c) = w.chunks.last_mut() {
+                *c = (1u64 << (width % 64)) - 1;
+            }
+        }
+        w
+    }
+
     pub fn width(&self) -> u32 {
         self.width
     }

@@ -703,7 +703,11 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
   C regions); `alive(t, i) = last_use(t) > i`. Live C tenants never leave
   their C bank (at most 2 live C regions); dead C is silently
   overwritten; nonzero `a_off`/`c_off` are not expressible (the tile
-  reads/writes bank address (0,0)) and are rejected.
+  reads/writes bank address (0,0)) and are rejected. Evictions happen
+  DURING op `i`, whose remaining operands may still read the evicted
+  tenant (the B re-pack, a non-direct A-load): an A tenant is therefore
+  evicted as dead only when `last_use(t) < i` (op `i`'s own use counts
+  as live — it gets the lazy A-store instead of a bare clear).
 - *compute pair* — `COMPUTE_TILE` with dst `C{0,1}` reads the **paired**
   `A{0,1}`/`W{0,1}` banks (pair 0 = W0/A0/C0, pair 1 = W1/A1/C1). Pair
   choice: (1) the dst C tenant's pair (accumulation pins it), (2) the
@@ -724,7 +728,9 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
   C-domain via the bank-wide C-store. Then `HALT` (sticky).
 
 Output: `Schedule { uops: Vec<MicroOp>, plan: TensorPlan, est_cycles: u64 }`.
-`est_cycles` is a documented *estimate* (the DSE reuses it verbatim): per
+`est_cycles` is a documented *estimate* for reporting (`k4npu sim` prints it
+next to the DSE prediction and the measured run; the DSE itself uses its own
+per-layer roofline, doc §6 — it must not depend on this crate): per
 uop, the 2-cycle FETCH+WAIT plus the busy cycles — compute
 `k_t + 2·m_t + pcols − 1` (§4.1 full-width stream); ScaleShift/SiLU/
 SwiGLU/Extend `m·ceil(n/lanes)`; RmsNorm `m·(2·ceil(n/lanes)+32)`;
@@ -812,7 +818,10 @@ k4npu dse --model <model.toml> --tech <tech.toml> --out <hw_config.toml>
 k4npu gen --config <hw_config.toml> --out-dir <build_rtl/>
     # DSE-free: builds the NPU DAG, emits *.sv + arch_summary.md
 k4npu sim --model <model.toml> --tech <tech.toml> [--model-name NAME]
+              [--config <hw_config.toml>]
     # dse -> arch build -> compile -> golden -> CycleSim -> bit-exact verify
+    # (--config pins a chosen config instead of the DSE selection — e.g. a
+    #  test-scale array that keeps the MBIST self-test sweep short)
     # prints: total cycles, DSE prediction, utilization %, TOPS, TOPS/W
 ```
 

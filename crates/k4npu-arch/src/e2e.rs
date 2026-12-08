@@ -4,7 +4,7 @@
 
 use k4npu_hdl::word::Word;
 use k4npu_ir::microcode::{MicroOp, BANK_A0, BANK_C0, BANK_W0};
-use k4npu_ir::HwConfig;
+use k4npu_ir::{HwConfig, Precision};
 
 use crate::harness::Harness;
 
@@ -69,6 +69,42 @@ fn check_ext_c(h: &Harness, expect: &[[i32; 8]; 8]) {
     }
 }
 
+/// Ternary weight pattern: hits all of {-1, 0, 1}.
+fn w3_val(k: u32, j: u32) -> i8 {
+    match (k + j) % 3 {
+        0 => -1,
+        1 => 0,
+        _ => 1,
+    }
+}
+
+/// Golden 8x8x8 ternary matmul: C[i][j] = sum_k a(i,k) * w3(k,j).
+fn golden_c_ternary() -> [[i32; 8]; 8] {
+    let mut c = [[0i32; 8]; 8];
+    for i in 0..8u32 {
+        for j in 0..8u32 {
+            for k in 0..8u32 {
+                c[i as usize][j as usize] += i32::from(a_val(i, k)) * i32::from(w3_val(k, j));
+            }
+        }
+    }
+    c
+}
+
+/// Fill ext with the standard A@0 layout and the ternary W@64 layout.
+fn fill_ext_ternary(h: &mut Harness) {
+    for i in 0..8u32 {
+        for k in 0..8u32 {
+            h.ext[i as usize * 8 + k as usize] = a_val(i, k) as u8;
+        }
+    }
+    for k in 0..8u32 {
+        for j in 0..8u32 {
+            h.ext[64 + k as usize * 8 + j as usize] = w3_val(k, j) as u8;
+        }
+    }
+}
+
 #[test]
 fn top_build_smoke() {
     let cfg = test_cfg();
@@ -107,6 +143,39 @@ fn top_matmul_roundtrip_via_uops() {
     assert!(stats.dma_bytes > 0, "DMA moved data");
     // The tile sweeps the full physical width: kt + 2*mt + pcols - 1 cycles.
     assert!(stats.array_cycles >= 31, "array busy for the whole tile");
+    assert_eq!(h.output("selftest_fail").expect("f").as_u64(), 0);
+}
+
+/// Ternary precision end-to-end (doc §9.6): the same 8x8x8 matmul with
+/// `precision = Ternary`. The ternary PE replaces the multiplier with a
+/// conditional add/subtract (`b==1 -> +a`, `b==0 -> 0`, `b==-1 -> -a`), which
+/// is bit-exact against the golden's `a*b` for `b in {-1,0,1}`. The weight
+/// bytes are laid out identically to Int8 (8 bits each: 0xFF = -1), so the
+/// uop program and DMA shapes are unchanged.
+#[test]
+fn top_ternary_matmul_e2e() {
+    let cfg = HwConfig {
+        precision: Precision::Ternary,
+        ..small_cfg()
+    };
+    let mut h = Harness::new(&cfg, 8, 384).expect("build ternary npu_top");
+    fill_ext_ternary(&mut h);
+
+    let uops = [
+        MicroOp::dma_load_shape(BANK_A0, 0, 8, 8),
+        MicroOp::dma_load_shape(BANK_W0, 64, 8, 8),
+        MicroOp::compute(BANK_C0, true, 0, 0, 0, 8, 8, 8),
+        MicroOp::dma_store_shape(BANK_C0, 128, 8, 8),
+        MicroOp::halt(),
+    ];
+    h.load_program(&uops).expect("load program");
+    h.start().expect("start");
+    h.run_to_halt(20_000).expect("halts");
+
+    check_ext_c(&h, &golden_c_ternary());
+
+    let stats = h.stats().expect("stats");
+    assert_eq!(stats.macs, 8 * 8 * 8, "one tile = 512 MACs");
     assert_eq!(h.output("selftest_fail").expect("f").as_u64(), 0);
 }
 

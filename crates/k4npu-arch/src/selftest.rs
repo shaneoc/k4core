@@ -192,15 +192,12 @@ pub fn build_selftest(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let c_depth_c = b.const_("cd_c", Word::from_u64(u64::from(c_depth), ab_cmp))?;
     let r_n2c = width_fit(&mut b, "r_n2c", &r_n2, ab_cmp)?;
     let r0c = width_fit(&mut b, "r0c", &r0, ab_cmp)?;
-    let ones_a = b.const_("ones_a", Word::from_u64((1u64 << (2 * rows)) - 1, 2 * rows))?;
-    let z_a = b.const_("z_a", Word::from_u64(0, 2 * rows))?;
-    let ones_w = b.const_(
-        "ones_w",
-        Word::from_u64((1u64 << (2 * pcols)) - 1, 2 * pcols),
-    )?;
-    let z_w = b.const_("z_w", Word::from_u64(0, 2 * pcols))?;
-    let ones_c = b.const_("ones_c", Word::from_u64((1u64 << (2 * cols)) - 1, 2 * cols))?;
-    let z_c = b.const_("z_c", Word::from_u64(0, 2 * cols))?;
+    let ones_a = b.const_("ones_a", Word::ones(2 * rows))?;
+    let z_a = b.const_("z_a", Word::new(2 * rows))?;
+    let ones_w = b.const_("ones_w", Word::ones(2 * pcols))?;
+    let z_w = b.const_("z_w", Word::new(2 * pcols))?;
+    let ones_c = b.const_("ones_c", Word::ones(2 * cols))?;
+    let z_c = b.const_("z_c", Word::new(2 * cols))?;
     let r_lt_ad = b.lt_u("r_lt_ad", &r_n2c, &a_depth_c)?;
     let r_lt_wd = b.lt_u("r_lt_wd", &r_n2c, &w_depth_c)?;
     let r_lt_cd = b.lt_u("r_lt_cd", &r_n2c, &c_depth_c)?;

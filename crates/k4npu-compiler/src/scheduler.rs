@@ -237,6 +237,15 @@ impl<'a> Ctx<'a> {
         self.last_use[t as usize] > i
     }
 
+    /// Whether tensor `t` is referenced by op `i` or any later op. Evictions
+    /// happen DURING op `i`, whose remaining operands may still need the
+    /// evicted tenant (e.g. the B re-pack A-stores and W-loads an A8 tensor
+    /// that the matmul reads only after the A-operand is settled), so the
+    /// current op's own use counts — unlike [`alive`], which is strictly after.
+    fn needed_from(&self, t: u32, i: usize) -> bool {
+        self.last_use[t as usize] >= i
+    }
+
     fn bank_of_c(&self, t: u32) -> Option<u8> {
         [BANK_C0, BANK_C1]
             .into_iter()
@@ -262,13 +271,15 @@ impl<'a> Ctx<'a> {
     }
 
     /// Clear an A bank, A-storing a live *full* tenant whose region is not
-    /// staged yet (lazy A-store, doc §5.2). A partial tenant's data is in
-    /// the ext region by construction (tile A-loads only fire for staged
-    /// regions), so it clears store-free.
+    /// staged yet (lazy A-store, doc §5.2). `needed_from` (not `alive`)
+    /// because the current op's remaining operands may still read the tenant
+    /// (B re-pack, non-direct A-load) after this eviction. A partial tenant's
+    /// data is in the ext region by construction (tile A-loads only fire for
+    /// staged regions), so it clears store-free.
     fn evict_a(&mut self, bank: u8, i: usize) -> Result<()> {
         match self.banks[bank as usize] {
             Some(Tenant::A { t, full })
-                if self.alive(t, i) && full && !self.ext_written[t as usize] =>
+                if self.needed_from(t, i) && full && !self.ext_written[t as usize] =>
             {
                 self.a_store(t, bank)?;
             }

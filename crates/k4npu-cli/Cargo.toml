@@ -1,6 +1,6 @@
 [package]
 name = "k4npu-cli"
-description = "k4npu command-line interface (placeholder)"
+description = "k4npu command-line interface: dse / gen / sim"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,6 +11,10 @@ path = "src/main.rs"
 
 [dependencies]
 k4npu-ir = { path = "../k4npu-ir" }
+k4npu-hdl = { path = "../k4npu-hdl" }
+k4npu-arch = { path = "../k4npu-arch" }
+k4npu-compiler = { path = "../k4npu-compiler" }
+k4npu-dse = { path = "../k4npu-dse" }
 anyhow.workspace = true
 clap.workspace = true
 serde.workspace = true

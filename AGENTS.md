@@ -39,6 +39,15 @@ verilator --cc --exe --build ...                    # co-sim vs CycleSim (Stream
 - Fixed-point math lives in `k4npu-ir::fp`. The golden model, the generated RTL,
   and the DSE cost model must all agree with it bit-for-bit. Do not "improve" a
   formula in one place without updating the others and the doc.
-- Example sizes: `model_transformer_block.toml` (m=32, d=64) is the fast
-  sim/test path; `model_transformer_medium.toml` (m=256, d=512) is for DSE runs
-  against the 4–16 mm² budgets and must not enter the cycle-sim tests.
+- Example sizes: `model_transformer_block.toml` (m=32, d=64) is the DSE /
+  RTL-gen / `k4npu sim` reference model; `model_transformer_medium.toml`
+  (m=256, d=512) is for DSE runs against the 4–16 mm² budgets.
+- **Sim scale**: the cycle-sim test path (arch e2e, CLI `sim` e2e) runs a
+  small `HwConfig` (8x8, KiB-scale SRAMs) so the MBIST self-test sweep stays
+  short — that is the size at which the full NPU is verified bit-exact vs the
+  golden in seconds. `k4npu sim` on the 64x64 block model *works* end-to-end
+  but is MBIST-dominated (the self-test sweeps every SRAM row, ~4x total rows)
+  and takes tens of minutes; it is an optional deep-verification, not a CI
+  gate. Large PE arrays and full-sized models are the RTL's domain: the
+  generated SystemVerilog is checked by `verilator --lint-only -Wall` (and
+  co-sim) and is what runs on FPGA/ASIC.
