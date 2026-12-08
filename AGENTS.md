@@ -20,12 +20,16 @@ cargo clippy --workspace --all-targets  # must be warning-free
 cargo fmt --all                         # format
 ```
 
-SystemVerilog gates (invoked automatically by integration tests; skipped with a
-notice when the binary is missing from `PATH`):
+SystemVerilog gates (invoked automatically by integration tests): the test
+harness is **strict** — when the binary is missing from `PATH`, the RTL gate
+tests (the co-sim tests and the full-NPU lint test) **fail** with
+install/opt-out instructions, unless `K4CORE_ALLOW_NO_VERILATOR` is set to a
+non-empty value other than `0` (which skips with a notice). The `k4core gen`
+binary itself stays lenient (notice + skip).
 
 ```bash
 verilator --lint-only -Wall --sv <emitted>/*.sv     # RTL lint gate
-verilator --cc --exe --build ...                    # co-sim vs CycleSim (StreamFifo, PE array)
+verilator --cc --exe --build ...                    # co-sim vs CycleSim (StreamFifo, MAC/accumulator)
 ```
 
 ## Conventions

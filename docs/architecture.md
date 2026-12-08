@@ -864,7 +864,10 @@ first diverging offset.
    `StreamFifo` backpressure (throttled `out_ready`, random `in_valid` — no
    loss/duplication); `Reg` reset behavior; SV structural assertions
    (module/always_ff/assign presence, balanced begin/end, FIFO/SRAM/MBIST
-   constructs). **Verilator integration** (skip if absent from PATH):
+   constructs). **Verilator integration** (the harness is strict: fails if
+   absent from PATH unless `K4CORE_ALLOW_NO_VERILATOR` is set to a
+   non-empty value other than `0`, which skips with a notice; the `k4core
+   gen` binary itself stays lenient):
    - `--lint-only -Wall --sv` over emitted files;
    - `--cc --exe --build` co-sim of a `StreamFifo` backpressure top and a
      signed 16x16->32 MAC/accumulator top: identical output traces to

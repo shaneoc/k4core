@@ -110,9 +110,12 @@ depend on the compiler; it drives its own scheduler-free cycle model).
 
 ### Install
 
-Requirements: **Rust** (edition 2021; developed on rustc 1.85) and,
-optionally, **Verilator 5.x** on `PATH` for the RTL lint and co-simulation
-gates (tests skip those gates with a notice when it is missing).
+Requirements: **Rust** (edition 2021; developed on rustc 1.85) and
+**Verilator 5.x** on `PATH` for the RTL lint and co-simulation gates. The
+test harness is strict: a `cargo test` run needs Verilator installed, or set
+`K4CORE_ALLOW_NO_VERILATOR=1` to skip the RTL gate tests (an empty value or
+`0` does not skip). The `k4core` binary itself stays lenient — `k4core gen`
+works without Verilator and skips its lint step with a notice.
 
 ```bash
 cargo build --release
@@ -253,7 +256,8 @@ What the test suite covers:
   (`isqrt`/recip bounds), 192-bit microcode round-trip, RNG determinism,
   tile-fit rules (incl. the 4-bit shift bound).
 - **`k4core-hdl`** — `CycleSim` vs hand-computed goldens, and **Verilator
-  co-simulation** (skipped with a notice when Verilator is absent): a
+  co-simulation** (the harness is strict: fails with a clear error when
+  Verilator is absent unless `K4CORE_ALLOW_NO_VERILATOR` is set): a
   StreamFifo backpressure top and a signed 16×16→32 MAC/accumulator top
   are emitted, linted (`--lint-only -Wall`), then compiled with
   `verilator --cc --exe --build` and their traces compared

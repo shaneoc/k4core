@@ -3,8 +3,12 @@
 //! widths, registered module boundaries, no latches, no unused nets).
 //!
 //! The gate runs on the fast [`test_cfg`] geometry (8x8, 9 physical
-//! columns, 128-bit bus). Skipped with a notice when Verilator is not on
-//! `PATH`.
+//! columns, 128-bit bus).
+//!
+//! The test harness is strict: when Verilator is not on `PATH` the test
+//! **fails** with install/opt-out instructions, unless
+//! `K4CORE_ALLOW_NO_VERILATOR` is set to a non-empty value other than `0`
+//! (which skips with a notice). The `k4core` binary itself stays lenient.
 
 use std::process::Command;
 
@@ -13,20 +17,41 @@ use k4core_arch::top::{build_npu, TOP};
 use k4core_hdl::sv::emit_sv;
 use k4core_hdl::Context;
 
+/// True when the operator has opted the RTL gates out: `K4CORE_ALLOW_NO_VERILATOR`
+/// is set to a non-empty value that is not `0` (an empty value or `0` does
+/// **not** opt out — the gates stay strict by default).
+fn verilator_opted_out() -> bool {
+    std::env::var("K4CORE_ALLOW_NO_VERILATOR").is_ok_and(|v| !v.is_empty() && v != "0")
+}
+
 #[test]
 fn npu_top_lint_clean() {
-    // Skip when Verilator is unavailable (same convention as the hdl
-    // co-simulation tests).
+    // Strict by default (the harness gate, unlike the `k4core gen` binary's
+    // lint step, must not silently skip).
     let out = match Command::new("verilator").arg("--version").output() {
         Ok(o) => o,
         Err(e) => {
-            eprintln!("verilator not found on PATH ({e}); skipping full-NPU lint gate");
-            return;
+            if verilator_opted_out() {
+                eprintln!("verilator not found on PATH ({e}); skipping full-NPU lint gate (K4CORE_ALLOW_NO_VERILATOR set)");
+                return;
+            }
+            panic!(
+                "verilator not found on PATH ({e}); the full-NPU RTL lint gate cannot run.\n\
+                 Install Verilator (https://verilator.org) and retry, or set\n\
+                 K4CORE_ALLOW_NO_VERILATOR=1 to skip the RTL gate tests."
+            );
         }
     };
     if !out.status.success() {
-        eprintln!("verilator --version failed; skipping full-NPU lint gate");
-        return;
+        if verilator_opted_out() {
+            eprintln!("verilator --version failed; skipping full-NPU lint gate (K4CORE_ALLOW_NO_VERILATOR set)");
+            return;
+        }
+        panic!(
+            "verilator --version exited with an error status; the full-NPU RTL lint gate cannot run.\n\
+             Install Verilator (https://verilator.org) and retry, or set\n\
+             K4CORE_ALLOW_NO_VERILATOR=1 to skip the RTL gate tests."
+        );
     }
 
     let cfg = test_cfg();

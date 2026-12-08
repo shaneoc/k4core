@@ -4,7 +4,12 @@
 //! per-cycle u64 stimulus, runs it, and compares the printed trace (sampled
 //! after each posedge) cycle-for-cycle against `CycleSim`. The build runs
 //! with `-Wall -Werror-lint`, so this also enforces the RTL lint gate on the
-//! emitted design. Skipped with a notice when Verilator is not on `PATH`.
+//! emitted design.
+//!
+//! The test harness is strict: when Verilator is not on `PATH` the tests
+//! **fail** with install/opt-out instructions, unless
+//! `K4CORE_ALLOW_NO_VERILATOR` is set to a non-empty value other than `0`
+//! (which skips with a notice). The `k4core` binary itself stays lenient.
 
 use std::collections::BTreeMap;
 use std::process::Command;
@@ -16,17 +21,42 @@ use k4core_hdl::sv::emit_sv;
 use k4core_hdl::Word;
 use k4core_ir::rng::XorShift64;
 
-fn skip_if_no_verilator() -> Option<String> {
+/// True when the operator has opted the RTL gates out: `K4CORE_ALLOW_NO_VERILATOR`
+/// is set to a non-empty value that is not `0` (an empty value or `0` does
+/// **not** opt out — the gates stay strict by default).
+fn verilator_opted_out() -> bool {
+    std::env::var("K4CORE_ALLOW_NO_VERILATOR").is_ok_and(|v| !v.is_empty() && v != "0")
+}
+
+/// Fail with the install/opt-out instructions.
+fn fail_no_verilator(why: &str) -> ! {
+    panic!(
+        "verilator {why}; the RTL co-simulation gate cannot run.\n\
+         Install Verilator (https://verilator.org) and retry, or set\n\
+         K4CORE_ALLOW_NO_VERILATOR=1 to skip the RTL gate tests."
+    );
+}
+
+/// Probe for a usable Verilator. Returns the version string when present.
+/// When absent: skips (returns `None`) if `K4CORE_ALLOW_NO_VERILATOR` is set
+/// to an opt-out value, otherwise fails the test with instructions.
+fn probe_verilator() -> Option<String> {
     let out = match Command::new("verilator").arg("--version").output() {
         Ok(o) => o,
         Err(e) => {
-            eprintln!("verilator not found on PATH ({e}); skipping co-simulation test");
-            return None;
+            if verilator_opted_out() {
+                eprintln!("verilator not found on PATH ({e}); skipping co-simulation test (K4CORE_ALLOW_NO_VERILATOR set)");
+                return None;
+            }
+            fail_no_verilator(&format!("not found on PATH ({e})"));
         }
     };
     if !out.status.success() {
-        eprintln!("verilator --version failed; skipping co-simulation test");
-        return None;
+        if verilator_opted_out() {
+            eprintln!("verilator --version failed; skipping co-simulation test (K4CORE_ALLOW_NO_VERILATOR set)");
+            return None;
+        }
+        fail_no_verilator("`--version` exited with an error status");
     }
     Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
@@ -164,7 +194,7 @@ fn fifo_top() -> Context {
 
 #[test]
 fn cosim_fifo_backpressure() {
-    let Some(version) = skip_if_no_verilator() else {
+    let Some(version) = probe_verilator() else {
         return;
     };
     eprintln!("co-sim FIFO with {version}");
@@ -246,7 +276,7 @@ fn arith_top() -> Context {
 
 #[test]
 fn cosim_signed_arith() {
-    let Some(version) = skip_if_no_verilator() else {
+    let Some(version) = probe_verilator() else {
         return;
     };
     eprintln!("co-sim arith with {version}");
@@ -315,7 +345,7 @@ fn cosim_spec_validation() {
 /// through Verilator) even when only checking the lint/build path.
 #[test]
 fn cosim_driver_compiles_minimal() {
-    let Some(_version) = skip_if_no_verilator() else {
+    let Some(_version) = probe_verilator() else {
         return;
     };
     let ctx = fifo_top();
