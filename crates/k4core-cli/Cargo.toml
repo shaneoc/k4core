@@ -1,0 +1,25 @@
+[package]
+name = "k4core-cli"
+description = "k4core command-line interface: dse / gen / sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "k4core"
+path = "src/main.rs"
+
+[dependencies]
+k4core-ir = { path = "../k4core-ir" }
+k4core-hdl = { path = "../k4core-hdl" }
+k4core-arch = { path = "../k4core-arch" }
+k4core-compiler = { path = "../k4core-compiler" }
+k4core-dse = { path = "../k4core-dse" }
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+
+[lints]
+workspace = true

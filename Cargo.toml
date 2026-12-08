@@ -1,19 +1,19 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/k4npu-ir",
-    "crates/k4npu-hdl",
-    "crates/k4npu-arch",
-    "crates/k4npu-compiler",
-    "crates/k4npu-dse",
-    "crates/k4npu-cli",
+    "crates/k4core-ir",
+    "crates/k4core-hdl",
+    "crates/k4core-arch",
+    "crates/k4core-compiler",
+    "crates/k4core-dse",
+    "crates/k4core-cli",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-repository = "https://example.invalid/k4npu"
+repository = "https://example.invalid/k4core"
 
 [workspace.dependencies]
 anyhow = "1"

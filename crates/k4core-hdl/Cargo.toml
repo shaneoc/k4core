@@ -1,0 +1,15 @@
+[package]
+name = "k4core-hdl"
+description = "kaze-inspired hardware DAG builder with SystemVerilog emission and a cycle-accurate Rust simulator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+
+[dev-dependencies]
+k4core-ir = { path = "../k4core-ir" }
+
+[lints]
+workspace = true

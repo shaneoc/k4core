@@ -1,4 +1,4 @@
-# k4npu — Agent Guide
+# k4core — Agent Guide
 
 Workload- and PDK-driven AI-accelerator ASIC generator + cycle-accurate simulator.
 It takes a model graph (`model.toml`) and a technology file (`tech.toml`), solves a
@@ -30,22 +30,22 @@ verilator --cc --exe --build ...                    # co-sim vs CycleSim (Stream
 
 ## Conventions
 
-- Crate dependency order: `k4npu-ir` -> `k4npu-hdl` -> `k4npu-arch` ->
-  `k4npu-compiler` / `k4npu-dse` -> `k4npu-cli`.
+- Crate dependency order: `k4core-ir` -> `k4core-hdl` -> `k4core-arch` ->
+  `k4core-compiler` / `k4core-dse` -> `k4core-cli`.
 - `anyhow` for errors; no `unwrap`/`expect` in library code (tests are exempt).
 - Every crate milestone leaves `cargo test` and `cargo clippy` green.
 - The SystemVerilog emitter must stay `verilator --lint-only -Wall --sv` clean:
   explicit widths everywhere, registered module boundaries, no latches.
-- Fixed-point math lives in `k4npu-ir::fp`. The golden model, the generated RTL,
+- Fixed-point math lives in `k4core-ir::fp`. The golden model, the generated RTL,
   and the DSE cost model must all agree with it bit-for-bit. Do not "improve" a
   formula in one place without updating the others and the doc.
 - Example sizes: `model_transformer_block.toml` (m=32, d=64) is the DSE /
-  RTL-gen / `k4npu sim` reference model; `model_transformer_medium.toml`
+  RTL-gen / `k4core sim` reference model; `model_transformer_medium.toml`
   (m=256, d=512) is for DSE runs against the 4–16 mm² budgets.
 - **Sim scale**: the cycle-sim test path (arch e2e, CLI `sim` e2e) runs a
   small `HwConfig` (8x8, KiB-scale SRAMs) so the MBIST self-test sweep stays
   short — that is the size at which the full NPU is verified bit-exact vs the
-  golden in seconds. `k4npu sim` on the 64x64 block model *works* end-to-end
+  golden in seconds. `k4core sim` on the 64x64 block model *works* end-to-end
   but is MBIST-dominated (the self-test sweeps every SRAM row, ~4x total rows)
   and takes tens of minutes; it is an optional deep-verification, not a CI
   gate. Large PE arrays and full-sized models are the RTL's domain: the

@@ -123,61 +123,61 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d75a2a4b1b190afb6f5425f10f6a8f959d2ea0b9c2b1d79553551850539e4674"
 
 [[package]]
-name = "k4npu-arch"
+name = "k4core-arch"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "k4npu-hdl",
- "k4npu-ir",
+ "k4core-hdl",
+ "k4core-ir",
 ]
 
 [[package]]
-name = "k4npu-cli"
+name = "k4core-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "k4npu-arch",
- "k4npu-compiler",
- "k4npu-dse",
- "k4npu-hdl",
- "k4npu-ir",
+ "k4core-arch",
+ "k4core-compiler",
+ "k4core-dse",
+ "k4core-hdl",
+ "k4core-ir",
  "serde",
  "serde_json",
  "toml",
 ]
 
 [[package]]
-name = "k4npu-compiler"
+name = "k4core-compiler"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "k4npu-arch",
- "k4npu-hdl",
- "k4npu-ir",
+ "k4core-arch",
+ "k4core-hdl",
+ "k4core-ir",
 ]
 
 [[package]]
-name = "k4npu-dse"
+name = "k4core-dse"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "k4npu-ir",
+ "k4core-ir",
  "serde",
  "serde_json",
  "toml",
 ]
 
 [[package]]
-name = "k4npu-hdl"
+name = "k4core-hdl"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "k4npu-ir",
+ "k4core-ir",
 ]
 
 [[package]]
-name = "k4npu-ir"
+name = "k4core-ir"
 version = "0.1.0"
 dependencies = [
  "anyhow",

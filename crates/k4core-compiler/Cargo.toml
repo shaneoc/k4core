@@ -1,0 +1,17 @@
+[package]
+name = "k4core-compiler"
+description = "k4core compiler: program lowering, off-chip plan, golden model, and uop scheduler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+k4core-ir = { path = "../k4core-ir" }
+anyhow.workspace = true
+
+[dev-dependencies]
+k4core-arch = { path = "../k4core-arch" }
+k4core-hdl = { path = "../k4core-hdl" }
+
+[lints]
+workspace = true

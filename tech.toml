@@ -1,4 +1,4 @@
-# Default PDK for `k4npu dse` / `k4npu sim` (the sky130-small numbers from
+# Default PDK for `k4core dse` / `k4core sim` (the sky130-small numbers from
 # ir::tech tests). All areas in um^2, all energies in pJ.
 
 name = "sky130_small"

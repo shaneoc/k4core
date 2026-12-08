@@ -1,0 +1,859 @@
+//! Lowering: `ModelGraph -> Program` (doc §5.1).
+//!
+//! The Program is the single semantic source: the golden interpreter, the
+//! off-chip plan, and the uop scheduler all walk the same op list, so they
+//! cannot disagree about the dataflow. The scheduler adds only *placement*
+//! (bank choice, DMA, A-store evictions); every op in the Program —
+//! including the pure data-movement ops (Extend, ScaleShift) — is emitted
+//! as a uop 1:1.
+//!
+//! Lowering choices, driven by the hardware dataflow (doc §4/§5.1):
+//!
+//! - matmuls are exact (i64 accumulation -> i32); the quantization to the
+//!   Int8 activation domain is an explicit following `ScaleShift` with the
+//!   producer's `shift_to_bits(k, 8)`;
+//! - **SwiGLU has no Int16 matmul output**: the gate is quantized to Int8
+//!   (`ScaleShift`), sign-extended into a C word (`Extend`), and SiLU runs
+//!   in the Q10.2 Int16 domain on it, in place (`silu16(clamp16(cword))`);
+//! - **RmsNorm reads the Int8 value of the C word** (low byte, sign
+//!   extended), so its input is an Int8-in-C region: an `Extend` of the
+//!   A8 tensor, or `ScaleShift` + `Extend` after a matmul. The op is
+//!   in-place safe (row latched before the write) and lowers that way;
+//! - **Softmax reads the full Int32 C row and writes Int8 bytes to the A
+//!   bank** (no pre-scale: softmax is shift-invariant); the standalone
+//!   layer uses `shift = 14`, attention uses `shift_to_bits(d_h, 8)`;
+//! - **SwiGLU up operand**: the `SwiGLU` uop reads the gate from the src C
+//!   bank and the *up* from the dst A bank, overwriting it in place — so
+//!   the op's `out` is its `in2` tensor;
+//! - **FusedAttention lowers to per-head weight-sliced projections**
+//!   (bit-identical to full QKV + column slicing) in two passes: pass A
+//!   (per head: Q/K/V projections, the K^T re-pack chain, S, Softmax, O)
+//!   runs with no live Y, then pass B (per head: `Y += O8_h·Wo_h`)
+//!   accumulates into one C bank (the scheduler emits `zero_acc` on the
+//!   first head only). The K^T re-pack transposes the *quantized* K8
+//!   (`Extend` -> `Transpose` -> `ScaleShift(0)`); the scheduler A-stores
+//!   the result and W-loads it as the S operand (A->W re-pack).
+
+use anyhow::{bail, Result};
+
+use k4core_ir::fp;
+use k4core_ir::microcode::VecKind;
+use k4core_ir::model::LayerSpec;
+use k4core_ir::{ModelGraph, Precision};
+
+use crate::program::{Domain, MatMul, PrimOp, Program, Tensor, VecOp, NO_TENSOR};
+
+impl Tensor {
+    /// Register a tensor; ids are assigned 0..n in creation order.
+    fn intern(
+        tensors: &mut Vec<Tensor>,
+        name: &str,
+        rows: u32,
+        cols: u32,
+        bits: u32,
+        domain: Domain,
+    ) -> u32 {
+        let id = tensors.len() as u32;
+        tensors.push(Tensor::new(id, name, rows, cols, bits, domain));
+        id
+    }
+}
+
+/// Lower one model graph to a `Program`.
+pub fn lower(graph: &ModelGraph) -> Result<Program> {
+    let (m_in, k_in) = graph.input_shape();
+    if m_in == 0 || k_in == 0 {
+        bail!("model `{}` has an empty input shape", graph.name);
+    }
+    let mut tensors: Vec<Tensor> = Vec::new();
+    let mut ops: Vec<PrimOp> = Vec::new();
+
+    let input = Tensor::intern(&mut tensors, "x_in", m_in, k_in, 8, Domain::A8);
+    let mut cur = input;
+    // The k of the matmul that produced `cur` (for the quantization shift
+    // when `cur` is an Int32 C region); `None` for non-matmul producers.
+    let mut cur_k: Option<u32> = None;
+
+    for (li, layer) in graph.layers.iter().enumerate() {
+        let (next, next_k) = match layer {
+            LayerSpec::MatMul {
+                m,
+                n,
+                k,
+                weight,
+                act: _,
+            } => {
+                let a = ensure_a8(&mut tensors, &mut ops, cur, cur_k, &format!("a{li}"))?;
+                let w = Tensor::intern(&mut tensors, &format!("w{li}"), *k, *n, 8, Domain::W);
+                let c = Tensor::intern(&mut tensors, &format!("c{li}"), *m, *n, 32, Domain::C);
+                ops.push(PrimOp::MatMul(MatMul {
+                    a,
+                    b: w,
+                    c,
+                    m: *m,
+                    n: *n,
+                    k: *k,
+                    a_off: 0,
+                    b_off: 0,
+                    c_off: 0,
+                    weight: *weight,
+                }));
+                (c, Some(*k))
+            }
+            LayerSpec::RmsNorm { m, n } => {
+                let in1 = ensure_int8_c(&mut tensors, &mut ops, cur, cur_k, &format!("rnin{li}"))?;
+                // In-place: the normalized row overwrites the input row in
+                // the same C region (the pipe latches the row first).
+                ops.push(PrimOp::Vec(vec_op(VecOpSpec {
+                    kind: VecKind::RmsNorm,
+                    in1,
+                    out: in1,
+                    m: *m,
+                    n: *n,
+                    shift: 0,
+                    in1_bits: 8,
+                    out_bits: 8,
+                })));
+                (in1, None)
+            }
+            LayerSpec::Softmax { m, n } => {
+                let in1 = ensure_full_c(&mut tensors, &mut ops, cur, &format!("smxin{li}"))?;
+                let out = Tensor::intern(&mut tensors, &format!("sm{li}"), *m, *n, 8, Domain::A8);
+                ops.push(PrimOp::Vec(vec_op(VecOpSpec {
+                    kind: VecKind::Softmax,
+                    in1,
+                    out,
+                    m: *m,
+                    n: *n,
+                    shift: 14,
+                    in1_bits: 32,
+                    out_bits: 8,
+                })));
+                (out, None)
+            }
+            LayerSpec::SwiGLU {
+                m,
+                n,
+                weight,
+                act: _,
+            } => {
+                let a = ensure_a8(&mut tensors, &mut ops, cur, cur_k, &format!("a{li}"))?;
+                let k2 = 2 * n;
+                let wg = Tensor::intern(&mut tensors, &format!("wg{li}"), k2, *n, 8, Domain::W);
+                let wu = Tensor::intern(&mut tensors, &format!("wu{li}"), k2, *n, 8, Domain::W);
+                let g32 = Tensor::intern(&mut tensors, &format!("g32{li}"), *m, *n, 32, Domain::C);
+                let g8 = Tensor::intern(&mut tensors, &format!("g8{li}"), *m, *n, 8, Domain::A8);
+                let g16 = Tensor::intern(&mut tensors, &format!("g16{li}"), *m, *n, 16, Domain::C);
+                let u32 = Tensor::intern(&mut tensors, &format!("u32{li}"), *m, *n, 32, Domain::C);
+                let u8 = Tensor::intern(&mut tensors, &format!("y{li}"), *m, *n, 8, Domain::A8);
+                let shift = fp::shift_to_bits(k2, 8);
+                ops.push(PrimOp::MatMul(MatMul {
+                    a,
+                    b: wg,
+                    c: g32,
+                    m: *m,
+                    n: *n,
+                    k: k2,
+                    a_off: 0,
+                    b_off: 0,
+                    c_off: 0,
+                    weight: *weight,
+                }));
+                ops.push(PrimOp::Vec(scale_shift_op(g32, g8, *m, *n, shift)));
+                ops.push(PrimOp::Vec(vec_op(VecOpSpec {
+                    kind: VecKind::Extend,
+                    in1: g8,
+                    out: g16,
+                    m: *m,
+                    n: *n,
+                    shift: 0,
+                    in1_bits: 8,
+                    out_bits: 16,
+                })));
+                // In-place SiLU on the Int16-in-C gate region.
+                ops.push(PrimOp::Vec(vec_op(VecOpSpec {
+                    kind: VecKind::Silu,
+                    in1: g16,
+                    out: g16,
+                    m: *m,
+                    n: *n,
+                    shift: 0,
+                    in1_bits: 16,
+                    out_bits: 16,
+                })));
+                ops.push(PrimOp::MatMul(MatMul {
+                    a,
+                    b: wu,
+                    c: u32,
+                    m: *m,
+                    n: *n,
+                    k: k2,
+                    a_off: 0,
+                    b_off: 0,
+                    c_off: 0,
+                    weight: *weight,
+                }));
+                ops.push(PrimOp::Vec(scale_shift_op(u32, u8, *m, *n, shift)));
+                // SwiGLU: gate from the src C bank (g16), up from the dst A
+                // bank (u8); the output overwrites u8 in place.
+                let swi = vec_op(VecOpSpec {
+                    kind: VecKind::SwiGLU,
+                    in1: g16,
+                    out: u8,
+                    m: *m,
+                    n: *n,
+                    shift: 0,
+                    in1_bits: 16,
+                    out_bits: 8,
+                });
+                ops.push(PrimOp::Vec(VecOp {
+                    in2: u8,
+                    in2_bits: 8,
+                    ..swi
+                }));
+                (u8, None)
+            }
+            LayerSpec::FusedAttention {
+                m,
+                d,
+                heads,
+                weight,
+                act: _,
+            } => lower_attention(
+                &mut tensors,
+                &mut ops,
+                li,
+                cur,
+                cur_k,
+                AttnLayer {
+                    m: *m,
+                    d: *d,
+                    heads: *heads,
+                    weight: *weight,
+                },
+            )?,
+        };
+        cur = next;
+        cur_k = next_k;
+    }
+
+    if ops.is_empty() {
+        bail!("model `{}` lowered to an empty program", graph.name);
+    }
+    Ok(Program {
+        model: graph.name.clone(),
+        seed: graph.seed,
+        tensors,
+        ops,
+        input,
+        output: cur,
+    })
+}
+
+// ---- domain-insertion helpers -------------------------------------------
+
+/// A one-input vec op with an explicit `out` tensor. `in2`, the offsets,
+/// and `in2_bits` take the defaults (`NO_TENSOR`, 0, 0).
+struct VecOpSpec {
+    kind: VecKind,
+    in1: u32,
+    out: u32,
+    m: u32,
+    n: u32,
+    shift: u32,
+    in1_bits: u32,
+    out_bits: u32,
+}
+
+fn vec_op(s: VecOpSpec) -> VecOp {
+    VecOp {
+        kind: s.kind,
+        in1: s.in1,
+        in2: NO_TENSOR,
+        out: s.out,
+        m: s.m,
+        n: s.n,
+        off1: 0,
+        off2: 0,
+        off_out: 0,
+        shift: s.shift as u8,
+        in1_bits: s.in1_bits,
+        in2_bits: 0,
+        out_bits: s.out_bits,
+    }
+}
+
+fn scale_shift_op(in1: u32, out: u32, m: u32, n: u32, shift: u32) -> VecOp {
+    vec_op(VecOpSpec {
+        kind: VecKind::ScaleShift,
+        in1,
+        out,
+        m,
+        n,
+        shift,
+        in1_bits: 32,
+        out_bits: 8,
+    })
+}
+
+/// `cur` must be an Int8 A-bank tensor (matmul A operand / SwiGLU input /
+/// attention X). Insert `ScaleShift` (quantize) when `cur` is a C region;
+/// A8 producers pass through.
+fn ensure_a8(
+    tensors: &mut Vec<Tensor>,
+    ops: &mut Vec<PrimOp>,
+    cur: u32,
+    cur_k: Option<u32>,
+    tag: &str,
+) -> Result<u32> {
+    let t = &tensors[cur as usize];
+    let (rows, cols, bits) = (t.rows, t.cols, t.bits);
+    match (t.domain, bits) {
+        (Domain::A8, _) => Ok(cur),
+        (Domain::C, 32) => {
+            let k = cur_k.ok_or_else(|| {
+                anyhow::anyhow!("tensor `{tag}`: Int32 C region without a matmul producer")
+            })?;
+            let a8 = Tensor::intern(tensors, tag, rows, cols, 8, Domain::A8);
+            ops.push(PrimOp::Vec(scale_shift_op(
+                cur,
+                a8,
+                rows,
+                cols,
+                fp::shift_to_bits(k, 8),
+            )));
+            Ok(a8)
+        }
+        (Domain::C, 8) => {
+            // Int8-in-C region: a shift-0 ScaleShift is the Int8 clamp, the
+            // identity for in-range values (moves the value to the A bank).
+            let a8 = Tensor::intern(tensors, tag, rows, cols, 8, Domain::A8);
+            ops.push(PrimOp::Vec(scale_shift_op(cur, a8, rows, cols, 0)));
+            Ok(a8)
+        }
+        (Domain::W, _) => bail!("tensor `{tag}`: weight tensors cannot feed a compute op"),
+        (Domain::C, b) => bail!("tensor `{tag}`: unexpected C width {b} bits feeding a compute op"),
+    }
+}
+
+/// `cur` must be an Int8-in-C region (RmsNorm reads the Int8 value of the
+/// C word). Insert `Extend` (A8 producers) or `ScaleShift` + `Extend`
+/// (Int32 C producers); Int8-in-C passes through.
+fn ensure_int8_c(
+    tensors: &mut Vec<Tensor>,
+    ops: &mut Vec<PrimOp>,
+    cur: u32,
+    cur_k: Option<u32>,
+    tag: &str,
+) -> Result<u32> {
+    let t = &tensors[cur as usize];
+    let (rows, cols, bits) = (t.rows, t.cols, t.bits);
+    match (t.domain, bits) {
+        (Domain::C, 8) => Ok(cur),
+        (Domain::A8, _) => {
+            let c = Tensor::intern(tensors, tag, rows, cols, 8, Domain::C);
+            ops.push(PrimOp::Vec(vec_op(VecOpSpec {
+                kind: VecKind::Extend,
+                in1: cur,
+                out: c,
+                m: rows,
+                n: cols,
+                shift: 0,
+                in1_bits: 8,
+                out_bits: 8,
+            })));
+            Ok(c)
+        }
+        (Domain::C, 32) => {
+            let k = cur_k.ok_or_else(|| {
+                anyhow::anyhow!("tensor `{tag}`: Int32 C region without a matmul producer")
+            })?;
+            let a8 = Tensor::intern(tensors, &format!("{tag}_q"), rows, cols, 8, Domain::A8);
+            ops.push(PrimOp::Vec(scale_shift_op(
+                cur,
+                a8,
+                rows,
+                cols,
+                fp::shift_to_bits(k, 8),
+            )));
+            let c = Tensor::intern(tensors, tag, rows, cols, 8, Domain::C);
+            ops.push(PrimOp::Vec(vec_op(VecOpSpec {
+                kind: VecKind::Extend,
+                in1: a8,
+                out: c,
+                m: rows,
+                n: cols,
+                shift: 0,
+                in1_bits: 8,
+                out_bits: 8,
+            })));
+            Ok(c)
+        }
+        (Domain::W, _) => bail!("tensor `{tag}`: weight tensors cannot feed a compute op"),
+        (Domain::C, b) => {
+            bail!("tensor `{tag}`: RmsNorm needs an Int8-in-C region, got a {b}-bit C region")
+        }
+    }
+}
+
+/// `cur` must be a full-width C region (Softmax reads the Int32 row). C
+/// producers (Int32 or Int8-in-C) pass through — the C word holds the true
+/// value either way; A8 producers get an `Extend`.
+fn ensure_full_c(
+    tensors: &mut Vec<Tensor>,
+    ops: &mut Vec<PrimOp>,
+    cur: u32,
+    tag: &str,
+) -> Result<u32> {
+    let t = &tensors[cur as usize];
+    let (rows, cols, bits) = (t.rows, t.cols, t.bits);
+    match t.domain {
+        Domain::C => Ok(cur),
+        Domain::A8 => {
+            let c = Tensor::intern(tensors, tag, rows, cols, bits, Domain::C);
+            ops.push(PrimOp::Vec(vec_op(VecOpSpec {
+                kind: VecKind::Extend,
+                in1: cur,
+                out: c,
+                m: rows,
+                n: cols,
+                shift: 0,
+                in1_bits: bits,
+                out_bits: bits,
+            })));
+            Ok(c)
+        }
+        Domain::W => bail!("tensor `{tag}`: weight tensors cannot feed a compute op"),
+    }
+}
+
+// ---- attention ------------------------------------------------------------
+
+/// FusedAttention{m,d,heads} -> per-head weight-sliced projections (doc
+/// §5.1). Pass A per head (no live Y): Q, K (+ K^T re-pack chain), V, S,
+/// Softmax, O. Pass B per head: `Y += O8_h·Wo_h` into one shared C tensor
+/// (the scheduler zero-accumulates only the first head). Final `ScaleShift`
+/// quantizes Y to the A8 output.
+/// The FusedAttention layer fields (bundled so `lower_attention` stays
+/// under the argument limit).
+struct AttnLayer {
+    m: u32,
+    d: u32,
+    heads: u32,
+    weight: Precision,
+}
+
+fn lower_attention(
+    tensors: &mut Vec<Tensor>,
+    ops: &mut Vec<PrimOp>,
+    li: usize,
+    x: u32,
+    cur_k: Option<u32>,
+    attn: AttnLayer,
+) -> Result<(u32, Option<u32>)> {
+    let AttnLayer {
+        m,
+        d,
+        heads,
+        weight,
+    } = attn;
+    if d % heads != 0 {
+        bail!("FusedAttention: d={d} must be divisible by heads={heads}");
+    }
+    let x = ensure_a8(tensors, ops, x, cur_k, &format!("ax{li}"))?;
+    let d_h = d / heads;
+    let wq = Tensor::intern(tensors, &format!("wq{li}"), d, d, 8, Domain::W);
+    let wk = Tensor::intern(tensors, &format!("wk{li}"), d, d, 8, Domain::W);
+    let wv = Tensor::intern(tensors, &format!("wv{li}"), d, d, 8, Domain::W);
+    let wo = Tensor::intern(tensors, &format!("wo{li}"), d, d, 8, Domain::W);
+    let y = Tensor::intern(tensors, &format!("y{li}"), m, d, 32, Domain::C);
+    let qkv_shift = fp::shift_to_bits(d, 8);
+    let smx_shift = fp::shift_to_bits(d_h, 8);
+    let o_shift = fp::shift_to_bits(m, 8);
+
+    // Per-head tensor table (ids captured for pass B).
+    let mut o8_by_head: Vec<u32> = Vec::new();
+    for h in 0..heads {
+        let tag = format!("{li}_{h}");
+        let q32 = Tensor::intern(tensors, &format!("q32{tag}"), m, d_h, 32, Domain::C);
+        let q8 = Tensor::intern(tensors, &format!("q8{tag}"), m, d_h, 8, Domain::A8);
+        let k32 = Tensor::intern(tensors, &format!("k32{tag}"), m, d_h, 32, Domain::C);
+        let k8 = Tensor::intern(tensors, &format!("k8{tag}"), m, d_h, 8, Domain::A8);
+        let k8c = Tensor::intern(tensors, &format!("k8c{tag}"), m, d_h, 8, Domain::C);
+        let ktr = Tensor::intern(tensors, &format!("ktr{tag}"), d_h, m, 8, Domain::C);
+        let ktr8 = Tensor::intern(tensors, &format!("ktr8{tag}"), d_h, m, 8, Domain::A8);
+        let v32 = Tensor::intern(tensors, &format!("v32{tag}"), m, d_h, 32, Domain::C);
+        let v8 = Tensor::intern(tensors, &format!("v8{tag}"), m, d_h, 8, Domain::A8);
+        let s = Tensor::intern(tensors, &format!("s{tag}"), m, m, 32, Domain::C);
+        let p8 = Tensor::intern(tensors, &format!("p8{tag}"), m, m, 8, Domain::A8);
+        let o32 = Tensor::intern(tensors, &format!("o32{tag}"), m, d_h, 32, Domain::C);
+        let o8 = Tensor::intern(tensors, &format!("o8{tag}"), m, d_h, 8, Domain::A8);
+
+        // Q_h = X·Wq[:,h]  (m, d_h, k=d; b is head h's Wq block)
+        ops.push(PrimOp::MatMul(MatMul {
+            a: x,
+            b: wq,
+            c: q32,
+            m,
+            n: d_h,
+            k: d,
+            a_off: 0,
+            b_off: h * d_h,
+            c_off: 0,
+            weight,
+        }));
+        ops.push(PrimOp::Vec(scale_shift_op(q32, q8, m, d_h, qkv_shift)));
+
+        // K_h = X·Wk[:,h], then the K^T re-pack chain on the *quantized*
+        // K8 (transpose the Int8 values, not the Int32 K32):
+        // Extend (A->C), Transpose (C->C), ScaleShift(0) (C->A). The
+        // scheduler A-stores ktr8 and W-loads it as S's B operand.
+        ops.push(PrimOp::MatMul(MatMul {
+            a: x,
+            b: wk,
+            c: k32,
+            m,
+            n: d_h,
+            k: d,
+            a_off: 0,
+            b_off: h * d_h,
+            c_off: 0,
+            weight,
+        }));
+        ops.push(PrimOp::Vec(scale_shift_op(k32, k8, m, d_h, qkv_shift)));
+        ops.push(PrimOp::Vec(vec_op(VecOpSpec {
+            kind: VecKind::Extend,
+            in1: k8,
+            out: k8c,
+            m,
+            n: d_h,
+            shift: 0,
+            in1_bits: 8,
+            out_bits: 8,
+        })));
+        ops.push(PrimOp::Vec(vec_op(VecOpSpec {
+            kind: VecKind::Transpose,
+            in1: k8c,
+            out: ktr,
+            m,
+            n: d_h,
+            shift: 0,
+            in1_bits: 8,
+            out_bits: 8,
+        })));
+        ops.push(PrimOp::Vec(vec_op(VecOpSpec {
+            kind: VecKind::ScaleShift,
+            in1: ktr,
+            out: ktr8,
+            m: d_h,
+            n: m,
+            shift: 0,
+            in1_bits: 8,
+            out_bits: 8,
+        })));
+
+        // V_h = X·Wv[:,h]
+        ops.push(PrimOp::MatMul(MatMul {
+            a: x,
+            b: wv,
+            c: v32,
+            m,
+            n: d_h,
+            k: d,
+            a_off: 0,
+            b_off: h * d_h,
+            c_off: 0,
+            weight,
+        }));
+        ops.push(PrimOp::Vec(scale_shift_op(v32, v8, m, d_h, qkv_shift)));
+
+        // S_h = Q8_h·K8_h^T  (m, m, k=d_h; B is the A->W re-pack of ktr8)
+        ops.push(PrimOp::MatMul(MatMul {
+            a: q8,
+            b: ktr8,
+            c: s,
+            m,
+            n: m,
+            k: d_h,
+            a_off: 0,
+            b_off: 0,
+            c_off: 0,
+            weight,
+        }));
+        // Softmax reads the Int32 S row directly (shift-invariant) and
+        // writes Int8 bytes to the A bank: P8 feeds O as the A operand.
+        ops.push(PrimOp::Vec(vec_op(VecOpSpec {
+            kind: VecKind::Softmax,
+            in1: s,
+            out: p8,
+            m,
+            n: m,
+            shift: smx_shift,
+            in1_bits: 32,
+            out_bits: 8,
+        })));
+
+        // O_h = P8_h·V8_h  (m, d_h, k=m; B is the A->W re-pack of v8)
+        ops.push(PrimOp::MatMul(MatMul {
+            a: p8,
+            b: v8,
+            c: o32,
+            m,
+            n: d_h,
+            k: m,
+            a_off: 0,
+            b_off: 0,
+            c_off: 0,
+            weight,
+        }));
+        ops.push(PrimOp::Vec(scale_shift_op(o32, o8, m, d_h, o_shift)));
+        o8_by_head.push(o8);
+    }
+
+    // Pass B: Y = sum_h O8_h·Wo[h]  (m, d, k=d_h), accumulated in one C
+    // tensor. Runs after every O8_h is staged off-chip by the scheduler,
+    // so the bank-wide Y never overlaps the per-head C traffic.
+    for (h, o8) in o8_by_head.iter().enumerate() {
+        ops.push(PrimOp::MatMul(MatMul {
+            a: *o8,
+            b: wo,
+            c: y,
+            m,
+            n: d,
+            k: d_h,
+            a_off: 0,
+            b_off: (h as u32) * d_h,
+            c_off: 0,
+            weight,
+        }));
+    }
+
+    // Final quantization of the accumulated Y (Int32 -> Int8 output).
+    let y8 = Tensor::intern(tensors, &format!("y8{li}"), m, d, 8, Domain::A8);
+    ops.push(PrimOp::Vec(scale_shift_op(y, y8, m, d, qkv_shift)));
+    Ok((y8, None))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn graph(layers: Vec<LayerSpec>) -> ModelGraph {
+        ModelGraph {
+            name: "t".into(),
+            seed: 7,
+            layers,
+        }
+    }
+
+    fn int8_mm(m: u32, n: u32, k: u32) -> LayerSpec {
+        LayerSpec::MatMul {
+            m,
+            n,
+            k,
+            weight: Precision::Int8,
+            act: Precision::Int8,
+        }
+    }
+
+    fn vec_kind(p: &Program, idx: usize) -> VecKind {
+        match &p.ops[idx] {
+            PrimOp::Vec(v) => v.kind,
+            _ => panic!("op {idx} is not a vec op"),
+        }
+    }
+
+    #[test]
+    fn matmul_lowering() {
+        let p = lower(&graph(vec![int8_mm(32, 16, 8)])).expect("lowers");
+        assert_eq!(p.ops.len(), 1);
+        assert_eq!(p.tensors.len(), 3); // x_in, w0, c0
+        match &p.ops[0] {
+            PrimOp::MatMul(mm) => {
+                assert_eq!((mm.m, mm.n, mm.k), (32, 16, 8));
+                assert_eq!(mm.weight, Precision::Int8);
+            }
+            _ => panic!("expected matmul"),
+        }
+        assert_eq!(p.input, 0);
+        assert_eq!(p.output, 2);
+    }
+
+    #[test]
+    fn two_matmul_inserts_quantization() {
+        let p = lower(&graph(vec![int8_mm(8, 8, 8), int8_mm(8, 8, 8)])).expect("lowers");
+        // mm, SS(quantize), mm
+        assert_eq!(p.ops.len(), 3);
+        match &p.ops[1] {
+            PrimOp::Vec(v) => {
+                assert_eq!(v.kind, VecKind::ScaleShift);
+                // shift_to_bits(8, 8): range 8*16129 = 129032 -> 18 bits -> 10
+                assert_eq!(v.shift, 10);
+            }
+            _ => panic!("expected scale_shift"),
+        }
+    }
+
+    #[test]
+    fn swiglu_lowering_no_int16_intermediate() {
+        let p = lower(&graph(vec![LayerSpec::SwiGLU {
+            m: 16,
+            n: 8,
+            weight: Precision::Int8,
+            act: Precision::Int8,
+        }]))
+        .expect("lowers");
+        // G32(mm), SS->g8, Extend->g16, SiLU(in-place), U32(mm), SS->u8,
+        // SwiGLU = 7 ops
+        assert_eq!(p.ops.len(), 7);
+        // The SiLU op is in place on the Int16-in-C gate region.
+        match &p.ops[3] {
+            PrimOp::Vec(v) => {
+                assert_eq!(v.kind, VecKind::Silu);
+                assert_eq!(v.in1, v.out, "SiLU is in place");
+                assert_eq!(v.in1_bits, 16, "gate enters SiLU as Int16-in-C");
+                let in1 = &p.tensors[v.in1 as usize];
+                assert_eq!(in1.bits, 16);
+                assert_eq!(in1.domain, Domain::C);
+            }
+            _ => panic!("expected silu at op 3"),
+        }
+        // SwiGLU: gate from C (g16), up + output from A (u8, in place).
+        match &p.ops[6] {
+            PrimOp::Vec(v) => {
+                assert_eq!(v.kind, VecKind::SwiGLU);
+                assert_eq!(v.in2, v.out, "SwiGLU overwrites its up operand");
+                assert_eq!(v.in2_bits, 8);
+                let in1 = &p.tensors[v.in1 as usize];
+                let in2 = &p.tensors[v.in2 as usize];
+                assert_eq!(in1.domain, Domain::C);
+                assert_eq!(in2.domain, Domain::A8);
+            }
+            _ => panic!("expected swiglu at op 6"),
+        }
+        // shift = shift_to_bits(16, 8): range 16*16129 = 258064 -> 19 bits -> 11
+        assert_eq!(fp::shift_to_bits(16, 8), 11);
+    }
+
+    #[test]
+    fn attention_lowering_shape() {
+        let p = lower(&graph(vec![LayerSpec::FusedAttention {
+            m: 8,
+            d: 8,
+            heads: 2,
+            weight: Precision::Int8,
+            act: Precision::Int8,
+        }]))
+        .expect("lowers");
+        // Per-head pass A: Q(mm,ss) K(mm,ss,ext,tr,ss) V(mm,ss) S(mm)
+        // SMX O(mm,ss) = 13 ops. Pass B: Y(mm) = 1 op per head.
+        // Total: 2*(13+1) + final SS = 29 ops.
+        assert_eq!(p.ops.len(), 29);
+        // Tensors: x_in + 4 weights + y + 13 per head + y8.
+        assert_eq!(p.tensors.len(), 1 + 4 + 1 + 2 * 13 + 1);
+        assert_eq!(p.output, p.tensors.len() as u32 - 1);
+        // Head 0 pass A = ops 0..12, head 1 pass A = ops 13..25, pass B
+        // (Y matmuls) = ops 26,27, final SS = op 28. The two Y matmuls
+        // share the y C tensor (id 5: after x_in=0 and the four weights).
+        for idx in [26, 27] {
+            let mm = match &p.ops[idx] {
+                PrimOp::MatMul(mm) => *mm,
+                _ => panic!("expected matmul at op {idx}"),
+            };
+            assert_eq!(mm.c, 5, "y tensor id");
+            assert_eq!(mm.n, 8);
+            assert_eq!(mm.k, 4);
+        }
+        // The final SS reads y and produces the A8 output.
+        let final_ss = match &p.ops[28] {
+            PrimOp::Vec(v) => *v,
+            _ => panic!("expected final scale_shift at op 28"),
+        };
+        assert_eq!(final_ss.in1, 5);
+        assert_eq!(final_ss.out, p.output);
+        // Softmax outputs land in the A bank domain.
+        let smx = p
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                PrimOp::Vec(v) if v.kind == VecKind::Softmax => Some(*v),
+                _ => None,
+            })
+            .expect("softmax present");
+        assert_eq!(p.tensors[smx.out as usize].domain, Domain::A8);
+    }
+
+    #[test]
+    fn rmsnorm_after_matmul_inserts_extend() {
+        let p = lower(&graph(vec![
+            int8_mm(8, 8, 8),
+            LayerSpec::RmsNorm { m: 8, n: 8 },
+        ]))
+        .expect("lowers");
+        // mm, SS(quantize), Extend, RmsNorm
+        assert_eq!(p.ops.len(), 4);
+        assert_eq!(vec_kind(&p, 2), VecKind::Extend);
+        match &p.ops[3] {
+            PrimOp::Vec(v) => {
+                assert_eq!(v.kind, VecKind::RmsNorm);
+                assert_eq!(v.in1, v.out, "RmsNorm is in place");
+            }
+            _ => panic!(),
+        }
+        assert_eq!(p.output, p.tensors.len() as u32 - 1);
+    }
+
+    #[test]
+    fn rmsnorm_on_input_extends_directly() {
+        let p = lower(&graph(vec![LayerSpec::RmsNorm { m: 8, n: 8 }])).expect("lowers");
+        // Extend(input -> C), RmsNorm(in place)
+        assert_eq!(p.ops.len(), 2);
+        assert_eq!(vec_kind(&p, 0), VecKind::Extend);
+        match &p.ops[0] {
+            PrimOp::Vec(v) => assert_eq!(v.in1, 0, "input is the Extend source"),
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn softmax_after_matmul_no_pre_scale() {
+        let p = lower(&graph(vec![
+            int8_mm(8, 8, 8),
+            LayerSpec::Softmax { m: 8, n: 8 },
+        ]))
+        .expect("lowers");
+        // mm, SS(quantize)? — no: Softmax reads the Int32 C row directly,
+        // so the layer lowers to mm, Softmax (C->A).
+        assert_eq!(p.ops.len(), 2);
+        match &p.ops[1] {
+            PrimOp::Vec(v) => {
+                assert_eq!(v.kind, VecKind::Softmax);
+                assert_eq!(v.in1, 2, "reads the matmul's C tensor");
+                assert_eq!(v.shift, 14);
+                assert_eq!(p.tensors[v.out as usize].domain, Domain::A8);
+            }
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn matmul_after_softmax_quantizes_from_c8() {
+        // Softmax output (A8) feeding a matmul passes through ensure_a8
+        // unchanged (no redundant movement).
+        let p = lower(&graph(vec![
+            int8_mm(8, 8, 8),
+            LayerSpec::Softmax { m: 8, n: 8 },
+            int8_mm(8, 8, 8),
+        ]))
+        .expect("lowers");
+        // mm, SMX, mm
+        assert_eq!(p.ops.len(), 3);
+        match &p.ops[2] {
+            PrimOp::MatMul(mm) => {
+                assert_eq!(mm.a, p.tensors[3].id, "A operand is the softmax A8 output");
+                assert_eq!(p.tensors[mm.a as usize].domain, Domain::A8);
+            }
+            _ => panic!(),
+        }
+    }
+}

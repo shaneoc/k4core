@@ -1,0 +1,14 @@
+[package]
+name = "k4core-arch"
+description = "NPU microarchitecture: emits the full hardware DAG (PE array, banks, DMA, vector pipe, uop sequencer, self-test/harvest) into a single k4core-hdl Context"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+k4core-ir = { path = "../k4core-ir" }
+k4core-hdl = { path = "../k4core-hdl" }
+anyhow.workspace = true
+
+[lints]
+workspace = true

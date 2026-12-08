@@ -1,6 +1,6 @@
-# k4npu Architecture
+# k4core Architecture
 
-k4npu is a workload-and-PDK-driven AI-accelerator ASIC generator and
+k4core is a workload-and-PDK-driven AI-accelerator ASIC generator and
 cycle-accurate simulator. Inputs:
 
 1. **Model Topology Graph** — `model.toml` (JSON-compatible IR): layers
@@ -19,17 +19,17 @@ microcode schedule, and end-to-end bit-exact + cycle-accurate verification.
 ## 1. Workspace layout
 
 ```
-k4npu/
+k4core/
 ├── Cargo.toml                  # virtual workspace (resolver = "2")
 ├── AGENTS.md                   # build/test/clippy/verilator commands
 ├── docs/architecture.md        # this file
 ├── crates/
-│   ├── k4npu-ir/               # IR types + fixed-point spec + microcode encoding
-│   ├── k4npu-hdl/              # "kaze"-style hardware DAG + emit_sv + CycleSim
-│   ├── k4npu-arch/             # builds the concrete NPU DAG from HwConfig
-│   ├── k4npu-compiler/         # lowering, tiler, microcode scheduler, golden model
-│   ├── k4npu-dse/              # roofline + area-budget DSE, JSON/MD reports
-│   └── k4npu-cli/              # `k4npu` binary (dse / gen / sim)
+│   ├── k4core-ir/               # IR types + fixed-point spec + microcode encoding
+│   ├── k4core-hdl/              # "kaze"-style hardware DAG + emit_sv + CycleSim
+│   ├── k4core-arch/             # builds the concrete NPU DAG from HwConfig
+│   ├── k4core-compiler/         # lowering, tiler, microcode scheduler, golden model
+│   ├── k4core-dse/              # roofline + area-budget DSE, JSON/MD reports
+│   └── k4core-cli/              # `k4core` binary (dse / gen / sim)
 └── examples/
     ├── tech_sky130_small.toml      # 4.0 mm² budget
     ├── tech_asap7_edge.toml        # 16.0 mm² budget
@@ -40,27 +40,27 @@ k4npu/
 Dependency order (strict):
 
 ```
-k4npu-ir  <-  k4npu-hdl  <-  k4npu-arch  <-  k4npu-cli
+k4core-ir  <-  k4core-hdl  <-  k4core-arch  <-  k4core-cli
    ^                                 ^
    |                                 |
-   +---- k4npu-compiler ----+        +---- k4npu-dse ----+
+   +---- k4core-compiler ----+        +---- k4core-dse ----+
 ```
 
-- `k4npu-ir` is dependency-free (serde only). It owns the *shared semantics*:
+- `k4core-ir` is dependency-free (serde only). It owns the *shared semantics*:
   model/tech/config types, the fixed-point spec (`fp`), the microcode word
   encoding (`microcode`), and the seeded RNG (`rng`).
-- `k4npu-hdl` is generic (no k4npu deps): a small hardware-DAG kernel with two
+- `k4core-hdl` is generic (no k4core deps): a small hardware-DAG kernel with two
   backends — SystemVerilog emission and a cycle-accurate Rust simulator.
-- `k4npu-arch` instantiates the NPU microarchitecture into a `k4npu-hdl` DAG from
+- `k4core-arch` instantiates the NPU microarchitecture into a `k4core-hdl` DAG from
   an `HwConfig`.
-- `k4npu-compiler` lowers `ModelGraph` -> `Program` (typed primitive ops), tiles
+- `k4core-compiler` lowers `ModelGraph` -> `Program` (typed primitive ops), tiles
   it to `HwConfig`, schedules `MicroOp`s, and hosts the golden reference.
-- `k4npu-dse` sweeps configurations against the `TechSpec` budget.
-- `k4npu-cli` wires it together.
+- `k4core-dse` sweeps configurations against the `TechSpec` budget.
+- `k4core-cli` wires it together.
 
 ---
 
-## 2. `k4npu-ir` — shared semantics
+## 2. `k4core-ir` — shared semantics
 
 ### 2.1 Types (serde, TOML + JSON)
 
@@ -234,7 +234,7 @@ SwiGLU reads the `src` C bank (silued gate, Int16-in-C domain) and the
 Extend reads the `src` bank (Int8 domain) and writes the `dst` C bank
 (sign-extended words).
 
-The compiler emits uops; `k4npu-arch`'s uop sequencer consumes the same words.
+The compiler emits uops; `k4core-arch`'s uop sequencer consumes the same words.
 
 ### 2.4 RNG — `ir::rng`
 
@@ -246,7 +246,7 @@ The golden and the CLI both draw weights/inputs from this — never invent data.
 
 ---
 
-## 3. `k4npu-hdl` — hardware DAG kernel
+## 3. `k4core-hdl` — hardware DAG kernel
 
 ### 3.1 IR
 
@@ -326,7 +326,7 @@ One `.sv` file per module, written to an output dir (or string). Conventions:
 - `Reg`: `always_ff @(posedge clk or negedge rst_n) begin if (!rst_n) q <= RST;
   else if (EN) q <= D; end`.
 - `Sram1Rw` / `StreamFifo` emit as *behavioral* parameterized modules
-  (`k4npu_sram_1rw`, `k4npu_stream_fifo`) with MBIST hooks and reset, as
+  (`k4core_sram_1rw`, `k4core_stream_fifo`) with MBIST hooks and reset, as
   specified in 3.1.
 - `Instance`: plain instantiation with named connections; connection widths are
   checked at build time.
@@ -364,10 +364,10 @@ allocation on the hot path.
 
 ---
 
-## 4. `k4npu-arch` — the NPU
+## 4. `k4core-arch` — the NPU
 
 Built by `build_npu(ctx, &HwConfig, uop_count)` into a single `Context` whose
-top module is `npu_top`. All of it is plain `k4npu-hdl` DAG.
+top module is `npu_top`. All of it is plain `k4core-hdl` DAG.
 
 ### 4.1 Dataflow (wire-systolic, K-streaming, double-buffered)
 
@@ -603,7 +603,7 @@ sram_accesses, macs }` for utilization/TOPS/W reporting.
 
 ---
 
-## 5. `k4npu-compiler`
+## 5. `k4core-compiler`
 
 ### 5.1 Lowering — `ModelGraph -> Program`
 
@@ -728,7 +728,7 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
   C-domain via the bank-wide C-store. Then `HALT` (sticky).
 
 Output: `Schedule { uops: Vec<MicroOp>, plan: TensorPlan, est_cycles: u64 }`.
-`est_cycles` is a documented *estimate* for reporting (`k4npu sim` prints it
+`est_cycles` is a documented *estimate* for reporting (`k4core sim` prints it
 next to the DSE prediction and the measured run; the DSE itself uses its own
 per-layer roofline, doc §6 — it must not depend on this crate): per
 uop, the 2-cycle FETCH+WAIT plus the busy cycles — compute
@@ -751,7 +751,7 @@ the plan's offsets for the simulator.
 
 ---
 
-## 6. `k4npu-dse`
+## 6. `k4core-dse`
 
 Candidate sweep: `pe_rows, pe_cols ∈ {2,4,8,16,32,64}` (rows ≤ cols allowed),
 `{weight,act,acc}_sram_kb ∈ {16,32,64,128,256,512}`, `dma_bus_bits ∈
@@ -809,15 +809,15 @@ dma_bytes*offchip_byte_energy_pj`; TOPS/W = TOPS / (energy / (total_cycles/freq)
 
 ---
 
-## 7. `k4npu-cli`
+## 7. `k4core-cli`
 
 ```
-k4npu dse --model <model.toml> --tech <tech.toml> --out <hw_config.toml>
+k4core dse --model <model.toml> --tech <tech.toml> --out <hw_config.toml>
               [--model-name NAME]
     # writes hw_config.toml + <out>.report.json + <out>.report.md
-k4npu gen --config <hw_config.toml> --out-dir <build_rtl/>
+k4core gen --config <hw_config.toml> --out-dir <build_rtl/>
     # DSE-free: builds the NPU DAG, emits *.sv + arch_summary.md
-k4npu sim --model <model.toml> --tech <tech.toml> [--model-name NAME]
+k4core sim --model <model.toml> --tech <tech.toml> [--model-name NAME]
               [--config <hw_config.toml>]
     # dse -> arch build -> compile -> golden -> CycleSim -> bit-exact verify
     # (--config pins a chosen config instead of the DSE selection — e.g. a
@@ -836,7 +836,7 @@ first diverging offset.
 ## 8. RTL conventions
 
 - One module per `.sv` file, named as in the DAG (`npu_top`, `pe_int8`,
-  `k4npu_sram_1rw`, ...). Snake_case; registers end in `_q`, next-value
+  `k4core_sram_1rw`, ...). Snake_case; registers end in `_q`, next-value
   combinational in `_nxt`.
 - Single clock `clk`; async active-low reset `rst_n` on all flops (the
   builder's `Reg` convention).
@@ -853,14 +853,14 @@ first diverging offset.
 - Staggered wake-up: per-row enable = `st_stream & (c >= i)` (the stream counter
   `c` reaches row `i` once its first A token has entered), emitted with a
   comment.
-- Every file header: `// AUTO-GENERATED by k4npu <ver> — do not edit.`
+- Every file header: `// AUTO-GENERATED by k4core <ver> — do not edit.`
 
 ## 9. Test strategy
 
-1. **`k4npu-ir`**: serde round-trips (TOML + JSON), `fp` LUT/isqrt/recip
+1. **`k4core-ir`**: serde round-trips (TOML + JSON), `fp` LUT/isqrt/recip
    properties (isqrt² ≤ n < (isqrt+1)²), microcode word round-trip, RNG
    determinism.
-2. **`k4npu-hdl`**: `CycleSim` vs hand-computed golden on a small DAG;
+2. **`k4core-hdl`**: `CycleSim` vs hand-computed golden on a small DAG;
    `StreamFifo` backpressure (throttled `out_ready`, random `in_valid` — no
    loss/duplication); `Reg` reset behavior; SV structural assertions
    (module/always_ff/assign presence, balanced begin/end, FIFO/SRAM/MBIST
@@ -868,15 +868,15 @@ first diverging offset.
    - `--lint-only -Wall --sv` over emitted files;
    - `--cc --exe --build` co-sim of a `StreamFifo` top and a 2×2 PE-array
      tile: identical output traces to `CycleSim` for a shared stimulus.
-3. **`k4npu-arch`**: build for a small `HwConfig`, tick smoke, harness
+3. **`k4core-arch`**: build for a small `HwConfig`, tick smoke, harness
    DMA round-trip (load/store a pattern through ext memory).
-4. **`k4npu-compiler`**: tiler bounds (tiles fit SRAMs), schedule legality
+4. **`k4core-compiler`**: tiler bounds (tiles fit SRAMs), schedule legality
    (uop word round-trip, bank conflicts), golden self-consistency (matmul vs
    naive nested loops).
-5. **`k4npu-dse`**: hand-computed roofline for a tiny model/tech (assert exact
+5. **`k4core-dse`**: hand-computed roofline for a tiny model/tech (assert exact
    cycle count of the selected candidate); area enforcement (impossible budget
    -> `Err`; tight budget -> selected area ≤ budget); determinism.
-6. **`k4npu-cli` e2e**: Int8 and Ternary transformer-block matmul + fused
+6. **`k4core-cli` e2e**: Int8 and Ternary transformer-block matmul + fused
    vector post verified bit-exact vs golden; **defective-column harvest**
    (inject a faulted PE column -> SELF_TEST flags it -> HARVEST remaps ->
    matmul still bit-exact); verilator lint over the full emitted NPU RTL.
