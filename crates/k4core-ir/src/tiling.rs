@@ -4,13 +4,15 @@
 //!
 //! Bank geometry (doc §4.1/§4.2) drives the fit rules:
 //! - the A bank has `pe_rows` slices, one per *k element* of a region (the
-//!   tile reads the A region at bank address (0,0)), so a matmul's `k`
-//!   cannot exceed `pe_rows` (and the slice depths);
-//! - the C bank has `pe_cols` slices and the DMA C store is **bank-wide**
-//!   (a full `pe_cols`-word row per offchip slot), so a matmul's output
-//!   width `n` cannot exceed `pe_cols` — there is no n-tile staging;
-//! - the A store is likewise bank-wide (full `pe_rows`-byte row per slot),
-//!   so an A-stored row is re-loadable only when the slot fits the
+//!   tile reads the A region at bank address (0,0)), so a matmul's k-tile
+//!   depth `k_t` cannot exceed `pe_rows` (and the A/W slice depths) — a
+//!   deeper `k` is split into k-tiles that accumulate in the C bank;
+//! - the C bank has `pe_cols` slices and the vector pipe reads a `pe_cols`
+//!   word row, so a matmul's n-tile width `n_t` cannot exceed `pe_cols` —
+//!   a wider `n` is split into n-tiles whose C strips are stored with the
+//!   strided DMA (doc §4.2);
+//! - the A store is likewise width-limited (a full `pe_rows`-byte row per
+//!   slot), so an A-stored row is re-loadable only when the slot fits the
 //!   destination bank's slice count (A load: `pe_rows`, W load:
 //!   `phys_cols`).
 
@@ -20,23 +22,30 @@ use crate::fp::shift_to_bits;
 use crate::microcode::VecKind;
 use crate::HwConfig;
 
-/// Tiling of one matmul (doc §5.2). `n_t = n` and `k_t = k` (fit-checked;
-/// neither dimension is tiled — see the module docs); only `m` is tiled.
+/// Tiling of one matmul (doc §5.2). All three dimensions are tiled:
+/// `m_t ≤ min(pe_rows, a_depth, c_depth)`, `n_t ≤ pe_cols`,
+/// `k_t ≤ min(pe_rows, a_depth, w_depth)`; the tile `(m_t×n_t×k_t)` fits one
+/// bank pair and the C bank accumulates over the k-tiles for each
+/// `(m_tile, n_tile)` before the strip is quantized and stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MatMulTiles {
     /// Rows per m-tile.
     pub m_t: u32,
     /// Number of m-tiles (exact last tile, no padding).
     pub m_tiles: u32,
-    /// Full output width (the tile's n dimension).
+    /// Cols per n-tile (≤ pe_cols).
     pub n_t: u32,
-    /// Full reduction depth (the tile's k dimension).
+    /// Number of n-tiles (exact last tile, no padding).
+    pub n_tiles: u32,
+    /// Reduction depth per k-tile (≤ min(pe_rows, slice depths)).
     pub k_t: u32,
+    /// Number of k-tiles (exact last tile, no padding).
+    pub k_tiles: u32,
 }
 
 impl MatMulTiles {
-    /// Array cycles for one tile: the stream sweeps the full physical width
-    /// (doc §4.1): `k_t + 2*m_t + pcols - 1`.
+    /// Array cycles for one `(m_t×n_t×k_t)` tile: the stream sweeps the full
+    /// physical width (doc §4.1): `k_t + 2*m_t + pcols - 1`.
     pub fn tile_cycles(&self, cfg: &HwConfig) -> u64 {
         let pcols = cfg.phys_cols();
         u64::from(self.k_t) + 2 * u64::from(self.m_t) + u64::from(pcols) - 1
@@ -45,36 +54,26 @@ impl MatMulTiles {
 
 /// Tile fit + tiling for `C(m×n) = A(m×k)·B(k×n)`.
 pub fn matmul_tiles(m: u32, n: u32, k: u32, cfg: &HwConfig) -> Result<MatMulTiles> {
-    if n > cfg.pe_cols {
-        bail!(
-            "matmul output n={n} exceeds pe_cols={} — the C store is bank-wide \
-             (pe_cols words per offchip row), so the output width cannot be tiled",
-            cfg.pe_cols
-        );
+    let m_t = (m.min(cfg.pe_rows))
+        .min(cfg.a_slice_depth())
+        .min(cfg.c_slice_depth());
+    if m_t == 0 {
+        bail!("matmul m={m}: no tile depth available (pe_rows/slice depths are 0)");
     }
-    if k > cfg.pe_rows {
-        bail!(
-            "matmul k={k} exceeds pe_rows={} — the A bank has one slice per k \
-             element and the tile reads the A region at bank address (0,0)",
-            cfg.pe_rows
-        );
+    let n_t = n.min(cfg.pe_cols);
+    if n_t == 0 {
+        bail!("matmul n={n}: no tile width available (pe_cols is 0)");
     }
-    if k > cfg.a_slice_depth() {
-        bail!(
-            "matmul k={k} exceeds the A slice depth {}",
-            cfg.a_slice_depth()
-        );
-    }
-    if k > cfg.w_slice_depth() {
-        bail!(
-            "matmul k={k} exceeds the W slice depth {}",
-            cfg.w_slice_depth()
-        );
+    let k_t = (k.min(cfg.pe_rows))
+        .min(cfg.a_slice_depth())
+        .min(cfg.w_slice_depth());
+    if k_t == 0 {
+        bail!("matmul k={k}: no tile depth available (pe_rows/slice depths are 0)");
     }
     // The quantizing ScaleShift after this matmul shifts the Int32 C region
-    // by `shift_to_bits(k, 8)`; the uop `shift` field is 5 bits (0..=31).
-    // `shift_to_bits` clamps to 31, so with the 5-bit field the shift is no
-    // longer the binding constraint on k (that is now the geometry above);
+    // by `shift_to_bits(k, 8)` over the *full* reduction depth `k` (the
+    // k-tiles accumulate in the C bank); the uop `shift` field is 5 bits
+    // (0..=31) and `shift_to_bits` clamps to 31, so the shift always fits —
     // the guard remains as a net in case the clamp is ever raised.
     let ss_shift = shift_to_bits(k, 8);
     if ss_shift > 31 {
@@ -83,17 +82,13 @@ pub fn matmul_tiles(m: u32, n: u32, k: u32, cfg: &HwConfig) -> Result<MatMulTile
               which does not fit the 5-bit uop shift field"
         );
     }
-    let m_t = (m.min(cfg.pe_rows))
-        .min(cfg.a_slice_depth())
-        .min(cfg.c_slice_depth());
-    if m_t == 0 {
-        bail!("matmul m={m}: no tile depth available (pe_rows/slice depths are 0)");
-    }
     Ok(MatMulTiles {
         m_t,
         m_tiles: m.div_ceil(m_t),
-        n_t: n,
-        k_t: k,
+        n_t,
+        n_tiles: n.div_ceil(n_t),
+        k_t,
+        k_tiles: k.div_ceil(k_t),
     })
 }
 
@@ -224,25 +219,31 @@ pub fn vec_fit(kind: VecKind, m: u32, n: u32, cfg: &HwConfig) -> Result<()> {
 /// Tile fit for `FusedAttention{m, d, heads}` (doc §5.1/§5.2).
 ///
 /// The per-head lowering (weight-sliced projections) produces matmuls
-/// (m, d_h, k=d), (m, m, k=d_h) [S], (m, d_h, k=m) [O] and the accumulated
-/// (m, d, k=d_h) [Y], plus the K^T A→W re-pack (A region d_h×m, stored in
-/// the A-store slot and W-loaded).
+/// (m, d_h, k=d) [QKV], (m, m, k=d_h) [S], (m, d_h, k=m) [O] and the
+/// accumulated (m, d, k=d_h) [Y], plus the K^T/V/O8 A→W re-packs.
+///
+/// The k dimensions (QKV's k=d, O's k=m) now k-tile in the C bank (bounded
+/// only by the shared slice depths, checked by [`matmul_tiles`]). What
+/// still bounds the array geometry: the *live* C intermediates (Q/K/V32,
+/// S, O32, Y) cannot be m/n-tiled (there is no C load), and the quantized
+/// q8/k8/v8/o8/p8/ktr8 regions A-store with one A slice per column.
 pub fn attention_fit(m: u32, d: u32, heads: u32, cfg: &HwConfig) -> Result<()> {
     if d % heads != 0 {
         bail!("FusedAttention: d={d} must be divisible by heads={heads}");
     }
     let d_h = d / heads;
-    if d > cfg.pe_rows {
+    if m > cfg.pe_rows {
         bail!(
-            "FusedAttention: d={d} exceeds pe_rows={} — the QKV projections \
-             reduce over k=d (one A slice per k element)",
+            "FusedAttention: m={m} exceeds pe_rows={} — the P8 (m×m) and K^T8 \
+             (d_h×m) regions A-store `m` columns (one A slice per column)",
             cfg.pe_rows
         );
     }
-    if m > cfg.pe_rows {
+    if m > cfg.a_slice_depth() || m > cfg.c_slice_depth() {
         bail!(
-            "FusedAttention: m={m} exceeds pe_rows={} — O = P·V reduces over k=m",
-            cfg.pe_rows
+            "FusedAttention: m={m} exceeds an A/C slice depth — the q8/p8/o8 \
+             (m×d_h) A-stores and the S/QKV live C regions (m rows) must fit \
+             one m-tile (there is no C load)",
         );
     }
     if m > cfg.pe_cols {
@@ -273,28 +274,10 @@ pub fn attention_fit(m: u32, d: u32, heads: u32, cfg: &HwConfig) -> Result<()> {
             cfg.pe_rows
         );
     }
-    let slot = a_slot_bytes(cfg);
-    if slot > cfg.pe_rows || slot > cfg.phys_cols() {
+    if d_h > cfg.a_slice_depth() || d_h > cfg.c_slice_depth() {
         bail!(
-            "FusedAttention: the A→W re-pack (K^T, V and the pass-B O8 \
-             re-load) needs the A-store slot ({slot} bytes) to fit both the \
-             A bank ({} slices) and the W bank ({} physical columns)",
-            cfg.pe_rows,
-            cfg.phys_cols()
-        );
-    }
-    if m > cfg.w_slice_depth() {
-        bail!(
-            "FusedAttention: m={m} exceeds the W slice depth {} — the V8 \
-             A→W re-pack W-loads `m` rows",
-            cfg.w_slice_depth()
-        );
-    }
-    if d > cfg.w_slice_depth() {
-        bail!(
-            "FusedAttention: d={d} exceeds the W slice depth {} — the QKV \
-             per-head weight blocks W-load `d` rows",
-            cfg.w_slice_depth()
+            "FusedAttention: d_h={d_h} exceeds an A/C slice depth — the K^T8 \
+             region (d_h rows) is A-stored and the transposed ktr read",
         );
     }
     Ok(())
@@ -324,18 +307,34 @@ mod tests {
     }
 
     #[test]
-    fn matmul_tiling_fits_and_rejects() {
-        let c = cfg();
+    fn matmul_tiling_3d() {
+        let c = cfg(); // rows=8, cols=8 (pcols=9), a_depth=4096, w_depth=3640, c_depth=512
+                       // Only m spills: m=16 -> two m-tiles of 8; n and k fit one tile.
         let t = matmul_tiles(16, 8, 8, &c).expect("fits");
         assert_eq!(t.m_t, 8);
         assert_eq!(t.m_tiles, 2);
         assert_eq!(t.n_t, 8);
+        assert_eq!(t.n_tiles, 1);
         assert_eq!(t.k_t, 8);
+        assert_eq!(t.k_tiles, 1);
         // tile = k_t + 2*m_t + pcols - 1 = 8 + 16 + 9 - 1 = 32
         assert_eq!(t.tile_cycles(&c), 32);
 
-        assert!(matmul_tiles(8, 9, 8, &c).is_err(), "n > pe_cols");
-        assert!(matmul_tiles(8, 8, 9, &c).is_err(), "k > pe_rows");
+        // n > pe_cols now n-tiles (was a hard reject): n=9 -> n_t=8, n_tiles=2.
+        let t = matmul_tiles(8, 9, 8, &c).expect("n-tiles");
+        assert_eq!(t.n_t, 8);
+        assert_eq!(t.n_tiles, 2);
+
+        // k > pe_rows now k-tiles (was a hard reject): k=9 -> k_t=8, k_tiles=2.
+        let t = matmul_tiles(8, 8, 9, &c).expect("k-tiles");
+        assert_eq!(t.k_t, 8);
+        assert_eq!(t.k_tiles, 2);
+
+        // All three spill at once (m=20, n=20, k=20 on an 8x8 array).
+        let t = matmul_tiles(20, 20, 20, &c).expect("3d");
+        assert_eq!((t.m_t, t.m_tiles), (8, 3));
+        assert_eq!((t.n_t, t.n_tiles), (8, 3));
+        assert_eq!((t.k_t, t.k_tiles), (8, 3));
     }
 
     #[test]
@@ -407,13 +406,25 @@ mod tests {
 
     #[test]
     fn attention_fit_rules() {
-        // rows=8, cols=8, bus=64: m <= 8, d <= 8, slot 8 <= pcols 9.
+        // rows=8, cols=8, bus=64: m <= 8, d <= 8 (all live-C and A-store
+        // widths fit; the bus no longer constrains the re-pack).
         let mut c = cfg();
         c.dma_bus_bits = 64;
         assert!(attention_fit(8, 8, 2, &c).is_ok());
-        assert!(attention_fit(8, 16, 2, &c).is_err(), "d=16 > pe_rows=8");
+        // d=16 > pe_cols=8: Y is a live m×d C region (not n-tileable).
+        assert!(attention_fit(8, 16, 2, &c).is_err(), "d=16 > pe_cols=8");
+        // m=16 > pe_rows=8: the P8/K^T8 A-store needs m columns of A slices.
         assert!(attention_fit(16, 8, 2, &c).is_err(), "m=16 > pe_rows=8");
-        // bus=128: slot 16 > pcols 9.
-        assert!(attention_fit(8, 8, 2, &cfg()).is_err(), "slot > pcols");
+        // k-tileable: with pe_cols=16 the same d=16 now k-tiles the QKV
+        // projections (previously a hard reject at d > pe_rows).
+        let mut w = c;
+        w.pe_cols = 16;
+        assert!(
+            attention_fit(8, 16, 2, &w).is_ok(),
+            "d=16 k-tiles on 16 cols"
+        );
+        // d_h=16 > pe_rows=8: the q8/k8/v8 A-store widths.
+        w.pe_cols = 32;
+        assert!(attention_fit(8, 16, 1, &w).is_err(), "d_h=16 > pe_rows=8");
     }
 }

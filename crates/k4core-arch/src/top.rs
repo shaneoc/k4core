@@ -95,6 +95,7 @@ pub fn build_npu(ctx: &mut Context, cfg: &HwConfig, uop_count: u32) -> Result<()
         ("dma_ext", placeholder(&mut b, &mut ph, 32)?),
         ("dma_rows", placeholder(&mut b, &mut ph, 16)?),
         ("dma_cols", placeholder(&mut b, &mut ph, 16)?),
+        ("dma_stride", placeholder(&mut b, &mut ph, 16)?),
         ("colinv", placeholder(&mut b, &mut ph, pcols * cbw)?),
         ("mb_en_a", placeholder(&mut b, &mut ph, 2 * rows)?),
         ("mb_en_w", placeholder(&mut b, &mut ph, 2 * pcols)?),
@@ -200,6 +201,7 @@ pub fn build_npu(ctx: &mut Context, cfg: &HwConfig, uop_count: u32) -> Result<()
         "dma_ext",
         "dma_rows",
         "dma_cols",
+        "dma_stride",
     ] {
         b.reconnect("core", p, iseq.out(p)?)?;
     }

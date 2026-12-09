@@ -35,10 +35,10 @@ use anyhow::{anyhow, bail, ensure, Result};
 use k4core_ir::microcode::{
     MicroOp, UopKind, VecKind, BANK_A0, BANK_A1, BANK_C0, BANK_C1, BANK_W0, BANK_W1,
 };
-use k4core_ir::tiling::{a_slot_bytes, c_slot_bytes, matmul_tiles, vec_fit};
+use k4core_ir::tiling::{matmul_tiles, vec_fit};
 use k4core_ir::HwConfig;
 
-use crate::plan::{Region, RegionLayout, TensorPlan};
+use crate::plan::{RegionLayout, TensorPlan};
 use crate::program::{Domain, MatMul, PrimOp, Program, VecOp};
 
 /// A scheduled program: the uop list + a model-estimate cycle count.
@@ -144,8 +144,8 @@ impl Schedule {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tenant {
     /// An A8 tensor region in an A bank. `full` = the whole region
-    /// (rows 0..m-1) is resident; false = one m-tile (rows 0..t-1) of a
-    /// multi-tile A-load.
+    /// (rows 0..m-1) is resident; false = one sub-tile at bank (0,0) of a
+    /// multi-tile load.
     A { t: u32, full: bool },
     /// A C tensor region in a C bank (always the whole region: a live C
     /// region is single-tile by construction).
@@ -153,6 +153,16 @@ enum Tenant {
     /// A W block in a W bank: `t` a W tensor (or an A8 tensor for the
     /// A->W re-pack), `off` the head-block offset (W tensors only).
     W { t: u32, off: u32 },
+}
+
+/// A rectangular sub-tile of an off-chip region: rows `row..row+rows` ×
+/// cols `col..col+cols` (exact last tile, no padding).
+#[derive(Debug, Clone, Copy)]
+struct SubTile {
+    row: u32,
+    rows: u32,
+    col: u32,
+    cols: u32,
 }
 
 struct Ctx<'a> {
@@ -317,17 +327,27 @@ impl<'a> Ctx<'a> {
         Ok(())
     }
 
-    /// Emit an A-store of tensor `t`'s region from `bank`.
+    /// Emit an A-store of tensor `t`'s region from `bank`. The store is
+    /// width-limited to `region.cols` bytes per row (zero padding to the
+    /// beat) with the region's beat-padded row pitch.
     fn a_store(&mut self, t: u32, bank: u8) -> Result<()> {
         let region = self
             .plan
             .region(t)
             .ok_or_else(|| anyhow!("tensor {t} has no off-chip region for A-store"))?;
+        ensure!(
+            region.cols <= self.cfg.pe_rows,
+            "tensor {t}: A-store row width {} exceeds pe_rows={} (one A slice \
+             per column) — the A-store cannot write more than a bank row",
+            region.cols,
+            self.cfg.pe_rows
+        );
         self.uops.push(MicroOp::dma_store_shape(
             bank,
             region.ext_addr,
             region.rows as u16,
             region.cols as u16,
+            region.stride as u16,
         ));
         self.ext_written[t as usize] = true;
         Ok(())
@@ -354,28 +374,27 @@ impl<'a> Ctx<'a> {
         Ok(())
     }
 
-    /// The A-load `cols` for a region (bytes per off-chip row).
-    fn a_load_cols(&self, region: &Region) -> Result<u32> {
-        match region.layout {
-            RegionLayout::ASlot => Ok(a_slot_bytes(self.cfg)),
-            RegionLayout::Dense => Ok(region.stride),
-            _ => bail!("region of tensor {} is not A-loadable", region.tensor),
-        }
-    }
-
     /// Load the full region of A8 tensor `t` into `bank` (region must be
-    /// staged by the caller).
+    /// staged by the caller). The load reads the region's full row width
+    /// (data + slot padding): the extra padding bytes land in bank slices
+    /// the consumer never reads (its k/width is the data width, and A/W
+    /// writes beyond the slice count are dropped).
     fn a_load_full(&mut self, t: u32, bank: u8, rows: u32) -> Result<()> {
         let region = self
             .plan
             .region(t)
             .ok_or_else(|| anyhow!("A tensor {t} has no off-chip region"))?;
-        let cols = self.a_load_cols(region)?;
+        ensure!(
+            matches!(region.layout, RegionLayout::ASlot | RegionLayout::Dense),
+            "A tensor {t}: region of tensor {} is not A-loadable",
+            region.tensor
+        );
         self.uops.push(MicroOp::dma_load_shape(
             bank,
             region.ext_addr,
             rows as u16,
-            cols as u16,
+            region.stride as u16,
+            region.stride as u16,
         ));
         Ok(())
     }
@@ -427,16 +446,27 @@ impl<'a> Ctx<'a> {
     /// its pair; otherwise the pair where the A operand is already resident
     /// (no A-load, no staging of a possibly-dead region); else pair 0,
     /// else pair 1. Returns (A bank, W bank, C bank).
-    fn choose_pair(&self, c: u32, i: usize, a: u32, m: u32, m_t: u32) -> Result<(u8, u8, u8)> {
+    fn choose_pair(
+        &self,
+        c: u32,
+        i: usize,
+        a: u32,
+        m: u32,
+        m_t: u32,
+        k_tiles: u32,
+    ) -> Result<(u8, u8, u8)> {
         let pair_of = |b: u8| match b {
             BANK_C1 => (BANK_A1, BANK_W1, BANK_C1),
             _ => (BANK_A0, BANK_W0, BANK_C0),
         };
         let occupied =
             |b: u8| matches!(self.banks[b as usize], Some(Tenant::C { t }) if self.alive(t, i));
+        // A direct-use resident A region must be a single m-tile AND a
+        // single k-tile: the tile reads the A bank at (0,0) slices 0..k_t-1.
         let direct_in = |ab: u8| {
             matches!(self.banks[ab as usize], Some(Tenant::A { t, full: true }) if t == a)
                 && m <= m_t
+                && k_tiles == 1
         };
         if let Some(b) = self.bank_of_c(c) {
             if self.alive(c, i) {
@@ -480,63 +510,43 @@ impl<'a> Ctx<'a> {
             "op {i}: the tile reads/writes bank address (0,0); nonzero a_off/c_off are not expressible"
         );
         let t = matmul_tiles(mm.m, mm.n, mm.k, self.cfg)?;
-        if self.alive(mm.c, i) && mm.m > t.m_t {
+        // A live C intermediate must stay a single m/n tile in its bank (there
+        // is no C load to re-stage a tiled one); k may still be tiled — the
+        // k-tiles accumulate in the C bank for the whole (m, n) strip.
+        if self.alive(mm.c, i) && (mm.m > t.m_t || mm.n > t.n_t) {
             bail!(
-                "op {i}: matmul output `{}` is live and m={} exceeds the single-tile \
-                 depth {} — a live C region cannot be tiled (there is no C load)",
+                "op {i}: matmul output `{}` is live and (m={}, n={}) exceeds the single \
+                 m/n tile ({}x{}) — a live C region cannot be m/n-tiled (there is no C load)",
                 p.tensor(mm.c)?.name,
                 mm.m,
-                t.m_t
+                mm.n,
+                t.m_t,
+                t.n_t
             );
         }
-        let (a_bank, w_bank, c_bank) = self.choose_pair(mm.c, i, mm.a, mm.m, t.m_t)?;
+        let (a_bank, w_bank, c_bank) = self.choose_pair(mm.c, i, mm.a, mm.m, t.m_t, t.k_tiles)?;
 
-        // ---- A operand: direct use or per-tile A-load ----
-        let a_direct = matches!(
-            self.banks[a_bank as usize],
-            Some(Tenant::A { t, full: true }) if t == mm.a
-        ) && mm.m <= t.m_t;
-        if !a_direct {
-            self.evict_a(a_bank, i)?;
-            self.ensure_a_staged(mm.a, i)?;
-        }
+        // ---- A operand: direct use or per-sub-tile strided A-load ----
         let a_region = self
             .plan
             .region(mm.a)
             .ok_or_else(|| anyhow!("op {i}: A tensor {} has no off-chip region", mm.a))?;
+        // a_direct: the full A region is resident at bank (0,0) and there is a
+        // single k-tile (the A bank holds all k rows); the A is then shared
+        // across every n-tile with no reloads.
+        let a_direct = matches!(
+            self.banks[a_bank as usize],
+            Some(Tenant::A { t, full: true }) if t == mm.a
+        ) && mm.m <= t.m_t
+            && t.k_tiles == 1;
+        if !a_direct {
+            self.evict_a(a_bank, i)?;
+            self.ensure_a_staged(mm.a, i)?;
+        }
 
-        // ---- W operand: W-load (weight block or A->W re-pack) ----
+        // ---- W operand: evict once; re-pack needs the A-store first ----
         self.evict_w(w_bank)?;
-        if b_t.domain == Domain::W {
-            let region = self
-                .plan
-                .region(mm.b)
-                .ok_or_else(|| anyhow!("op {i}: weight tensor {} has no region", mm.b))?;
-            match region.layout {
-                RegionLayout::Dense => {
-                    ensure!(mm.b_off == 0, "op {i}: b_off != 0 on a dense weight region");
-                    self.uops.push(MicroOp::dma_load_shape(
-                        w_bank,
-                        region.ext_addr,
-                        mm.k as u16,
-                        mm.n as u16,
-                    ));
-                }
-                RegionLayout::HeadSliced { .. } => {
-                    let (rows, cols) = region.w_load_shape(mm.b_off);
-                    self.uops.push(MicroOp::dma_load_shape(
-                        w_bank,
-                        region.block_addr(mm.b_off),
-                        rows as u16,
-                        cols as u16,
-                    ));
-                }
-                _ => bail!("op {i}: weight region of tensor {} is not loadable", mm.b),
-            }
-        } else {
-            // A->W re-pack: stage the A8 region, then W-load it (rows = k,
-            // cols = the A-store slot; padding bytes land in W slices the
-            // tile never feeds).
+        if b_t.domain != Domain::W {
             self.ensure_a_staged(mm.b, i)?;
             let region = self
                 .plan
@@ -547,23 +557,10 @@ impl<'a> Ctx<'a> {
                 "op {i}: re-pack region of tensor {} is not an A-store slot",
                 mm.b
             );
-            self.uops.push(MicroOp::dma_load_shape(
-                w_bank,
-                region.ext_addr,
-                mm.k as u16,
-                a_slot_bytes(self.cfg) as u16,
-            ));
         }
 
-        // ---- compute (+ per-tile C-store for the model output) ----
-        // Multi-tile: every tile overwrites stale bank rows (zero_acc); a
-        // single tile accumulates iff the bank already holds this C
-        // tenant's value (the Y head-group pass).
-        let zero_acc = if t.m_tiles > 1 {
-            true
-        } else {
-            !matches!(self.banks[c_bank as usize], Some(Tenant::C { t }) if t == mm.c)
-        };
+        // ---- C output region (the final output only; a live C intermediate
+        //      stays in its bank and is never stored) ----
         let c_region = match mm.c == p.output {
             true => Some(
                 self.plan
@@ -572,38 +569,76 @@ impl<'a> Ctx<'a> {
             ),
             false => None,
         };
-        let slot_c = c_slot_bytes(self.cfg);
-        for tile in 0..t.m_tiles {
-            let tile_rows = (mm.m - tile * t.m_t).min(t.m_t);
-            if !a_direct {
-                let cols = self.a_load_cols(a_region)?;
-                let addr = a_region.ext_addr + tile * t.m_t * a_region.stride;
-                self.uops.push(MicroOp::dma_load_shape(
-                    a_bank,
-                    addr,
-                    tile_rows as u16,
-                    cols as u16,
-                ));
-            }
-            self.uops.push(MicroOp::compute(
-                c_bank,
-                zero_acc,
-                0,
-                0,
-                0,
-                tile_rows as u8,
-                t.n_t as u8,
-                t.k_t as u16,
-            ));
-            if let Some(cr) = &c_region {
-                let addr = cr.ext_addr + tile * t.m_t * slot_c;
-                self.uops.push(MicroOp::dma_store_shape(
-                    c_bank,
-                    addr,
-                    tile_rows as u16,
-                    t.n_t as u16,
-                ));
-                self.output_c_stored = true;
+
+        // An accumulating pass (the C bank already holds this output's
+        // value, e.g. the head-group Y matmuls) never zero-accumulates:
+        // every k-tile adds on top of the resident sum.
+        let accum = matches!(self.banks[c_bank as usize], Some(Tenant::C { t }) if t == mm.c);
+
+        // ---- 3D tile loop: for each (m_tile, n_tile) accumulate over the
+        //      k-tiles in the C bank, then store the (m x n) strip. The C
+        //      bank holds one (m_t x n_t) strip, so k is the inner loop and
+        //      the A sub-tile is re-loaded per n-tile (and the W sub-tile per
+        //      m-tile) — the price of a single C bank pair. ----
+        for mt in 0..t.m_tiles {
+            let m_off = mt * t.m_t;
+            let m_rows = (mm.m - m_off).min(t.m_t);
+            for nt in 0..t.n_tiles {
+                let n_off = nt * t.n_t;
+                let n_cols = (mm.n - n_off).min(t.n_t);
+                for kt in 0..t.k_tiles {
+                    let k_off = kt * t.k_t;
+                    let k_rows = (mm.k - k_off).min(t.k_t);
+                    if !a_direct {
+                        // A-load (m_rows x k_rows) at (m_off, k_off), strided.
+                        let addr = a_region.elem_off(self.cfg, m_off, k_off);
+                        self.uops.push(MicroOp::dma_load_shape(
+                            a_bank,
+                            addr,
+                            m_rows as u16,
+                            k_rows as u16,
+                            a_region.stride as u16,
+                        ));
+                    }
+                    // W-load (k_rows x n_cols) at (k_off, n_off), strided.
+                    self.w_load_sub(
+                        w_bank,
+                        mm.b,
+                        mm.b_off,
+                        SubTile {
+                            row: k_off,
+                            rows: k_rows,
+                            col: n_off,
+                            cols: n_cols,
+                        },
+                        i,
+                    )?;
+                    // compute (m_rows x n_cols x k_rows); zero-accumulate on
+                    // the first k-tile of a fresh (m, n) strip only.
+                    self.uops.push(MicroOp::compute(
+                        c_bank,
+                        !accum && kt == 0,
+                        0,
+                        0,
+                        0,
+                        m_rows as u8,
+                        n_cols as u8,
+                        k_rows as u16,
+                    ));
+                }
+                // Store the (m_rows x n_cols) strip to its slot at
+                // (m_off, n_off): width-limited, row pitch = region stride.
+                if let Some(cr) = &c_region {
+                    let addr = cr.elem_off(self.cfg, m_off, n_off);
+                    self.uops.push(MicroOp::dma_store_shape(
+                        c_bank,
+                        addr,
+                        m_rows as u16,
+                        n_cols as u16,
+                        cr.stride as u16,
+                    ));
+                    self.output_c_stored = true;
+                }
             }
         }
 
@@ -611,7 +646,7 @@ impl<'a> Ctx<'a> {
         if !a_direct {
             self.banks[a_bank as usize] = Some(Tenant::A {
                 t: mm.a,
-                full: t.m_tiles == 1,
+                full: t.m_tiles == 1 && t.k_tiles == 1,
             });
         }
         self.banks[w_bank as usize] = Some(Tenant::W {
@@ -619,6 +654,45 @@ impl<'a> Ctx<'a> {
             off: mm.b_off,
         });
         self.banks[c_bank as usize] = Some(Tenant::C { t: mm.c });
+        Ok(())
+    }
+
+    /// Emit a strided W-load of a sub-tile of tensor `t` (bytes per element
+    /// == 1 for the Int8/Ternary weights and the A8 re-pack). The sub-tile is
+    /// loaded at bank (0,0); the row pitch is the region's layout stride.
+    fn w_load_sub(
+        &mut self,
+        w_bank: u8,
+        t: u32,
+        b_off: u32,
+        st: SubTile,
+        i: usize,
+    ) -> Result<()> {
+        let region = self
+            .plan
+            .region(t)
+            .ok_or_else(|| anyhow!("op {i}: weight tensor {t} has no region"))?;
+        let base = match region.layout {
+            RegionLayout::Dense => {
+                ensure!(b_off == 0, "op {i}: b_off != 0 on a dense weight region");
+                region.ext_addr
+            }
+            RegionLayout::HeadSliced { .. } => region.block_addr(b_off),
+            // A->W re-pack: the A8 region's rows are the k index.
+            RegionLayout::ASlot => {
+                ensure!(b_off == 0, "op {i}: b_off != 0 on a re-pack region");
+                region.ext_addr
+            }
+            _ => bail!("op {i}: weight region of tensor {t} is not loadable"),
+        };
+        let addr = base + st.row * region.stride + st.col;
+        self.uops.push(MicroOp::dma_load_shape(
+            w_bank,
+            addr,
+            st.rows as u16,
+            st.cols as u16,
+            region.stride as u16,
+        ));
         Ok(())
     }
 
@@ -776,8 +850,15 @@ impl<'a> Ctx<'a> {
                         .plan
                         .region(out)
                         .ok_or_else(|| anyhow!("output C tensor {out} has no region"))?;
-                    self.uops
-                        .push(MicroOp::dma_store_shape(b, region.ext_addr, rows as u16, 0));
+                    // Width-limited full-region C-store (a vector-op output:
+                    // n <= pe_cols, so the bank holds the whole region).
+                    self.uops.push(MicroOp::dma_store_shape(
+                        b,
+                        region.ext_addr,
+                        rows as u16,
+                        region.cols as u16,
+                        region.stride as u16,
+                    ));
                 }
             }
             Domain::W => bail!("the model output cannot be a weight tensor"),
@@ -817,11 +898,14 @@ fn uop_busy(u: &MicroOp, cfg: &HwConfig) -> u64 {
         }
         UopKind::DmaStore => {
             let rows = u64::from(u.m_off);
+            let cols = u64::from(u.n_off);
             let bus = u64::from(cfg.dma_bus_bits);
+            // The width-limited store writes `cols` elements per row,
+            // zero-padded to the beat.
             let row_bits = if u.src >= BANK_C0 {
-                32 * u64::from(cfg.pe_cols)
+                32 * cols
             } else {
-                8 * u64::from(cfg.pe_rows)
+                8 * cols
             };
             rows * row_bits.div_ceil(bus) + rows + 8
         }

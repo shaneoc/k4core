@@ -18,17 +18,26 @@ use k4core_ir::{HwConfig, ModelGraph, Precision};
 
 /// 8x8 Int8, 1 KiB scratchpads, 64-bit bus, 8 lanes.
 fn cfg() -> HwConfig {
+    cfg_shape(8, 8)
+}
+
+/// 16x16 Int8, 1 KiB scratchpads, 64-bit bus, 16 lanes.
+fn cfg16() -> HwConfig {
+    cfg_shape(16, 16)
+}
+
+fn cfg_shape(pe_rows: u32, pe_cols: u32) -> HwConfig {
     HwConfig {
         model: "compiler-e2e".into(),
         tech: "t".into(),
-        pe_rows: 8,
-        pe_cols: 8,
+        pe_rows,
+        pe_cols,
         precision: Precision::Int8,
         weight_sram_kb: 1,
         act_sram_kb: 1,
         acc_sram_kb: 1,
         dma_bus_bits: 64,
-        vector_lanes: 8,
+        vector_lanes: pe_cols,
         fifo_depth: 16,
         spare_pe_cols: 1,
         spare_sram_rows: 1,
@@ -62,8 +71,15 @@ fn program_of(layers: Vec<LayerSpec>) -> (Program, TensorPlan) {
 
 /// Build, schedule, and run the model on the harness to `halt`.
 fn run_model(layers: Vec<LayerSpec>) -> Result<(Harness, Program, k4core_compiler::Schedule)> {
+    run_model_with(layers, cfg())
+}
+
+/// `run_model` on an explicit config (the 16x16 wide-matmul tests).
+fn run_model_with(
+    layers: Vec<LayerSpec>,
+    c: HwConfig,
+) -> Result<(Harness, Program, k4core_compiler::Schedule)> {
     let p = lower(&graph(layers))?;
-    let c = cfg();
     let plan = build_plan(&p, &c)?;
     let sched = schedule(&p, &plan, &c)?;
     let ext_len = ((plan.total_bytes as usize) + 63) & !63;
@@ -76,20 +92,19 @@ fn run_model(layers: Vec<LayerSpec>) -> Result<(Harness, Program, k4core_compile
 }
 
 /// Assert the off-chip region of `p.output` matches the golden values.
-/// C-domain outputs are i32 words (c-slot stride); A8 outputs are i8 bytes
-/// (a-slot stride, first `cols` bytes per row).
-fn check_output(h: &Harness, p: &Program, golden: &[i32]) -> Result<()> {
-    let plan = build_plan(p, &cfg()).expect("plans");
+/// C-domain outputs are i32 words (c-slot row pitch, beat-aligned per
+/// n-strip slots when n > pe_cols); A8 outputs are i8 bytes (a-slot row
+/// pitch, first `cols` bytes per row). [`Region::elem_off`] resolves both.
+fn check_output(h: &Harness, p: &Program, c: &HwConfig, golden: &[i32]) -> Result<()> {
+    let plan = build_plan(p, c).expect("plans");
     let region = plan
         .region(p.output)
         .expect("the output is staged off-chip");
     let out = p.tensor(p.output)?;
-    let stride = region.stride as usize;
-    let elem_bytes = if out.domain == Domain::C { 4 } else { 1 };
     let mut idx = 0usize;
     for r in 0..out.rows {
-        for c in 0..out.cols {
-            let off = region.ext_addr as usize + r as usize * stride + c as usize * elem_bytes;
+        for cc in 0..out.cols {
+            let off = region.elem_off(c, r, cc) as usize;
             let got = match out.domain {
                 Domain::C => {
                     i32::from_le_bytes([h.ext[off], h.ext[off + 1], h.ext[off + 2], h.ext[off + 3]])
@@ -97,7 +112,7 @@ fn check_output(h: &Harness, p: &Program, golden: &[i32]) -> Result<()> {
                 Domain::A8 => h.ext[off] as i8 as i32,
                 Domain::W => panic!("weight output"),
             };
-            assert_eq!(got, golden[idx], "output[{r}][{c}]");
+            assert_eq!(got, golden[idx], "output[{r}][{cc}]");
             idx += 1;
         }
     }
@@ -108,21 +123,21 @@ fn check_output(h: &Harness, p: &Program, golden: &[i32]) -> Result<()> {
 fn e2e_single_matmul_bit_exact() -> Result<()> {
     let (h, p, _s) = run_model(vec![mm(8, 8, 8)])?;
     let golden = golden_run(&p)?;
-    check_output(&h, &p, &golden)
+    check_output(&h, &p, &cfg(), &golden)
 }
 
 #[test]
 fn e2e_two_layer_matmul_bit_exact() -> Result<()> {
     let (h, p, _s) = run_model(vec![mm(8, 8, 8), mm(8, 8, 8)])?;
     let golden = golden_run(&p)?;
-    check_output(&h, &p, &golden)
+    check_output(&h, &p, &cfg(), &golden)
 }
 
 #[test]
 fn e2e_matmul_rmsnorm_bit_exact() -> Result<()> {
     let (h, p, _s) = run_model(vec![mm(8, 8, 8), LayerSpec::RmsNorm { m: 8, n: 8 }])?;
     let golden = golden_run(&p)?;
-    check_output(&h, &p, &golden)
+    check_output(&h, &p, &cfg(), &golden)
 }
 
 #[test]
@@ -135,7 +150,7 @@ fn e2e_swiglu_bit_exact() -> Result<()> {
         act: Precision::Int8,
     }])?;
     let golden = golden_run(&p)?;
-    check_output(&h, &p, &golden)
+    check_output(&h, &p, &cfg(), &golden)
 }
 
 #[test]
@@ -148,7 +163,64 @@ fn e2e_attention_bit_exact() -> Result<()> {
         act: Precision::Int8,
     }])?;
     let golden = golden_run(&p)?;
-    check_output(&h, &p, &golden)
+    check_output(&h, &p, &cfg(), &golden)
+}
+
+/// Wide matmul on 8x8: m=16 (2 m-tiles), n=32 (4 n-tiles), k=16 (2
+/// k-tiles) — exercises all three tile axes, the per-strip C-store into
+/// the beat-aligned CSlot slots (bus=64: a full n-strip is 32 words = 128
+/// bytes, several beats, and the slots are beat-aligned), and the strided
+/// A/W sub-tile loads (doc §4.2/§5.2).
+#[test]
+fn e2e_wide_matmul_3d_tiled_bit_exact() -> Result<()> {
+    let (h, p, _s) = run_model(vec![mm(16, 32, 16)])?;
+    let golden = golden_run(&p)?;
+    check_output(&h, &p, &cfg(), &golden)
+}
+
+/// Ragged 3D tiling: no dimension is a multiple of a tile size (m = 8+6,
+/// n = 8+8+4, k = 8+5 on the 8x8 array) — the exact-last-tile path on all
+/// three axes at once.
+#[test]
+fn e2e_ragged_matmul_3d_tiled_bit_exact() -> Result<()> {
+    let (h, p, _s) = run_model(vec![mm(14, 20, 13)])?;
+    let golden = golden_run(&p)?;
+    check_output(&h, &p, &cfg(), &golden)
+}
+
+/// The same 3D tiling on a 16x16 array: m=32 (2 m-tiles), n=33
+/// (16+16+1 n-tiles), k=17 (the 1 KiB acc SRAM's C depth of 16 caps k_t,
+/// so k = 16+1 k-tiles). Deep verification: the 16x16 cycle-sim DAG costs
+/// ~3x per cycle, so this runs outside the fast CI gate
+/// (`cargo test -- --ignored`).
+#[test]
+#[ignore = "deep verification (16x16 DAG, ~2 min in debug)"]
+fn e2e_wide_matmul_16x16_bit_exact() -> Result<()> {
+    let (h, p, _s) = run_model_with(vec![mm(32, 33, 17)], cfg16())?;
+    let golden = golden_run(&p)?;
+    check_output(&h, &p, &cfg16(), &golden)
+}
+
+/// K deeper than the array: k=20 k-tiles as 8+8+4 on the 8x8 array (the
+/// C bank accumulates across the k-tiles of every (m, n) strip).
+#[test]
+fn e2e_deep_k_matmul_bit_exact() -> Result<()> {
+    let (h, p, _s) = run_model(vec![mm(8, 8, 20)])?;
+    let golden = golden_run(&p)?;
+    check_output(&h, &p, &cfg(), &golden)
+}
+
+/// Deep-k two-layer matmul on the 8x8 array: the first matmul reduces over
+/// k=264 (33 k-tiles accumulating in the C bank), and the second consumes
+/// its A8 output — the quantizing ScaleShift needs `shift_to_bits(264, 8)
+/// = 16`, beyond the old 4-bit shift field's 15. Together this is the
+/// deep-d execution path (k > pe_rows) the 5-bit shift field and the
+/// C-bank zero-acc/accum rule exist for.
+#[test]
+fn e2e_deep_k_264_two_layer_bit_exact() -> Result<()> {
+    let (h, p, _s) = run_model(vec![mm(8, 8, 264), mm(8, 8, 8)])?;
+    let golden = golden_run(&p)?;
+    check_output(&h, &p, &cfg(), &golden)
 }
 
 /// A stuck-at-0 physical column (bit `i * phys_cols + 3`) is found by the
@@ -176,7 +248,7 @@ fn e2e_defect_injection_harvest_still_exact() -> Result<()> {
     h.run_to_halt(1_000_000)?;
     assert_eq!(h.output("selftest_fail")?.as_u64(), 0, "no fatal fault");
     let golden = golden_run(&p)?;
-    check_output(&h, &p, &golden)
+    check_output(&h, &p, &cfg(), &golden)
 }
 
 /// Guards the `fill_ext` / `golden_run` input convention against drift: the

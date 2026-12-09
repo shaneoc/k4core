@@ -116,15 +116,29 @@ fn chunks(n: u32, lanes: u32) -> u64 {
     u64::from((n + lanes.saturating_sub(1)) / lanes.max(1))
 }
 
-/// Σ over m-tiles of `k + 2·m_j + pcols − 1` (the §4.1 full-width stream,
-/// exact last tile, no padding).
+/// Σ over every (m,n,k) sub-tile of `k_j + 2·m_j + pcols − 1` (the §4.1
+/// full-width stream, exact last tile, no padding). The n width does not
+/// change the sweep length, so the n-tiles multiply the work.
 fn sum_tiles(m: u32, k: u32, t: &MatMulTiles, cfg: &HwConfig) -> u64 {
-    (0..t.m_tiles)
-        .map(|j| {
-            let m_j = m.saturating_sub(j * t.m_t).min(t.m_t);
-            u64::from(k) + 2 * u64::from(m_j) + u64::from(cfg.phys_cols()) - 1
-        })
-        .sum()
+    let mut total = 0u64;
+    for mi in 0..t.m_tiles {
+        let m_j = m.saturating_sub(mi * t.m_t).min(t.m_t);
+        for ki in 0..t.k_tiles {
+            let k_j = k.saturating_sub(ki * t.k_t).min(t.k_t);
+            total += u64::from(k_j) + 2 * u64::from(m_j) + u64::from(cfg.phys_cols()) - 1;
+        }
+    }
+    total * u64::from(t.n_tiles)
+}
+
+/// The standard 3D matmul lowering's uop count: per (m,n,k) sub-tile an
+/// A-load, W-load, and compute (the single C bank pair re-loads the A
+/// sub-tile per n-tile and the W sub-tile per m-tile); per (m,n) strip an
+/// output C-store when the matmul is the model output; plus the program
+/// frame (SELF_TEST/HARVEST/HALT).
+fn matmul_nops(t: &MatMulTiles, output: bool) -> u32 {
+    let sub = t.m_tiles * t.n_tiles * t.k_tiles;
+    3 * sub + if output { t.m_tiles * t.n_tiles } else { 0 } + 3
 }
 
 fn dma_cycles(bytes: u64, cfg: &HwConfig, tech: &TechSpec) -> u64 {
@@ -163,20 +177,27 @@ pub fn layer_row(
         LayerSpec::MatMul { m, n, k, .. } => {
             let t = matmul_tiles(*m, *n, *k, cfg)?;
             let compute = sum_tiles(*m, *k, &t, cfg);
-            let bytes = u64::from(*m) * u64::from(*k)
-                + u64::from(*k) * u64::from(*n)
+            // The 3D lowering reloads A per n-tile and W per m-tile; the
+            // C output is counted unconditionally (documented approximation
+            // — the scheduler stores it only for the model output).
+            let bytes = u64::from(t.n_tiles) * u64::from(*m) * u64::from(*k)
+                + u64::from(t.m_tiles) * u64::from(*k) * u64::from(*n)
                 + 4 * u64::from(*m) * u64::from(*n);
             Ok(row(
                 "MatMul",
                 format!("{}x{}x{}", m, n, k),
                 compute,
                 bytes,
-                2 * t.m_tiles + 3,
+                matmul_nops(&t, true),
             ))
         }
         LayerSpec::SwiGLU { m, n, .. } => {
             let t = matmul_tiles(*m, *n, 2 * *n, cfg)?;
             vec_fit(VecKind::SwiGLU, *m, *n, cfg)?;
+            // Gate and up matmul: same (m, n, 2n) shape, both A/W/compute
+            // per sub-tile (A conservatively counted per matmul), plus the
+            // SwiGLU pipe pass.
+            let sub = t.m_tiles * t.n_tiles * t.k_tiles;
             let compute =
                 2 * sum_tiles(*m, 2 * *n, &t, cfg) + u64::from(*m) * (3 * chunks(*n, lanes));
             let bytes = u64::from(*m) * 2 * u64::from(*n)
@@ -187,7 +208,7 @@ pub fn layer_row(
                 format!("{}x{}", m, n),
                 compute,
                 bytes,
-                4 * t.m_tiles + 10,
+                6 * sub + 3,
             ))
         }
         LayerSpec::RmsNorm { m, n } => {
@@ -203,28 +224,38 @@ pub fn layer_row(
         LayerSpec::FusedAttention { m, d, heads, .. } => {
             attention_fit(*m, *d, *heads, cfg)?;
             let d_h = *d / heads;
-            // All four matmul families (QKV, S, O, Y) m-tile the same m.
-            let t = matmul_tiles(*m, *d, *d, cfg)?;
-            let per_head = 3 * sum_tiles(*m, *d, &t, cfg)
+            // The four matmul families (QKV, S, O, Y) each 3D-tile their own
+            // shape (QKV k-tiles at k=d, O k-tiles at k=m).
+            let tq = matmul_tiles(*m, d_h, *d, cfg)?; // QKV
+            let ts = matmul_tiles(*m, *m, d_h, cfg)?; // S (k=d_h)
+            let to = matmul_tiles(*m, d_h, *m, cfg)?; // O (k=m)
+            let ty = matmul_tiles(*m, *d, d_h, cfg)?; // Y (k=d_h)
+            let per_head = 3 * sum_tiles(*m, *d, &tq, cfg) // QKV (k=d)
                 + 3 * u64::from(*m) * chunks(d_h, lanes) // SS q8/k8/v8
                 + u64::from(*m) * chunks(d_h, lanes) // Extend (m,d_h)
                 + u64::from(*m) * u64::from(d_h) // Transpose
                 + u64::from(d_h) * chunks(*m, lanes) // SS(0) (d_h,m)
-                + sum_tiles(*m, d_h, &t, cfg) // S (k=d_h)
+                + sum_tiles(*m, d_h, &ts, cfg) // S (k=d_h)
                 + u64::from(*m) * (3 * chunks(*m, lanes) + 65) // Softmax
-                + sum_tiles(*m, *m, &t, cfg) // O (k=m)
+                + sum_tiles(*m, *m, &to, cfg) // O (k=m)
                 + u64::from(*m) * chunks(d_h, lanes) // SS o8
-                + sum_tiles(*m, d_h, &t, cfg); // Y (k=d_h)
+                + sum_tiles(*m, d_h, &ty, cfg); // Y (k=d_h)
             let compute = u64::from(*heads) * per_head + u64::from(*m) * chunks(*d, lanes); // final SS y8
             let bytes = u64::from(*m) * u64::from(*d)
                 + 4 * u64::from(*d) * u64::from(*d)
                 + 4 * u64::from(*m) * u64::from(*d);
+            // nops: the four matmul families (A/W/compute per sub-tile)
+            // plus the vector ops and A->W re-pack DMAs, per head.
+            let subs = tq.m_tiles * tq.n_tiles * tq.k_tiles
+                + ts.m_tiles * ts.n_tiles * ts.k_tiles
+                + to.m_tiles * to.n_tiles * to.k_tiles
+                + ty.m_tiles * ty.n_tiles * ty.k_tiles;
             Ok(row(
                 "FusedAttention",
                 format!("m={} d={} h={}", m, d, heads),
                 compute,
                 bytes,
-                *heads * (14 + 9) + 3,
+                *heads * (3 * subs + 11) + 3,
             ))
         }
     }
@@ -324,10 +355,11 @@ mod tests {
         .expect("fits");
         assert_eq!(r.compute, 32);
         assert_eq!(r.dma_bytes, 64 + 64 + 256); // 8*8 + 8*8 + 4*64
-        assert_eq!(r.nops, 5); // 2*1 + 3
-                               // dma = max(384/16, ceil(384/5)) = max(24, 77) = 77
+                                                // nops = 3·(m·n·k sub-tiles) + C store + program frame = 3 + 1 + 3.
+        assert_eq!(r.nops, 7);
+        // dma = max(384/16, ceil(384/5)) = max(24, 77) = 77
         assert_eq!(r.dma_cycles, 77);
-        assert_eq!(r.cycles, 77 + 10);
+        assert_eq!(r.cycles, 77 + 2 * 7);
     }
 
     #[test]
@@ -354,7 +386,7 @@ mod tests {
     #[test]
     fn attention_row_fits_and_rejects() {
         let t = tech();
-        // m=32, d=64: needs pe_rows >= 64 (k=d) and pe_cols >= 64 (n=d).
+        // m=32 > pe_rows=8: the P8/K^T8 A-store needs m A slices.
         let bad = layer_row(
             0,
             &LayerSpec::FusedAttention {
@@ -382,8 +414,48 @@ mod tests {
         );
         assert!(ok.is_ok());
         let r = ok.expect("fits");
+        // 64x64 / 64 KiB: phys_cols = 72; every family single-tiles
+        // (c_depth = 256 >= k = d = 64), so subs = 4 and
+        // nops = heads·(3·subs + 11) + 3 = 4·23 + 3.
         assert_eq!(r.nops, 4 * 23 + 3);
-        assert!(r.compute > 0 && r.dma_bytes > 0);
+        // per head: 3·(64+64+71) [QKV] + 3·32 [SS qkv] + 32 [Extend]
+        //          + 32·16 [Transpose] + 16 [SS(0)] + (16+64+71) [S]
+        //          + 32·(3+65) [Softmax] + (32+64+71) [O] + 32 [SS o8]
+        //          + (16+64+71) [Y] = 3930.
+        assert_eq!(r.compute, 4 * 3930 + 32);
+        assert_eq!(r.dma_bytes, 32 * 64 + 4 * 64 * 64 + 4 * 32 * 64);
+        // dma = max(26624/32, ceil(26624/5)) = max(832, 5325) = 5325.
+        assert_eq!(r.dma_cycles, 5325);
+        assert_eq!(r.cycles, 4 * 3930 + 32 + 2 * (4 * 23 + 3));
+
+        // A small array: m=8, d=8, heads=2 (d_h=4) single-tiles on 8x8.
+        let small = layer_row(
+            0,
+            &LayerSpec::FusedAttention {
+                m: 8,
+                d: 8,
+                heads: 2,
+                weight: Precision::Int8,
+                act: Precision::Int8,
+            },
+            &cfg(8, 8, 64, 64, 64, 512),
+            &t,
+        );
+        assert!(small.is_ok());
+        // d=16 > pe_cols=8: the Y output is a live m×d C region (no C load).
+        let wide = layer_row(
+            0,
+            &LayerSpec::FusedAttention {
+                m: 8,
+                d: 16,
+                heads: 2,
+                weight: Precision::Int8,
+                act: Precision::Int8,
+            },
+            &cfg(8, 8, 64, 64, 64, 512),
+            &t,
+        );
+        assert!(wide.is_err(), "d=16 > pe_cols=8");
     }
 
     #[test]

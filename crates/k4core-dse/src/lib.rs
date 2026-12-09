@@ -474,8 +474,9 @@ mod tests {
             }],
         };
         let r = explore(&m, &tech(16.0)).expect("feasible");
-        assert!(r.candidates_feasible > 0);
-        assert!(r.candidates_feasible < r.candidates_total);
+        // 3D tiling: any matmul fits any grid point (all dimensions
+        // tile), so every candidate is feasible.
+        assert_eq!(r.candidates_feasible, r.candidates_total);
         assert_eq!(r.top.len(), 10);
         assert_eq!(
             r.top[0].total_cycles, r.selected.total_cycles,
@@ -502,22 +503,29 @@ mod tests {
 
     #[test]
     fn no_feasible_candidate_errors_with_reason() {
-        // k=512 exceeds pe_rows (<= 64 in the grid) for every candidate:
-        // all 38,880 rejected on tile fit, and the error carries a reason.
+        // m=65 exceeds pe_rows (<= 64 in the grid) for every candidate
+        // (the P8/K^T8 A-store needs m A slices): all 38,880 rejected on
+        // tile fit, and the error carries a reason. (k no longer bounds
+        // feasibility — k-tiles in the C bank.)
         let m = k4core_ir::model::ModelGraph {
             name: "g".into(),
             seed: 1,
-            layers: vec![k4core_ir::model::LayerSpec::MatMul {
-                m: 8,
-                n: 8,
-                k: 512,
+            layers: vec![k4core_ir::model::LayerSpec::FusedAttention {
+                m: 65,
+                d: 64,
+                heads: 4,
                 weight: Precision::Int8,
                 act: Precision::Int8,
             }],
         };
         let err = explore(&m, &tech(16.0)).expect_err("infeasible");
-        assert!(err.to_string().contains("no feasible candidate"), "{err}");
-        assert!(err.to_string().contains("tile fit"), "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("no feasible candidate"), "{msg}");
+        assert!(msg.contains("tile fit"), "{msg}");
+        assert!(
+            msg.contains("FusedAttention"),
+            "reason names the layer: {msg}"
+        );
     }
 
     #[test]
@@ -533,9 +541,10 @@ mod tests {
                 act: Precision::Int8,
             }],
         };
-        // 64x64 PEs alone are ~0.56 mm² raw -> ~0.8 mm² die; 0.5 mm² budget
-        // rejects every candidate on area.
-        let err = explore(&m, &tech(0.5)).expect_err("infeasible");
+        // 3D tiling makes the model fit every grid point (2x2 included),
+        // so the area path needs a budget below the smallest candidate:
+        // the 2x2 / 16 KiB x3 die is ~0.23 mm² (SRAM-dominated).
+        let err = explore(&m, &tech(0.1)).expect_err("infeasible");
         let msg = err.to_string();
         assert!(msg.contains("no feasible candidate"), "{msg}");
         assert!(msg.contains("over area"), "{msg}");

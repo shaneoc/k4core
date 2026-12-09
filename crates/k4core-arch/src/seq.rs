@@ -72,6 +72,7 @@ pub fn build_seq(ctx: &mut Context, uop_count: u32) -> Result<()> {
     let o_dma_ext = b.output("dma_ext", 32)?;
     let o_dma_rows = b.output("dma_rows", 16)?;
     let o_dma_cols = b.output("dma_cols", 16)?;
+    let o_dma_stride = b.output("dma_stride", 16)?;
     let o_st_go = b.output("st_go", 1)?;
     let o_st_mode = b.output("st_mode", 1)?;
     let o_halt = b.output("halt", 1)?;
@@ -131,6 +132,10 @@ pub fn build_seq(ctx: &mut Context, uop_count: u32) -> Result<()> {
     let d_dst = slc(&mut b, "d_dst", &uop_q, 8, 16)?;
     let d_src = slc(&mut b, "d_src", &uop_q, 16, 24)?;
     let d_kt = slc(&mut b, "d_kt", &uop_q, 32, 48)?;
+    // w1[16:32] carries the DMA row `stride` (bytes) for the DMA ops and the
+    // compute `k_off` otherwise; the core only samples `dma_stride` at a DMA
+    // launch, so driving the raw bits is safe.
+    let d_stride = slc(&mut b, "d_stride", &uop_q, 48, 64)?;
     let d_moff = slc(&mut b, "d_moff", &uop_q, 64, 80)?;
     let d_noff = slc(&mut b, "d_noff", &uop_q, 80, 96)?;
     let d_mt = slc(&mut b, "d_mt", &uop_q, 96, 104)?;
@@ -290,6 +295,8 @@ pub fn build_seq(ctx: &mut Context, uop_count: u32) -> Result<()> {
     let drows_q = b.reg_finish(h_drows, &d_moff)?;
     let h_dcols = b.reg_new("dma_cols_q", Word::from_u64(0, 16), Some(dma_launch))?;
     let dcols_q = b.reg_finish(h_dcols, &d_noff)?;
+    let h_dstride = b.reg_new("dma_stride_q", Word::from_u64(0, 16), Some(dma_launch))?;
+    let dstride_q = b.reg_finish(h_dstride, &d_stride)?;
 
     let h_smode = b.reg_new("st_mode_q", Word::from_u64(0, 1), Some(st_launch))?;
     let smode_q = b.reg_finish(h_smode, &is_hav)?;
@@ -337,6 +344,7 @@ pub fn build_seq(ctx: &mut Context, uop_count: u32) -> Result<()> {
     b.drive_output(o_dma_ext, &dext_q)?;
     b.drive_output(o_dma_rows, &drows_q)?;
     b.drive_output(o_dma_cols, &dcols_q)?;
+    b.drive_output(o_dma_stride, &dstride_q)?;
     b.drive_output(o_st_go, &st_go_q)?;
     b.drive_output(o_st_mode, &smode_q)?;
     b.drive_output(o_halt, &halt_q)?;
@@ -443,7 +451,7 @@ mod tests {
         let mut sim = CycleSim::new(&ctx, SEQ).expect("sim");
         sim.set_input("clk", &Word::from_u64(1, 1)).expect("c");
         sim.set_input("rst_n", &Word::from_u64(1, 1)).expect("r");
-        rom_write(&mut sim, 0, &MicroOp::dma_load_shape(BANK_A0, 0, 8, 8));
+        rom_write(&mut sim, 0, &MicroOp::dma_load_shape(BANK_A0, 0, 8, 8, 8));
         rom_write(
             &mut sim,
             1,

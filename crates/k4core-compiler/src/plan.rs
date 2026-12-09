@@ -1,22 +1,26 @@
 //! Off-chip tensor plan: the contiguous byte layout of every staged tensor
 //! (doc §5.2). The golden fills input/weight regions from the RNG before
 //! the run; the scheduler emits the DMA uops that move intermediates
-//! through their regions. Layouts mirror the bank-wide DMA stores
-//! (doc §4.2):
+//! through their regions. Layouts mirror the width-limited strided DMA
+//! stores (doc §4.2):
 //!
 //! - `Dense`: row-major, `stride = cols` bytes/row — model inputs and
-//!   plain (single-consumer) weights;
-//! - `ASlot`: one A-store row per region row — `stride = a_slot` bytes,
-//!   the first `cols` bytes are data (staged A8 intermediates; the slot
-//!   padding bytes are never re-read as data);
-//! - `CSlot`: one C-store row per region row — `stride = c_slot` bytes,
-//!   the first `4*cols` bytes are data (the C-domain final output);
+//!   plain (single-consumer) weights (the given format; the strided
+//!   DMA load reads sub-tiles of it);
+//! - `ASlot`: one A-store row per region row — `stride` is the
+//!   beat-padded row pitch (`ceil(cols/bbytes) * bbytes`): the A-store
+//!   writes `cols` data bytes plus zero padding to the beat width
+//!   (staged A8 intermediates; the padding bytes are never re-read as
+//!   data);
+//! - `CSlot`: one C-store row per region row — `stride` is the
+//!   beat-padded row pitch (`ceil(4*cols/bbytes) * bbytes`): the C-store
+//!   writes `cols` words plus zero padding to the beat width (the
+//!   C-domain final output);
 //! - `HeadSliced`: `heads` blocks of `block_rows × block_cols` bytes
 //!   (per-head weight slices of FusedAttention; block `b_off/off_step`).
 
 use anyhow::{bail, Result};
 
-use k4core_ir::tiling::{a_slot_bytes, c_slot_bytes};
 use k4core_ir::HwConfig;
 
 use crate::program::Program;
@@ -26,9 +30,11 @@ use crate::program::Program;
 pub enum RegionLayout {
     /// Row-major, `stride = cols` bytes/row.
     Dense,
-    /// A-store rows, `stride = a_slot(cfg)` bytes/row.
+    /// A-store rows, beat-padded row pitch (the width-limited A-store
+    /// writes `cols` bytes per row plus zero padding to the beat width).
     ASlot,
-    /// C-store rows, `stride = c_slot(cfg)` bytes/row.
+    /// C-store rows, beat-padded row pitch (the width-limited C-store
+    /// writes `cols` words per row plus zero padding to the beat width).
     CSlot,
     /// Per-head weight blocks: `heads` blocks of `block_rows × block_cols`
     /// bytes, selected by the op's `b_off` (`block = b_off / off_step`).
@@ -47,9 +53,18 @@ pub struct Region {
     pub ext_addr: u32,
     pub rows: u32,
     pub cols: u32,
-    /// Bytes per row (the DMA `cols` field of the loads/stores).
+    /// Off-chip bytes per row (the DMA `stride` field of the loads/stores).
     pub stride: u32,
     pub layout: RegionLayout,
+}
+
+/// Beat-padded width: round `bytes` up to a multiple of the off-chip beat
+/// (`dma_bus_bits/8`). Stores write full zero-padded beats, so any store
+/// row pitch and strip slot is beat-padded; loads of a tight layout simply
+/// over-read and discard the beat tail.
+pub fn beat_pad(cfg: &HwConfig, bytes: u32) -> u32 {
+    let bb = cfg.dma_bus_bits / 8;
+    bytes.div_ceil(bb) * bb
 }
 
 impl Region {
@@ -60,6 +75,21 @@ impl Region {
             _ => 1,
         };
         (u64::from(self.rows) * u64::from(self.stride) * blocks) as u32
+    }
+
+    /// Byte offset of element `(r, c)` in the region: 1 byte/element for
+    /// Dense/ASlot (tight rows), 4 bytes/element for CSlot, where columns
+    /// beyond the first n-tile sit in beat-aligned per-strip slots (the
+    /// width-limited C-store writes one beat-padded slot per n-strip).
+    pub fn elem_off(&self, cfg: &HwConfig, r: u32, c: u32) -> u32 {
+        match &self.layout {
+            RegionLayout::CSlot => {
+                let n_t = self.cols.min(cfg.pe_cols);
+                let slot = beat_pad(cfg, n_t * 4);
+                self.ext_addr + r * self.stride + (c / n_t) * slot + (c % n_t) * 4
+            }
+            _ => self.ext_addr + r * self.stride + c,
+        }
     }
 
     /// The off-chip base of the weight block selected by the op's `b_off`.
@@ -117,8 +147,6 @@ impl TensorPlan {
 ///   pass-B re-load / A8 final output);
 /// - the final output, when C-domain: `CSlot`.
 pub fn build_plan(program: &Program, cfg: &HwConfig) -> Result<TensorPlan> {
-    let slot_a = a_slot_bytes(cfg);
-    let slot_c = c_slot_bytes(cfg);
     let mut regions: Vec<Region> = Vec::new();
     let mut total: u64 = 0;
     let push = |regions: &mut Vec<Region>, total: &mut u64, region: Region| -> Result<()> {
@@ -172,6 +200,8 @@ pub fn build_plan(program: &Program, cfg: &HwConfig) -> Result<TensorPlan> {
                 )?;
             }
             (false, crate::program::Domain::A8, _) => {
+                // The width-limited A-store writes `cols` bytes per row plus
+                // zero padding to the beat: the row pitch is beat-padded.
                 push(
                     &mut regions,
                     &mut total,
@@ -180,12 +210,18 @@ pub fn build_plan(program: &Program, cfg: &HwConfig) -> Result<TensorPlan> {
                         ext_addr: 0,
                         rows: t.rows,
                         cols: t.cols,
-                        stride: slot_a,
+                        stride: beat_pad(cfg, t.cols),
                         layout: RegionLayout::ASlot,
                     },
                 )?;
             }
             (false, crate::program::Domain::C, true) => {
+                // The C-store writes one beat-padded slot per n-strip
+                // (n_t = min(cols, pe_cols) words), so the row pitch is the
+                // sum of the strip slots (all full-width but the last).
+                let n_t = t.cols.min(cfg.pe_cols);
+                let n_tiles = t.cols.div_ceil(n_t);
+                let last = t.cols - (n_tiles - 1) * n_t;
                 push(
                     &mut regions,
                     &mut total,
@@ -194,7 +230,7 @@ pub fn build_plan(program: &Program, cfg: &HwConfig) -> Result<TensorPlan> {
                         ext_addr: 0,
                         rows: t.rows,
                         cols: t.cols,
-                        stride: slot_c,
+                        stride: (n_tiles - 1) * beat_pad(cfg, n_t * 4) + beat_pad(cfg, last * 4),
                         layout: RegionLayout::CSlot,
                     },
                 )?;

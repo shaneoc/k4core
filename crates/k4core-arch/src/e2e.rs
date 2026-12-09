@@ -125,10 +125,10 @@ fn top_matmul_roundtrip_via_uops() {
     fill_ext(&mut h);
 
     let uops = [
-        MicroOp::dma_load_shape(BANK_A0, 0, 8, 8),
-        MicroOp::dma_load_shape(BANK_W0, 64, 8, 8),
+        MicroOp::dma_load_shape(BANK_A0, 0, 8, 8, 8),
+        MicroOp::dma_load_shape(BANK_W0, 64, 8, 8, 8),
         MicroOp::compute(BANK_C0, true, 0, 0, 0, 8, 8, 8),
-        MicroOp::dma_store_shape(BANK_C0, 128, 8, 8),
+        MicroOp::dma_store_shape(BANK_C0, 128, 8, 8, 32),
         MicroOp::halt(),
     ];
     h.load_program(&uops).expect("load program");
@@ -162,10 +162,10 @@ fn top_ternary_matmul_e2e() {
     fill_ext_ternary(&mut h);
 
     let uops = [
-        MicroOp::dma_load_shape(BANK_A0, 0, 8, 8),
-        MicroOp::dma_load_shape(BANK_W0, 64, 8, 8),
+        MicroOp::dma_load_shape(BANK_A0, 0, 8, 8, 8),
+        MicroOp::dma_load_shape(BANK_W0, 64, 8, 8, 8),
         MicroOp::compute(BANK_C0, true, 0, 0, 0, 8, 8, 8),
-        MicroOp::dma_store_shape(BANK_C0, 128, 8, 8),
+        MicroOp::dma_store_shape(BANK_C0, 128, 8, 8, 32),
         MicroOp::halt(),
     ];
     h.load_program(&uops).expect("load program");
@@ -200,10 +200,10 @@ fn top_harvest_e2e() {
     let uops = [
         MicroOp::self_test(),
         MicroOp::harvest(),
-        MicroOp::dma_load_shape(BANK_A0, 0, 8, 8),
-        MicroOp::dma_load_shape(BANK_W0, 64, 8, 8),
+        MicroOp::dma_load_shape(BANK_A0, 0, 8, 8, 8),
+        MicroOp::dma_load_shape(BANK_W0, 64, 8, 8, 8),
         MicroOp::compute(BANK_C0, true, 0, 0, 0, 8, 8, 8),
-        MicroOp::dma_store_shape(BANK_C0, 128, 8, 8),
+        MicroOp::dma_store_shape(BANK_C0, 128, 8, 8, 32),
         MicroOp::halt(),
     ];
     h.load_program(&uops).expect("load program");

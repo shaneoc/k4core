@@ -2,14 +2,16 @@
 # d=64 embedding.
 #
 # Fit notes (doc §5.2, `ir::tiling`):
-# - FusedAttention{m=32, d=64} needs pe_rows >= 64 (the QKV projections
-#   reduce over k=d) and pe_cols >= 64 (the n=d outputs are bank-wide C
-#   rows); the S/P regions are m x m = 32 x 32.
-# - SwiGLU{m=32, n=32} keeps the FFN projections at k2 = 2n = 64 (<= 64),
-#   so every matmul in the model fits pe_rows = 64; the output projection
-#   (MatMul 32x64x32) restores the d=64 width.
-# - DSE: only the (pe_rows, pe_cols) = (64, 64) grid point is feasible;
-#   the sweep then trades SRAM size and bus width within the budget.
+# - FusedAttention{m=32, d=64} needs pe_rows >= 32 (the P8/K^T8 A-stores
+#   are m wide) and pe_cols >= 64 (the Y output is a live m x d C region,
+#   not n-tileable); the QKV projections k-tile k=d in the C bank, so
+#   pe_rows no longer needs to reach d. The S/P regions are m x m.
+# - SwiGLU{m=32, n=32} keeps the FFN projections at k2 = 2n = 64, which
+#   k-tiles on any array; the output projection (MatMul 32x64x32)
+#   restores the d=64 width.
+# - DSE: every (pe_rows >= 32, pe_cols >= 64) grid point is feasible; the
+#   sweep still selects 64x64 (it amortizes the k-sweep) and trades SRAM
+#   size and bus width within the budget.
 
 [meta]
 description = "fast transformer block (m=32, d=64): RmsNorm, FusedAttention, SwiGLU FFN"

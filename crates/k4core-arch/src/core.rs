@@ -117,6 +117,7 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let dma_ext = b.input("dma_ext", 32)?;
     let dma_rows = b.input("dma_rows", 16)?;
     let dma_cols = b.input("dma_cols", 16)?;
+    let dma_stride = b.input("dma_stride", 16)?;
     let dma_rdata = b.input("dma_rdata", bus)?;
 
     // ---- self-test / harvest interfaces ----
@@ -946,6 +947,15 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
         Word::from_u64(0, 16),
         Some(&dma_launch),
     )?;
+    // Strided transfer parameters: the off-chip base and the row pitch
+    // (bytes). Latched at launch; used to address sub-rows of a wider region.
+    let d_ext_q = b.reg("d_ext", &dma_ext, Word::from_u64(0, 32), Some(&dma_launch))?;
+    let d_stride_q = b.reg(
+        "d_stride",
+        &dma_stride,
+        Word::from_u64(0, 16),
+        Some(&dma_launch),
+    )?;
 
     let d_is_w0 = onehot(&mut b, "db0", &d_bank_q, 0)?;
     let d_is_w1 = onehot(&mut b, "db1", &d_bank_q, 1)?;
@@ -974,22 +984,37 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let drow0 = h_drow.out();
 
     let load_active = b.and_("load_active", &drun0, &d_is_load)?;
-    let t123 = b.const_("remc2", Word::from_u64(2, 32))?;
-    let rem_gt1 = b.lt_u("rem_gt1", &t123, &drem0)?;
+    // Strided per-row load: each row is `d_cols_q` bytes at off-chip offset
+    // `d_row * d_stride_q` from the base. A row is fetched as beat-aligned
+    // chunks; a beat may over-read past the row end and the extra bytes are
+    // discarded at the row boundary (the `d_bcnt` flush below), so a beat
+    // boundary can fall mid-row without corrupting the next row.
+    let row_valid = b.lt_u("row_valid", &drow0, &d_rows_q)?;
     let bc_one = b.eq("bc_one", &dbc0, &one7)?;
-    let t120 = b.and_("ie3", &bc_one, &rem_gt1)?;
-    let t121 = b.not_("ie2n", &rwait0)?;
-    let t122 = b.and_("ie2", &load_active, &t121)?;
-    // Issue a fresh beat when one byte is left and more data remains. The
-    // issue and the final byte's consume happen on the *same* cycle: the
-    // shift register hands out its last byte while the next beat's read is
-    // outstanding (rwait), so no byte is ever dropped by the refill.
-    let issue_en = b.and_("issue_en", &t122, &t120)?;
-    let t115 = b.lt_u("ce5", &z32, &drem0)?;
+    let bc_zero = b.eq("bc_zero", &dbc0, &z7)?;
+    let not_rwait = b.not_("ie2n", &rwait0)?;
+    let col_inc_c = b.add_u("d_col_inc_c", &dcol0, &one16)?;
+    // In-row next beat: the shift register is about to run empty and more
+    // bytes remain in the current row (the issue and that byte's consume
+    // happen on the same cycle, as before).
+    let more_in_row = b.lt_u("more_in_row", &col_inc_c, &d_cols_q)?;
+    let t122 = b.and_("ie2", &load_active, &not_rwait)?;
+    let t120 = b.and_("ie3", &bc_one, &more_in_row)?;
+    let need_next = b.and_("need_next", &t122, &t120)?;
+    // Row first beat: the row just started (column counter at 0) and the
+    // shift register is empty; `d_addr` was preloaded with the row's first
+    // beat address by the launch (row 0) or the previous row's boundary.
+    let col_zero = b.eq("col_zero", &dcol0, &z16)?;
+    let t126 = b.and_("nf2", &col_zero, &bc_zero)?;
+    let t127 = b.and_("nf3", &t126, &row_valid)?;
+    let need_first = b.and_("need_first", &t122, &t127)?;
+    let load_issue = b.or_("load_issue", &need_first, &need_next)?;
+    // Consume is bounded by the per-row column counter (and the global byte
+    // count as a net), so over-read bytes are never consumed.
+    let t115 = b.lt_u("ce5", &dcol0, &d_cols_q)?;
     let t116 = b.lt_u("ce4", &z7, &dbc0)?;
     let t117 = b.and_("ce3", &t116, &t115)?;
-    let t118 = b.not_("ce2n", &rwait0)?;
-    let t119 = b.and_("ce2", &load_active, &t118)?;
+    let t119 = b.and_("ce2", &load_active, &not_rwait)?;
     let consume_en = b.and_("consume_en", &t119, &t117)?;
 
     let byte0 = slc(&mut b, "sh_byte", &dsh0, 0, 8)?;
@@ -1006,10 +1031,30 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     b.reg_finish(h_dcol, &col_nxt3)?;
 
     let row_inc = b.add_u("d_row_inc", &drow0, &one16)?;
-    let t113 = b.const_("chm1", Word::from_u64(u64::from(chm - 1), 7))?;
-    let chunk_last = b.eq("chunk_last", &dch0, &t113)?;
-    let t113a = b.const_("chma1", Word::from_u64(u64::from(chm_a - 1), 7))?;
-    let chunk_last_a = b.eq("chunk_last_a", &dch0, &t113a)?;
+    // Width-limited strided stores: the per-row chunk count depends on the
+    // runtime width `d_cols_q` (C store: words, `wpc` per chunk; A store:
+    // bytes, `bbytes` per chunk). Both divisors are powers of two, so the
+    // ceiling divide is a shift. A bank-wide store (d_cols_q = row width)
+    // recovers the bank-wide chunk count (`chm` / `chm_a`).
+    let lg_wpc = b.const_(
+        "lg_wpc",
+        Word::from_u64(u64::from(u32::trailing_zeros(wpc)), 8),
+    )?;
+    let lg_bb = b.const_(
+        "lg_bb",
+        Word::from_u64(u64::from(u32::trailing_zeros(bbytes)), 8),
+    )?;
+    let wpc_m1c = b.const_("wpcm1c", Word::from_u64(u64::from(wpc - 1), 16))?;
+    let bb_m1c = b.const_("bbm1c", Word::from_u64(u64::from(bbytes - 1), 16))?;
+    let c_cols_p = b.add_u("c_cols_p", &d_cols_q, &wpc_m1c)?;
+    let chm_c = b.shr("chm_c", &c_cols_p, &lg_wpc)?; // ceil(d_cols_q / wpc)
+    let a_cols_p = b.add_u("a_cols_p", &d_cols_q, &bb_m1c)?;
+    let chm_ac = b.shr("chm_ac", &a_cols_p, &lg_bb)?; // ceil(d_cols_q / bbytes)
+    let chm_c_m1 = b.sub_u("chm_cm1", &chm_c, &one16)?;
+    let chm_ac_m1 = b.sub_u("chm_acm1", &chm_ac, &one16)?;
+    let dch16 = b.zero_ext("dch16", &dch0, 16)?;
+    let chunk_last = b.eq("chunk_last", &dch16, &chm_c_m1)?;
+    let chunk_last_a = b.eq("chunk_last_a", &dch16, &chm_ac_m1)?;
     let store_active = b.and_("store_active", &drun0, &d_is_c)?;
     let a_store_active = b.and_("a_store_act", &drun0, &d_is_a_store)?;
     let t110 = b.and_("rn4", &store_active, &chunk_last)?;
@@ -1049,7 +1094,11 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let t104 = b.mux("d_bcnt_n2", &consume_en, &bcnt_dec, &dbc0)?;
     let t105 = b.and_("refill2", &load_active, &rwait0)?;
     let bcnt_nxt = b.mux("d_bcnt_n", &t105, &bbytes7, &t104)?;
-    let bcnt_nxt2 = b.mux("d_bcnt_n3", &dma_launch, &z7, &bcnt_nxt)?;
+    // Row boundary: the row's data is complete; discard any over-read bytes
+    // left in the shift register (a beat may extend past the row end).
+    let row_adv = b.and_("row_adv", &consume_en, &col_last)?;
+    let bcnt_nxtf = b.mux("d_bcnt_nf", &row_adv, &z7, &bcnt_nxt)?;
+    let bcnt_nxt2 = b.mux("d_bcnt_n3", &dma_launch, &z7, &bcnt_nxtf)?;
     b.reg_finish(h_dbc, &bcnt_nxt2)?;
 
     // W-load beat buffer: replace byte `d_col` with the consumed byte.
@@ -1109,13 +1158,48 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let addr_inc = b.add_u("d_addr_inc", &dad0, &bus_bytes32)?;
     let t85 = b.const_("one1b", Word::from_u64(1, 1))?;
     let op_store_in = b.eq("op_store_in", &dma_op, &t85)?;
-    let req_issue = b.or_("req_issue", &issue_en, &store_any)?;
+    // Strided row addressing: the off-chip sub-row pitch is `base + row*stride`
+    // (stride in bytes). A stride of 0 selects the natural contiguous layout:
+    // for loads the raw row width (d_cols_q bytes); for stores the beat-aligned
+    // row width (the store writes full zero-padded beats: chm * bbytes, where
+    // chm is the runtime chunk count). A nonzero stride strides a wider region.
+    let bb16 = b.const_("bb16", Word::from_u64(u64::from(bbytes), 16))?;
+    let c_beat = b.mul_u("d_cbeat", &chm_c, &bb16)?; // chm_c * bbytes (bytes)
+    let a_beat = b.mul_u("d_abeat", &chm_ac, &bb16)?; // chm_ac * bbytes (bytes)
+    let store_beat_stride = b.mux("d_sbs", &d_is_c, &c_beat, &a_beat)?;
+    let is_store_path = b.or_("d_isst", &d_is_c, &d_is_a_store)?;
+    let stride_zero = b.eq("d_strz", &d_stride_q, &z16)?;
+    let stride_contig = b.mux("d_sc", &is_store_path, &store_beat_stride, &d_cols_q)?;
+    let stride_eff = b.mux("d_se", &stride_zero, &stride_contig, &d_stride_q)?;
+    let stride32 = b.zero_ext("d_str32", &stride_eff, 32)?;
+    let drow32 = b.zero_ext("d_row32", &drow0, 32)?;
+    let row_off = b.mul_u("d_row_off", &drow32, &stride32)?;
+    let row_first_addr = b.add_u("d_row_first", &d_ext_q, &row_off)?;
+    let one32c = b.const_("one32c", Word::from_u64(1, 32))?;
+    let row_inc32 = b.add_u("d_row_inc32", &drow32, &one32c)?;
+    let next_row_off = b.mul_u("d_next_row_off", &row_inc32, &stride32)?;
+    let next_row_addr = b.add_u("d_next_row_addr", &d_ext_q, &next_row_off)?;
+    // Load issue address: the row's first beat (need_first) or the running
+    // in-row pointer (need_next); the next pointer is always issue + beat.
+    let load_issue_addr = b.mux("d_liaddr", &need_first, &row_first_addr, &dad0)?;
+    let load_addr_inc = b.add_u("d_liaddr_inc", &load_issue_addr, &bus_bytes32)?;
+    // Store row-last: the current chunk ends the row, so the next chunk is the
+    // next row's first chunk (base + (row+1)*stride).
+    let srl_c = b.and_("srl_c", &store_active, &chunk_last)?;
+    let srl_a = b.and_("srl_a", &a_store_active, &chunk_last_a)?;
+    let store_row_last = b.or_("store_row_last", &srl_c, &srl_a)?;
+    let store_addr_inc = b.mux("d_sai", &store_row_last, &next_row_addr, &addr_inc)?;
+    let req_issue = b.or_("req_issue", &load_issue, &store_any)?;
     let t84 = b.add_u("d_launch_addr_l", &dma_ext, &bus_bytes32)?;
     let launch_addr = b.mux("d_launch_addr", &op_store_in, &dma_ext, &t84)?;
-    let t83 = b.mux("d_ra_n2", &req_issue, &dad0, &h_ra.out())?;
+    // d_req_addr: the address of the beat/chunk driven this cycle.
+    let issue_addr = b.mux("d_issue_addr", &load_issue, &load_issue_addr, &dad0)?;
+    let t83 = b.mux("d_ra_n2", &req_issue, &issue_addr, &h_ra.out())?;
     let ra_nxt = b.mux("d_ra_n", &dma_launch, &dma_ext, &t83)?;
     let req_addr = b.reg_finish(h_ra, &ra_nxt)?;
-    let t82 = b.mux("d_addr_n2", &req_issue, &addr_inc, &dad0)?;
+    // d_addr: the pointer to the next beat/chunk to issue.
+    let addr_inc_sel = b.mux("d_ains", &load_issue, &load_addr_inc, &store_addr_inc)?;
+    let t82 = b.mux("d_addr_n2", &req_issue, &addr_inc_sel, &dad0)?;
     let addr_nxt = b.mux("d_addr_n", &dma_launch, &launch_addr, &t82)?;
     b.reg_finish(h_dad, &addr_nxt)?;
     let t78 = b.const_("one1d", Word::from_u64(1, 1))?;
@@ -1126,7 +1210,7 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let req_valid = b.reg_finish(h_rv, &rv_nxt)?;
     let t75 = b.const_("one1e", Word::from_u64(1, 1))?;
     let t76 = b.mux("d_rw_n3", &store_any, &t75, &h_rw.out())?;
-    let t77 = b.mux("d_rw_n2", &issue_en, &z1, &t76)?;
+    let t77 = b.mux("d_rw_n2", &load_issue, &z1, &t76)?;
     let rw_nxt = b.mux("d_rw_n", &dma_launch, &op_store_in, &t77)?;
     let req_we = b.reg_finish(h_rw, &rw_nxt)?;
     // Read-outstanding flag: set when a load issues a beat (launch or mid-
@@ -1134,7 +1218,7 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     // refill are mutually exclusive (issue requires !rwait, refill rwait).
     let one1 = b.const_("one1", Word::from_u64(1, 1))?;
     let refill = b.and_("rwait_refill", &load_active, &rwait0)?;
-    let rwait_n1 = b.mux("d_rwait_n1", &issue_en, &one1, &rwait0)?;
+    let rwait_n1 = b.mux("d_rwait_n1", &load_issue, &one1, &rwait0)?;
     let rwait_n2 = b.mux("d_rwait_n2", &refill, &z1, &rwait_n1)?;
     let launch_rwait = b.mux("d_rwait_l", &op_store_in, &z1, &one1)?;
     let rwait_nxt = b.mux("d_rwait_n", &dma_launch, &launch_rwait, &rwait_n2)?;
@@ -1729,7 +1813,12 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
                 )?;
                 let t24 = b.const_(&format!("crdk_{w}_{c}"), Word::from_u64(c as u64, 7))?;
                 let t25 = b.eq(&format!("crdc_{w}_{c}"), &dch0, &t24)?;
-                m = b.mux(&format!("crdm_{w}_{c}"), &t25, &arm, &m)?;
+                // Width-limit: emit the word only if it is within the runtime
+                // width `d_cols_q` (a bank-wide store uses d_cols_q = cols).
+                let idx16 = b.const_(&format!("crdi_{w}_{c}"), Word::from_u64(idx as u64, 16))?;
+                let idx_lt = b.lt_u(&format!("crdw_{w}_{c}"), &idx16, &d_cols_q)?;
+                let t25b = b.and_(&format!("crda_{w}_{c}"), &t25, &idx_lt)?;
+                m = b.mux(&format!("crdm_{w}_{c}"), &t25b, &arm, &m)?;
             }
         }
         chunk_words.push(m);
@@ -1765,13 +1854,22 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
                         idx * 8,
                         idx * 8 + 8,
                     )?;
+                    // Width-limit: emit the byte only if it is within the
+                    // runtime width `d_cols_q` (a bank-wide store uses
+                    // d_cols_q = rows).
+                    let idx16 = b.const_(
+                        &format!("acwi{w}_{c}_{bpos}"),
+                        Word::from_u64(idx as u64, 16),
+                    )?;
+                    let idx_lt = b.lt_u(&format!("acwl{w}_{c}_{bpos}"), &idx16, &d_cols_q)?;
                     let armz = b.zero_ext(&format!("acwz{w}_{c}_{bpos}"), &arm, 32)?;
                     let sh = b.const_(
                         &format!("acws{w}_{c}_{bpos}"),
                         Word::from_u64(u64::from(bpos * 8), 8),
                     )?;
                     let armsh = b.shl(&format!("acwv{w}_{c}_{bpos}"), &armz, &sh)?;
-                    word_c = b.or_(&format!("acwo{w}_{c}_{bpos}"), &word_c, &armsh)?;
+                    let masked = b.mux(&format!("acwms{w}_{c}_{bpos}"), &idx_lt, &armsh, &z32)?;
+                    word_c = b.or_(&format!("acwo{w}_{c}_{bpos}"), &word_c, &masked)?;
                 }
             }
             let tce = b.const_(&format!("acwk{w}_{c}"), Word::from_u64(u64::from(c), 7))?;

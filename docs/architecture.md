@@ -202,7 +202,7 @@ One uop = 192 bits = 6×u32 words (little-endian):
 
 ```
 w0: op(8) | dst(8) | src(8) | flags(8)
-w1: k_t(16) | k_off(16)
+w1: k_t(16) | k_off / dma_stride(16)
 w2: m_off(16) | n_off(16)
 w3: m_t(8) | n_t(8) | vec_op(4) | shift(5) | rsvd(7)
 w4: len(32)
@@ -213,14 +213,23 @@ w5: ext_addr(32)
 
 | code | name         | fields used                                                        |
 |------|--------------|--------------------------------------------------------------------|
-| 0    | `DMA_LOAD`   | dst bank, ext_addr, len_bytes (offchip -> bank)                    |
-| 1    | `DMA_STORE`  | src bank, ext_addr, len_bytes (bank -> offchip)                    |
+| 0    | `DMA_LOAD`   | dst bank, ext_addr, rows=`m_off`, cols=`n_off`, stride=`k_off` slot |
+| 1    | `DMA_STORE`  | src bank, ext_addr, rows=`m_off`, cols=`n_off`, stride=`k_off` slot |
 | 2    | `COMPUTE_TILE` | m_off,n_off,k_off, m_t,n_t,k_t, dst c-bank, flags.zero_acc      |
 | 3    | `VEC_POST`   | dst bank, src bank, m, n, vec_op, shift                            |
 | 4    | `SELF_TEST`  | none                                                               |
 | 5    | `HARVEST`    | none                                                               |
 | 6    | `NOP`        | none                                                               |
 | 7    | `HALT`       | none                                                               |
+
+A DMA uop carries an explicit transfer **shape**: `m_off` = row count,
+`n_off` = columns per row (bytes for A/W loads and A stores, 32-bit words
+for C stores), `stride` = the off-chip row pitch in bytes — the latter
+shares the `k_off` bit slot (`w1[16:32]`), which it is mutually exclusive
+with by op kind. `stride == 0` selects the natural contiguous layout
+(§4.2); a nonzero `stride` strides a wider region (a sub-tile
+load/store). `len = rows·cols` is bookkeeping only; the hardware derives
+everything else from the shape fields.
 
 Bank ids are in the **microcode space and unified across every unit** (DMA,
 `COMPUTE_TILE`, and the vector pipe's `dst`/`src`): 0=W0, 1=W1, 2=A0, 3=A1,
@@ -445,20 +454,35 @@ out: dma_req_valid, dma_req_addr[31:0], dma_req_we, dma_req_data[dma_bus_bits-1:
 in:  dma_rdata[dma_bus_bits-1:0]      # 1-cycle read latency
 ```
 
+  Every uop is a **strided, width-limited 2-D transfer**: `rows`
+  (`m_off`) rows, each `cols` (`n_off`) elements (bytes for A/W loads and
+  A stores, 32-bit words for C stores), at an off-chip row pitch of
+  `stride` bytes (the `dma_stride` signal, latched at launch). `stride ==
+  0` selects the natural contiguous layout (loads: the raw row width,
+  `cols` bytes; stores: the beat-aligned row width `chm·bbytes`, since a
+  store writes full zero-padded beats); a nonzero `stride` strides a wider
+  region (a sub-tile load/store, §5.2). Off-chip sub-row `r` starts at
+  `ext_addr + r·stride`; a beat may run past the sub-row end — on a load
+  the over-read bytes are discarded at the row boundary (the `d_bcnt`
+  flush), on a store the tail is zero-padded — so a beat boundary need not
+  coincide with the row pitch.
+
   - **Load** (A/W): a byte-stream shift register de-packs beats into the
-    per-slice write ports (one row of `m_off`/`n_off` bytes per DMA row); a
-    1-cycle `rwait` absorbs the read latency. The load shape uop carries
-    `m_off` (= number of source rows) and `n_off` (= bytes per row), so the
-    same engine covers A (`m_off=m_t`, `n_off=k_t`) and W
-    (`m_off=k_t`, `n_off=cols`).
-  - **Store** (C): one beat per C row; `chm = cols*32 / dma_bus_bits` 32-bit
-    words per beat are streamed out over `chm` chunks per row.
-  - **Store** (A): mirrors the C store, with `chm_a = ceil(rows*8 /
-    dma_bus_bits)` beats per row; each row writes the **full `pe_rows`-byte
-    bank row** (the uop `n_off`/columns are ignored, as for C stores). In
-    ext, row `r` lands at `ext_addr + r * chm_a * dma_bus_bits/8` — the row
-    bytes occupy the first `pe_rows` bytes of the slot, zero-padded to the
-    beat width.
+    per-slice write ports (sub-row `r` = the bytes
+    `[r·stride, r·stride+cols)`); a 1-cycle `rwait` absorbs the read
+    latency. The same engine covers A sub-tiles (`rows=m_t'`, `cols=k_t'`),
+    W sub-tiles (`rows=k_t'`, `cols=n_t'`), and full-region re-load loads
+    (`cols = region stride`, the extra slot-padding bytes land in bank
+    slices the consumer never reads — A-bank writes are one-hot masked to
+    the slice count, W writes gated to `cols`).
+  - **Store** (C): width-limited to the uop `cols` words per row —
+    `chm = ceil(cols·32 / dma_bus_bits)` 32-bit words per beat, streamed
+    over `chm` chunks per row; bytes beyond `cols` in the last chunk are
+    zero-padded.
+  - **Store** (A): mirrors the C store, width-limited to `cols` bytes per
+    row — `chm_a = ceil(cols·8 / dma_bus_bits)` beats per row; the row
+    bytes occupy the first `cols` bytes of the slot, zero-padded to the
+    beat width (the slot pitch is beat-aligned, §5.2).
 
 ### 4.3 Vector post pipe
 
@@ -676,24 +700,37 @@ addresses): the model input (`Dense`, row-major `stride = cols` bytes),
 every weight (`Dense` for a single consumer, `HeadSliced` when several
 matmuls consume head slices of it — FusedAttention: `heads` blocks of
 `k × d_h` bytes, block `b_off/off_step`), every other A8 intermediate
-(`ASlot`: one A-store row per region row, `stride = a_slot = chm_a·bus/8`,
-first `cols` bytes data), the C-domain final output (`CSlot`:
-`stride = c_slot = chm·bus/8`, first `4·cols` bytes data). The slot
-padding bytes are never re-read as data.
+(`ASlot`: one A-store row per region row; the row pitch is
+`beat_pad(cols)` — the width-limited A-store writes `cols` data bytes plus
+zero padding to the beat width), the C-domain final output (`CSlot`: one
+C-store row per region row; each row is split into **beat-aligned per
+n-strip slots** — strip `i` (of `n_tiles = ceil(cols/n_t)`,
+`n_t = min(cols, pe_cols)`) occupies `beat_pad(n_t·4)` bytes, the last
+slot `beat_pad(last·4)`; the row pitch is the sum of the slots). The slot
+padding bytes are never re-read as data. `Region::elem_off(cfg, r, c)`
+resolves an element's byte offset for every layout (the e2e tests read
+the staged output through it).
 
-**Tiling** (`ir::tiling::matmul_tiles`, shared with the DSE): only `m` is
-tiled — `m_t = min(m, pe_rows, a_depth, c_depth)`,
-`m_tiles = ceil(m/m_t)`, `n_t = n`, `k_t = k` (fit-checked, not
-min-clamped): `n ≤ pe_cols` (the C store is bank-wide — `pe_cols` words
-per offchip row, so the output width cannot be tiled), `k ≤ pe_rows` and
-`k` ≤ the A/W slice depths (one A-slice per k element; the tile reads
-bank address (0,0)). The 5-bit `shift` field (0..=31) matches the
-`shift_to_bits` clamp, so the quantization shift always fits. A live C
-output region cannot be m-tiled at all (there is no
-C load): `m > m_t` with a live dst is a hard error. `vec_fit` checks the
-vec ops the same way (ScaleShift/Softmax: C-read + A-write fit;
-SiLU/RmsNorm: C-read fit, RmsNorm `n < 2^10`; Transpose: the (n,m)
-output fits; SwiGLU/Extend: A/C fit).
+**Tiling** (`ir::tiling::matmul_tiles`, shared with the DSE): **all three
+dimensions tile** — `m_t = min(m, pe_rows, a_depth, c_depth)`,
+`n_t = min(n, pe_cols)`, `k_t = min(k, pe_rows, a_depth, w_depth)`, with
+exact last tiles (no padding). The tile `(m_t×n_t×k_t)` fits one bank
+pair, and the C bank accumulates over the k-tiles of each
+`(m-tile, n-tile)` before the strip is stored (the scheduler's 3D loop
+below). A **live** C output region cannot be m/n-tiled (there is no C
+load to re-stage a tiled one): `m > m_t` or `n > n_t` with a live dst is
+a hard error; its k may still tile. The 5-bit `shift` field (0..=31)
+matches the `shift_to_bits` clamp, so the quantization shift always fits.
+`vec_fit` checks the vec ops the same way (ScaleShift/Softmax: C-read +
+A-write fit; SiLU/RmsNorm: C-read fit, RmsNorm `n < 2^10`; Transpose: the
+(n,m) output fits; SwiGLU/Extend: A/C fit). `attention_fit` is the
+FusedAttention-specific rule (doc §5.1's per-head lowering): the live-C
+intermediates (Q/K/V32, S, P, O32, Y) must fit one m/n tile each
+(`m ≤ pe_rows`, `m ≤ pe_cols` for S/P, `d ≤ pe_cols` for Y,
+`d_h ≤ pe_cols` for QKV), the quantized A-stored regions (q8/k8/v8/o8,
+p8, ktr8) need `m ≤ pe_rows` and `d_h ≤ min(pe_rows, a_depth, c_depth)` —
+and the QKV reduction (`k=d`) and the O projection (`k=m`) k-tile like any
+other matmul.
 
 **Scheduling** (`scheduler::schedule`): a sequential uop program — no
 DMA/compute overlap is emitted (the hardware's bank-conflict masks still
@@ -714,19 +751,37 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
   choice: (1) the dst C tenant's pair (accumulation pins it), (2) the
   pair whose A bank holds the A operand full (direct use), (3) pair 0,
   (4) pair 1, else bail.
-- *A operand* — used directly from its A bank when it holds the full
-  region and `m ≤ m_t`; otherwise the region is staged (A-stored into
-  its `ASlot` — the **lazy A-store**) and A-loaded per m-tile (Dense:
-  `cols = stride`; ASlot: `cols = slot_a`).
-- *B operand* — a weight W-loads its block (HeadSliced: `k × d_h`); an
-  A8 B (the A->W re-pack, e.g. the attention `ktr8`/`v8`) is A-stored
-  first, then W-loaded with `rows = k`, `cols = slot_a` (needs
-  `slot_a ≤ phys_cols`).
+- *A operand* — used directly from its A bank when the bank holds the
+  full region, `m ≤ m_t`, **and** `k_tiles == 1` (the tile reads bank
+  address (0,0), slices `0..k_t'` — a k-tiled A cannot be shared across
+  k-tiles without a C-bank reload); otherwise the region is staged
+  (A-stored into its `ASlot` — the **lazy A-store**) and the A sub-tile is
+  A-loaded per (m-tile, n-tile, k-tile) with a strided load
+  (`cols = k_rows`, `stride = region stride`).
+- *B operand* — a weight W-loads its sub-tile per (n-tile, k-tile)
+  (`rows = k_rows`, `cols = n_t'`, strided at `(k_off, n_off)` inside the
+  block; HeadSliced: block `b_off/off_step`); an A8 B (the A->W re-pack,
+  e.g. the attention `ktr8`/`v8`) is A-stored first, then W-loaded from
+  its `ASlot` (row pitch = the beat-padded slot, `cols = n_t'` data
+  bytes).
+- *3D tile loop & zero-acc* — for each `(m-tile, n-tile)` the k-tiles run
+  as `A-load, W-load, COMPUTE_TILE` triples accumulating in the C bank
+  (the A sub-tile is re-loaded per n-tile, the W sub-tile per m-tile —
+  the price of the single C bank pair); `zero_acc` is set on the first
+  k-tile of a fresh strip only, and a pass whose C bank already holds the
+  same output (FusedAttention's per-head Y matmuls) **never**
+  zero-accumulates — every k-tile adds on top of the resident sum.
+  Afterwards, the model-output C strip is stored width-limited
+  (`rows = m_rows`, `cols = n_t'` words) into its slot at
+  `(m_off, n_off)` (row pitch = the region stride); a live C
+  intermediate is never stored (it stays in its bank).
 - *evictions* — A tenants evict in order dead > staged/partial >
   live-unstaged; W tenants always evict (re-loadable from offchip).
 - *output* — the model output is stored at the end: A8 via A-store
   (its producer is the final op, so the A tenant is still resident),
-  C-domain via the bank-wide C-store. Then `HALT` (sticky).
+  C-domain via the per-strip C-stores above (a final vector-op output is
+  stored width-limited from its C bank, `cols = region cols`). Then `HALT`
+  (sticky).
 
 Output: `Schedule { uops: Vec<MicroOp>, plan: TensorPlan, est_cycles: u64 }`.
 `est_cycles` is a documented *estimate* for reporting (`k4core sim` prints it
@@ -737,8 +792,8 @@ uop, the 2-cycle FETCH+WAIT plus the busy cycles — compute
 SwiGLU/Extend `m·ceil(n/lanes)`; RmsNorm `m·(2·ceil(n/lanes)+32)`;
 Softmax `m·(3·ceil(n/lanes)+65)`; Transpose `m·n`; A-load
 `rows·cols + rows·(1 + ceil(cols·8/bus)) + 8`; A/C-store
-`rows·ceil(row_bits/bus) + rows + 8` (`row_bits` = 32·pe_cols for a C
-bank, 8·pe_rows for an A bank); SELF_TEST
+`rows·ceil(cols·row_bits_elem/bus) + rows + 8` (width-limited by the uop
+`cols`: `row_bits_elem` = 32 for a C bank, 8 for an A bank); SELF_TEST
 `4·(pe_rows·a_depth + pcols·w_depth + pe_cols·c_depth)`; HARVEST `pcols`.
 
 ### 5.3 Golden reference — `golden::run`
@@ -782,10 +837,13 @@ die      = (pe + sram + vec + fifo + router) / routing_utilization
 without running the scheduler, which the DSE must not depend on):
 
 ```
-m_t, m_tiles: the §5.2 m-tiling (only m is tiled; n, k are fit-checked)
-compute  = Σ over m-tiles (k + 2·m_t + pcols − 1)          # matmuls, §4.1
+tiles: the §5.2 3D tiling (m_t/m_tiles, n_t/n_tiles, k_t/k_tiles)
+compute  = Σ over (m,n,k) sub-tiles (k_j + 2·m_j + pcols − 1)   # §4.1
            + the vec counts from §4.3
-dma_bytes: MatMul m·k + k·n + 4·m·n;
+dma_bytes: MatMul n_tiles·m·k + m_tiles·k·n + 4·m·n
+           # A re-loaded per n-tile, W re-loaded per m-tile (the 3D
+           # lowering, §5.2); the C output is counted unconditionally
+           # (it is stored only for the model output — approximation);
            SwiGLU 2·n·m + 2·(2n·n) + m·n;
            FusedAttention m·d + 4·d·d + 4·m·d;
            RmsNorm/Softmax 0  (in-chip re-pack traffic is not counted)
@@ -793,11 +851,13 @@ dma      = max(⌈dma_bytes/(bus/8)⌉, ⌈dma_bytes/offchip_bytes_per_cycle⌉)
 layer    = max(compute, dma) + 2·nops
 ```
 
-with `nops` = the standard lowering's op count (MatMul: `2·m_tiles+3`;
-SwiGLU: `4·m_tiles+10`; RmsNorm/Softmax: `2`; FusedAttention:
-`heads·(14+9)+3` — program ops plus one DMA per operand block). The model
-total is `Σ over layers`; deliberately pessimistic, but every candidate is
-scored with the same formula, so the ranking is consistent.
+with `sub = m_tiles·n_tiles·k_tiles` and `nops` = the standard 3D
+lowering's uop count (MatMul: `3·sub + (1 if output) + 3`; SwiGLU:
+`6·sub + 3`; RmsNorm/Softmax: `2`; FusedAttention: `heads·(3·Σsub + 11)
++ 3` — A-load/W-load/compute per sub-tile, the output C-store per (m,n)
+strip, plus the program frame). The model total is `Σ over layers`;
+deliberately pessimistic, but every candidate is scored with the same
+formula, so the ranking is consistent.
 
 `explore(model, tech) -> Report`: evaluates all candidates, rejects
 infeasible (area or tile fit) with a reason, selects minimum total cycles,

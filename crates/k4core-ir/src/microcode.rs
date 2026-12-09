@@ -102,8 +102,12 @@ pub struct MicroOp {
     pub flags: u8,
     /// K-tile depth.
     pub k_t: u16,
-    /// K offset (element index) within the operand tensors.
+    /// K offset (element index) within the operand tensors (COMPUTE_TILE).
     pub k_off: u16,
+    /// Off-chip row pitch in bytes (DMA ops only). `0` for non-DMA uops; for
+    /// a DMA uop it shares the `k_off` bit slot (`w1[16:32]`) — the two are
+    /// mutually exclusive by op kind, so only one is ever meaningful.
+    pub stride: u16,
     /// M offset (element index).
     pub m_off: u16,
     /// N offset (element index).
@@ -144,15 +148,18 @@ impl MicroOp {
     }
 
     /// DMA load with an explicit transfer shape: `rows` rows of `cols`
-    /// columns each (bytes for A/W loads, 32-bit words for C stores). The
-    /// hardware derives the byte remainder from `rows * cols`; `len` is set
-    /// to that product for bookkeeping.
-    pub fn dma_load_shape(dst: u8, ext_addr: u32, rows: u16, cols: u16) -> Self {
+    /// columns each (bytes for A/W loads, 32-bit words for C stores), with an
+    /// off-chip row pitch `stride` in bytes. `stride == cols` is the
+    /// contiguous (row-major) case; a larger `stride` reads a sub-tile of a
+    /// wider off-chip region. The hardware derives the byte remainder from
+    /// `rows * cols`; `len` is set to that product for bookkeeping.
+    pub fn dma_load_shape(dst: u8, ext_addr: u32, rows: u16, cols: u16, stride: u16) -> Self {
         MicroOp {
             kind: UopKind::DmaLoad,
             dst,
             m_off: rows,
             n_off: cols,
+            stride,
             len: u32::from(rows) * u32::from(cols),
             ..Self::nop()
         }
@@ -160,12 +167,15 @@ impl MicroOp {
     }
 
     /// DMA store with an explicit transfer shape (see [`Self::dma_load_shape`]).
-    pub fn dma_store_shape(src: u8, ext_addr: u32, rows: u16, cols: u16) -> Self {
+    /// `cols` is in elements (32-bit words for C stores, bytes for A stores);
+    /// `stride` is the off-chip row pitch in bytes.
+    pub fn dma_store_shape(src: u8, ext_addr: u32, rows: u16, cols: u16, stride: u16) -> Self {
         MicroOp {
             kind: UopKind::DmaStore,
             src,
             m_off: rows,
             n_off: cols,
+            stride,
             len: u32::from(rows) * u32::from(cols),
             ..Self::nop()
         }
@@ -238,6 +248,7 @@ impl MicroOp {
             flags: 0,
             k_t: 0,
             k_off: 0,
+            stride: 0,
             m_off: 0,
             n_off: 0,
             m_t: 0,
@@ -269,14 +280,20 @@ impl MicroOp {
 
     // ---- encoding ----
 
-    /// Encode to 6 little-endian u32 words.
+    /// Encode to 6 little-endian u32 words. `w1[16:32]` carries `k_off` for
+    /// COMPUTE_TILE and the DMA row `stride` for the DMA ops (mutually
+    /// exclusive by kind).
     pub fn to_words(&self) -> [u32; UOP_WORDS] {
+        let w1_hi = match self.kind {
+            UopKind::DmaLoad | UopKind::DmaStore => u32::from(self.stride),
+            _ => u32::from(self.k_off),
+        };
         [
             (self.kind as u32)
                 | (u32::from(self.dst) << 8)
                 | (u32::from(self.src) << 16)
                 | (u32::from(self.flags) << 24),
-            u32::from(self.k_t) | (u32::from(self.k_off) << 16),
+            u32::from(self.k_t) | (w1_hi << 16),
             u32::from(self.m_off) | (u32::from(self.n_off) << 16),
             u32::from(self.m_t)
                 | (u32::from(self.n_t) << 8)
@@ -294,7 +311,13 @@ impl MicroOp {
         let src = (w[0] >> 16) as u8;
         let flags = (w[0] >> 24) as u8;
         let k_t = w[1] as u16;
-        let k_off = (w[1] >> 16) as u16;
+        let w1_hi = (w[1] >> 16) as u16;
+        // `w1[16:32]` is `k_off` for COMPUTE_TILE and the DMA row `stride`
+        // for the DMA ops.
+        let (k_off, stride) = match kind {
+            UopKind::DmaLoad | UopKind::DmaStore => (0, w1_hi),
+            _ => (w1_hi, 0),
+        };
         let m_off = w[2] as u16;
         let n_off = (w[2] >> 16) as u16;
         let m_t = w[3] as u8;
@@ -325,6 +348,7 @@ impl MicroOp {
             flags,
             k_t,
             k_off,
+            stride,
             m_off,
             n_off,
             m_t,
@@ -407,6 +431,28 @@ mod tests {
         let mut w = MicroOp::nop().to_words();
         w[5] = 0x1; // unaligned ext addr
         assert!(MicroOp::from_words(w).is_err());
+    }
+
+    #[test]
+    fn dma_stride_round_trip() {
+        // A strided A-load (16-byte sub-rows of a 64-byte-wide region) and a
+        // strided C-store (16-word sub-rows of a 64-word Int32 region).
+        let ops = vec![
+            MicroOp::dma_load_shape(BANK_A0, 0x1000, 16, 16, 64),
+            MicroOp::dma_store_shape(BANK_C0, 0x2000, 16, 16, 256),
+            MicroOp::dma_load_shape(BANK_W0, 0, 8, 8, 8), // contiguous: stride == cols
+        ];
+        for op in ops {
+            let back = MicroOp::from_words(op.to_words()).expect("decodes");
+            assert_eq!(op, back, "round trip for {op:?}");
+        }
+        // The stride round-trips and the compute k_off is independent of it.
+        let ld = MicroOp::dma_load_shape(BANK_A0, 0, 16, 16, 64);
+        assert_eq!(ld.stride, 64);
+        assert_eq!(ld.k_off, 0);
+        let comp = MicroOp::compute(BANK_C0, true, 1, 2, 3, 4, 5, 6);
+        assert_eq!(comp.k_off, 3);
+        assert_eq!(comp.stride, 0);
     }
 
     #[test]

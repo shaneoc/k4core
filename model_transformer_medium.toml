@@ -3,11 +3,13 @@
 # it exists to sweep the 4-16 mm² budgets.
 #
 # Fit notes (doc §5.2, `ir::tiling`):
-# - The d=512 embedding is decomposed into width-64 matmul stages: every
-#   matmul must satisfy n <= pe_cols and k <= pe_rows (grid max 64), and a
-#   k >= 261 reduction would need a >15-bit quantization shift (the 4-bit
-#   uop shift field) — so no d=512 matmul can appear directly.
-# - No FusedAttention: S is m x m = 256 x 256, which exceeds pe_cols.
+# - The d=512 embedding is decomposed into width-64 matmul stages. With
+#   3D tiling (k-tiles in the C bank) and the 5-bit quantization shift a
+#   direct k=512 reduction would be feasible (ss_shift = 22 <= 31); the
+#   staged form keeps the per-layer off-chip traffic modest for the
+#   4-16 mm² sweep.
+# - No FusedAttention: S is a live m x m = 256 x 256 C region, which
+#   cannot be n-tiled and exceeds pe_cols (grid max 64).
 # - RmsNorm{256, 64} reads a C region of 256 rows, so the selected config
 #   needs c_slice_depth >= 256 (at pe_cols = 64: c_depth = acc_kb*4, so
 #   acc_sram_kb >= 64).

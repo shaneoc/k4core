@@ -29,10 +29,12 @@ fn transformer_block_dse() {
     let t = tech(4.0);
 
     let r = explore(model, &t).expect("feasible");
-    // Only (pe_rows, pe_cols) = (64, 64) fits the attention (k=d=64,
-    // n=d=64); the sweep then trades SRAM/bus within the budget.
-    assert_eq!(r.selected.config.pe_rows, 64, "k=d needs pe_rows=64");
-    assert_eq!(r.selected.config.pe_cols, 64, "n=d needs pe_cols=64");
+    // 3D tiling makes every (pe_rows >= m=32, pe_cols >= d=64) grid point
+    // feasible (QKV/O k-tile); the sweep still selects the 64x64 shape —
+    // the largest array amortizes the per-tile k-sweep and the live-C
+    // widths (d=64, m=32) fit bank-wide without n/m tiling.
+    assert_eq!(r.selected.config.pe_rows, 64, "64x64 wins the cycle sweep");
+    assert_eq!(r.selected.config.pe_cols, 64, "n=d=64 fits bank-wide");
     assert!(r.candidates_feasible > 0);
     assert!(r.candidates_feasible < r.candidates_total);
     assert!(r.rejected_fit > 0, "smaller PE shapes must be rejected");
