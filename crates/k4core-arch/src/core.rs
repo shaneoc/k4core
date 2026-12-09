@@ -106,7 +106,7 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let arr_pe_test = b.input("arr_pe_test", 1)?;
     let vec_go = b.input("vec_go", 1)?;
     let vec_op = b.input("vec_op", 4)?;
-    let vec_shift = b.input("vec_shift", 4)?;
+    let vec_shift = b.input("vec_shift", 5)?;
     let vec_m = b.input("vec_m", 16)?;
     let vec_n = b.input("vec_n", 16)?;
     let vec_dst = b.input("vec_dst", 3)?;
@@ -293,7 +293,7 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
 
     // Shape/control latches (launch edge only)
     let h_vop = b.reg_new("v_op", Word::from_u64(0, 4), Some(vec_launch))?;
-    let h_vsh = b.reg_new("v_shift", Word::from_u64(0, 4), Some(vec_launch))?;
+    let h_vsh = b.reg_new("v_shift", Word::from_u64(0, 5), Some(vec_launch))?;
     let h_vm = b.reg_new("v_m", Word::from_u64(0, 16), Some(vec_launch))?;
     let h_vn = b.reg_new("v_n", Word::from_u64(0, 16), Some(vec_launch))?;
     let h_vdst = b.reg_new("v_dst", Word::from_u64(0, 3), Some(vec_launch))?;

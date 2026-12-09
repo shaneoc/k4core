@@ -84,7 +84,7 @@ pub fn build_npu(ctx: &mut Context, cfg: &HwConfig, uop_count: u32) -> Result<()
         ("arr_pe_test", placeholder(&mut b, &mut ph, 1)?),
         ("vec_go", placeholder(&mut b, &mut ph, 1)?),
         ("vec_op", placeholder(&mut b, &mut ph, 4)?),
-        ("vec_shift", placeholder(&mut b, &mut ph, 4)?),
+        ("vec_shift", placeholder(&mut b, &mut ph, 5)?),
         ("vec_m", placeholder(&mut b, &mut ph, 16)?),
         ("vec_n", placeholder(&mut b, &mut ph, 16)?),
         ("vec_dst", placeholder(&mut b, &mut ph, 3)?),

@@ -204,7 +204,7 @@ One uop = 192 bits = 6×u32 words (little-endian):
 w0: op(8) | dst(8) | src(8) | flags(8)
 w1: k_t(16) | k_off(16)
 w2: m_off(16) | n_off(16)
-w3: m_t(8) | n_t(8) | vec_op(4) | shift(4) | rsvd(8)
+w3: m_t(8) | n_t(8) | vec_op(4) | shift(5) | rsvd(7)
 w4: len(32)
 w5: ext_addr(32)
 ```
@@ -226,7 +226,7 @@ Bank ids are in the **microcode space and unified across every unit** (DMA,
 `COMPUTE_TILE`, and the vector pipe's `dst`/`src`): 0=W0, 1=W1, 2=A0, 3=A1,
 4=C0, 5=C1 (double-buffered pairs).
 `vec_op` (4 bits): 0=ScaleShift(out8), 1=SiLU, 2=RmsNorm, 3=Softmax,
-4=Transpose, 5=SwiGLU, 6=Extend; `shift` (4 bits) parameterizes
+4=Transpose, 5=SwiGLU, 6=Extend; `shift` (5 bits, 0..=31) parameterizes
 ScaleShift/Softmax.
 For `VEC_POST`, `m_off`/`n_off` carry the region shape (m, n).
 SwiGLU reads the `src` C bank (silued gate, Int16-in-C domain) and the
@@ -664,9 +664,9 @@ evictions). In-place ops use `out == in1`. Lowerings:
 
 Scale shifts (`ir::fp::shift_to_bits`): a k-deep Int8×Int8 accumulator has
 |acc| ≤ k·127², so `shift_to_bits(k, out) = clamp(ceil_log2(k·16129) + 1
-− out, 0, 31)`. The uop `shift` field is 4 bits, so a matmul whose
-quantization needs more than 15 (k = 512 at Int8 out) is rejected at
-tiling with a reason.
+− out, 0, 31)`. The uop `shift` field is 5 bits (0..=31), matching the
+clamp, so the quantization shift always fits and a matmul's k is bounded
+by the tile geometry below, not the shift field.
 
 ### 5.2 Plan & scheduler — `Program + HwConfig -> (TensorPlan, Schedule)`
 
@@ -687,8 +687,9 @@ tiled — `m_t = min(m, pe_rows, a_depth, c_depth)`,
 min-clamped): `n ≤ pe_cols` (the C store is bank-wide — `pe_cols` words
 per offchip row, so the output width cannot be tiled), `k ≤ pe_rows` and
 `k` ≤ the A/W slice depths (one A-slice per k element; the tile reads
-bank address (0,0)), and `shift_to_bits(k, 8) ≤ 15` (the 4-bit uop shift
-field). A live C output region cannot be m-tiled at all (there is no
+bank address (0,0)). The 5-bit `shift` field (0..=31) matches the
+`shift_to_bits` clamp, so the quantization shift always fits. A live C
+output region cannot be m-tiled at all (there is no
 C load): `m > m_t` with a live dst is a hard error. `vec_fit` checks the
 vec ops the same way (ScaleShift/Softmax: C-read + A-write fit;
 SiLU/RmsNorm: C-read fit, RmsNorm `n < 2^10`; Transpose: the (n,m)

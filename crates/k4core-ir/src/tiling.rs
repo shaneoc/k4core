@@ -72,12 +72,15 @@ pub fn matmul_tiles(m: u32, n: u32, k: u32, cfg: &HwConfig) -> Result<MatMulTile
         );
     }
     // The quantizing ScaleShift after this matmul shifts the Int32 C region
-    // by `shift_to_bits(k, 8)`; the uop `shift` field is 4 bits.
+    // by `shift_to_bits(k, 8)`; the uop `shift` field is 5 bits (0..=31).
+    // `shift_to_bits` clamps to 31, so with the 5-bit field the shift is no
+    // longer the binding constraint on k (that is now the geometry above);
+    // the guard remains as a net in case the clamp is ever raised.
     let ss_shift = shift_to_bits(k, 8);
-    if ss_shift > 15 {
+    if ss_shift > 31 {
         bail!(
             "matmul k={k}: the output quantization needs a {ss_shift}-bit shift, \
-             which does not fit the 4-bit uop shift field (k <= 256 here)"
+              which does not fit the 5-bit uop shift field"
         );
     }
     let m_t = (m.min(cfg.pe_rows))
@@ -337,8 +340,9 @@ mod tests {
 
     #[test]
     fn matmul_tiles_shift_bound() {
-        // A config that can express a deep k (pe_rows=512, A-depth 512):
-        // the 4-bit uop shift field bounds the quantization shift.
+        // A config that can express a deep k (pe_rows=512, A-depth 512).
+        // The 5-bit uop shift field holds 0..=31 and `shift_to_bits` clamps
+        // to 31, so k is bounded by geometry here, not the shift field.
         let mut c = cfg();
         c.pe_rows = 512;
         c.act_sram_kb = 256; // A-depth = 256KiB*8 / (512*8) = 512
@@ -346,10 +350,9 @@ mod tests {
             matmul_tiles(8, 8, 256, &c).is_ok(),
             "k=256 -> 15-bit shift fits"
         );
-        let err = matmul_tiles(8, 8, 512, &c).expect_err("k=512 needs a 16-bit shift");
         assert!(
-            err.to_string().contains("shift"),
-            "k=512 -> 16-bit shift: {err}"
+            matmul_tiles(8, 8, 512, &c).is_ok(),
+            "k=512 -> 16-bit shift now fits the 5-bit field"
         );
     }
 

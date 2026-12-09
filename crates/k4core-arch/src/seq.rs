@@ -61,7 +61,7 @@ pub fn build_seq(ctx: &mut Context, uop_count: u32) -> Result<()> {
     let o_arr_bank = b.output("arr_bank", 1)?;
     let o_vec_go = b.output("vec_go", 1)?;
     let o_vec_op = b.output("vec_op", 4)?;
-    let o_vec_shift = b.output("vec_shift", 4)?;
+    let o_vec_shift = b.output("vec_shift", 5)?;
     let o_vec_m = b.output("vec_m", 16)?;
     let o_vec_n = b.output("vec_n", 16)?;
     let o_vec_dst = b.output("vec_dst", 3)?;
@@ -136,7 +136,7 @@ pub fn build_seq(ctx: &mut Context, uop_count: u32) -> Result<()> {
     let d_mt = slc(&mut b, "d_mt", &uop_q, 96, 104)?;
     let d_nt = slc(&mut b, "d_nt", &uop_q, 104, 112)?;
     let d_vop = slc(&mut b, "d_vop", &uop_q, 112, 116)?;
-    let d_shift = slc(&mut b, "d_shift", &uop_q, 116, 120)?;
+    let d_shift = slc(&mut b, "d_shift", &uop_q, 116, 121)?;
     let d_ext = slc(&mut b, "d_ext", &uop_q, 160, 192)?;
 
     let is_load = onehot(&mut b, "k_load", &d_op, 0)?;
@@ -269,7 +269,7 @@ pub fn build_seq(ctx: &mut Context, uop_count: u32) -> Result<()> {
 
     let h_vop = b.reg_new("vec_op_q", Word::from_u64(0, 4), Some(vec_launch))?;
     let vop_q = b.reg_finish(h_vop, &d_vop)?;
-    let h_vsh = b.reg_new("vec_shift_q", Word::from_u64(0, 4), Some(vec_launch))?;
+    let h_vsh = b.reg_new("vec_shift_q", Word::from_u64(0, 5), Some(vec_launch))?;
     let vsh_q = b.reg_finish(h_vsh, &d_shift)?;
     let h_vm = b.reg_new("vec_m_q", Word::from_u64(0, 16), Some(vec_launch))?;
     let vm_q = b.reg_finish(h_vm, &d_moff)?;

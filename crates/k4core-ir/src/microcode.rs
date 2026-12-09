@@ -6,7 +6,7 @@
 //! w0: op(8) | dst(8) | src(8) | flags(8)
 //! w1: k_t(16) | k_off(16)
 //! w2: m_off(16) | n_off(16)
-//! w3: m_t(8) | n_t(8) | vec_op(4) | shift(4) | rsvd(8)
+//! w3: m_t(8) | n_t(8) | vec_op(4) | shift(5) | rsvd(7)
 //! w4: len(32)            # bytes for DMA ops
 //! w5: ext_addr(32)       # 4-byte-aligned offchip address
 //! ```
@@ -114,7 +114,7 @@ pub struct MicroOp {
     pub n_t: u8,
     /// Vector-post op selector (4 bits).
     pub vec_op: u8,
-    /// Shift parameter (ScaleShift / Softmax), 4 bits.
+    /// Shift parameter (ScaleShift / Softmax), 5 bits (0..=31).
     pub shift: u8,
     /// Byte length (DMA ops).
     pub len: u32,
@@ -300,7 +300,7 @@ impl MicroOp {
         let m_t = w[3] as u8;
         let n_t = (w[3] >> 8) as u8;
         let vec_op = ((w[3] >> 16) as u8) & 0xf;
-        let shift = ((w[3] >> 20) as u8) & 0xf;
+        let shift = ((w[3] >> 20) as u8) & 0x1f;
         let len = w[4];
         let ext_addr = w[5];
 
@@ -310,8 +310,8 @@ impl MicroOp {
         if src >= BANK_COUNT {
             bail!("uop bank id {src} out of range");
         }
-        if w[3] >> 24 != 0 {
-            bail!("uop reserved bits must be zero, got {}", w[3] >> 24);
+        if w[3] >> 25 != 0 {
+            bail!("uop reserved bits must be zero, got {}", w[3] >> 25);
         }
         if ext_addr & 0x3 != 0 {
             bail!("uop ext_addr {ext_addr:#x} not 4-byte aligned");
@@ -358,6 +358,7 @@ mod tests {
             MicroOp::compute(BANK_C1, false, 0, 0, 0, 4, 4, 3),
             MicroOp::vec_post(BANK_C0, BANK_C1, VecKind::SwiGLU, 0, 32, 128),
             MicroOp::vec_post(BANK_C0, BANK_C0, VecKind::Softmax, 14, 32, 64),
+            MicroOp::vec_post(BANK_C0, BANK_C0, VecKind::Softmax, 31, 32, 64), // 5-bit max
             MicroOp::vec_post(BANK_A0, BANK_A0, VecKind::ScaleShift, 13, 32, 64),
             MicroOp::vec_post(BANK_C1, BANK_A0, VecKind::Extend, 0, 32, 8),
             MicroOp::self_test(),
@@ -397,8 +398,11 @@ mod tests {
         assert!(MicroOp::from_words(w).is_err());
 
         let mut w = MicroOp::nop().to_words();
-        w[3] |= 1 << 24; // reserved bits
+        w[3] |= 1 << 25; // reserved bits (shift is now 5 bits, w3[24:20])
         assert!(MicroOp::from_words(w).is_err());
+        // A 5-bit-max shift is valid and round-trips.
+        let op = MicroOp::vec_post(BANK_C0, BANK_C0, VecKind::Softmax, 31, 4, 4);
+        assert_eq!(MicroOp::from_words(op.to_words()).expect("decodes"), op);
 
         let mut w = MicroOp::nop().to_words();
         w[5] = 0x1; // unaligned ext addr
