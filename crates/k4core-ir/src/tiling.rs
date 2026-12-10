@@ -125,9 +125,19 @@ pub fn a_slot_reloadable(cfg: &HwConfig, into_w: bool) -> bool {
 /// (the C read, plus the A read/write when the op touches the A bank) and
 /// `m_s = min(m, c_depth[, a_depth])`, C-loading (or A-loading) each strip
 /// from its off-chip region. They therefore fit any region width — the strip
-/// only needs a non-degenerate bank geometry. Row-reduction ops (Softmax,
-/// RmsNorm) and Transpose read or write whole bank rows and keep the
-/// bank-width bounds.
+/// only needs a non-degenerate bank geometry.
+///
+/// The row-reduction ops (RmsNorm, Softmax) fit any region width except one
+/// Softmax case: when `n` exceeds the C bank row (`pe_cols`) the scheduler
+/// runs the per-row multi-strip protocol (doc §4.3) — each row is a
+/// `m = 1` sequence of flag-mode uops that C-loads the n-strips (strip width
+/// `pe_cols` for RmsNorm, `min(pe_cols, pe_rows)` for Softmax), accumulates
+/// the row scalar across them, runs the shared divider once, and
+/// scales/stores the strips. Their other bounds are the 54-bit dividend
+/// (RmsNorm: `n < 2^14`) and non-degenerate bank geometry. Softmax rejects
+/// `pe_rows < n <= pe_cols`: the C input stays bank-only (no region to
+/// strip-load) and the pipe's A write has no column offset. Transpose reads
+/// or writes whole bank rows and keeps the bank-width bounds.
 pub fn vec_fit(kind: VecKind, m: u32, n: u32, cfg: &HwConfig) -> Result<()> {
     if m == 0 || n == 0 {
         bail!(
@@ -205,17 +215,46 @@ pub fn vec_fit(kind: VecKind, m: u32, n: u32, cfg: &HwConfig) -> Result<()> {
         VecKind::ScaleShift => strip(true)?,
         // C read (Int16 domain) -> C write (Int16 word), in place; strips.
         VecKind::Silu => strip(false)?,
-        // C read -> C write, two passes; the n*2^40 dividend is 50 bits.
+        // C read (Int8) -> C write (Int8 word), two passes (SS + scale); the
+        // n*2^40 dividend is 54 bits, so n < 2^14. A wide region (n > pe_cols)
+        // runs the per-row multi-strip protocol (doc §4.3): the row sum
+        // accumulates across C-loaded n-strips, the divider runs once per row.
         VecKind::RmsNorm => {
-            c_read(m, n)?;
-            if n >= 1 << 10 {
-                bail!("RmsNorm: n={n} must be < 2^10 (the row-sum dividend n*2^40 is 50 bits)");
+            if n >= 1 << 14 {
+                bail!(
+                    "RmsNorm: n={n} must be < 2^14 (the row-sum dividend n*2^40 \
+                     is 54 bits)"
+                );
+            }
+            if n <= cfg.pe_cols {
+                c_read(m, n)?;
+            } else {
+                strip(false)?;
             }
         }
-        // C read (Int32) -> A write (Int8 byte), three passes.
+        // C read (Int32) -> A write (Int8 byte), three passes (max + exp/sum +
+        // normalize). A wide region (n > pe_cols) stages its C input in a
+        // CSlot region and runs the per-row multi-strip protocol: the row max
+        // and the exp sum accumulate across C-loaded n-strips, the divider
+        // runs once per row, and the A output stores per n-strip.
         VecKind::Softmax => {
-            c_read(m, n)?;
-            a_rw(m, n)?;
+            if n <= cfg.pe_cols && n <= cfg.pe_rows {
+                c_read(m, n)?;
+                a_rw(m, n)?;
+            } else if n > cfg.pe_cols {
+                strip(true)?;
+            } else {
+                // n <= pe_cols but n > pe_rows: the C input stays bank-only
+                // (no region to strip-load) and the pipe's A write has no
+                // column offset (one A slice per column) — not expressible.
+                bail!(
+                    "Softmax: n={n} fits the C row (pe_cols={}) but not the \
+                     A row (pe_rows={}) — the A output has no column offset \
+                     and the bank-only C input cannot be strip-loaded",
+                    cfg.pe_cols,
+                    cfg.pe_rows
+                );
+            }
         }
         // (m,n) C read -> (n,m) C write.
         VecKind::Transpose => {
@@ -395,8 +434,26 @@ mod tests {
     fn vec_fit_rules() {
         let c = cfg();
         assert!(vec_fit(VecKind::Softmax, 8, 8, &c).is_ok());
-        assert!(vec_fit(VecKind::Softmax, 8, 16, &c).is_err(), "n > pe_cols");
+        // Wide Softmax (n > pe_cols) fits via the per-row multi-strip
+        // protocol.
+        assert!(vec_fit(VecKind::Softmax, 8, 16, &c).is_ok(), "wide strips");
+        assert!(
+            vec_fit(VecKind::Softmax, 8, 1024, &c).is_ok(),
+            "wide strips"
+        );
         assert!(vec_fit(VecKind::RmsNorm, 8, 8, &c).is_ok());
+        // Wide RmsNorm (n > pe_cols) fits via the per-row multi-strip
+        // protocol, up to the 54-bit dividend bound n < 2^14.
+        assert!(vec_fit(VecKind::RmsNorm, 8, 32, &c).is_ok(), "wide strips");
+        assert!(
+            vec_fit(VecKind::RmsNorm, 8, 1024, &c).is_ok(),
+            "wide strips"
+        );
+        assert!(vec_fit(VecKind::RmsNorm, 8, 8192, &c).is_ok(), "n = 2^13");
+        assert!(
+            vec_fit(VecKind::RmsNorm, 8, 16384, &c).is_err(),
+            "n >= 2^14"
+        );
         assert!(
             vec_fit(VecKind::Transpose, 16, 8, &c).is_err(),
             "out width m=16 > 8"
@@ -410,21 +467,23 @@ mod tests {
         assert!(vec_fit(VecKind::Extend, 8, 512, &c).is_ok(), "strips");
         assert!(vec_fit(VecKind::Extend, 8, 8, &c).is_ok());
 
-        // Wider config: exercise the Softmax A-write rule (n must fit the A
-        // bank's pe_rows slices) and the RmsNorm n < 2^10 dividend rule.
+        // Wider config: the narrow (single-uop) Softmax path needs n to fit
+        // both bank widths; beyond that the wide-strip path takes over.
         let mut w = cfg();
         w.pe_cols = 16;
         w.acc_sram_kb = 1024; // C depth for n=1024+ rows-of-cols
         assert!(vec_fit(VecKind::Softmax, 8, 8, &w).is_ok());
+        // n=16: pe_rows=8 < n <= pe_cols=16 — the C input stays bank-only
+        // (no region to strip-load) and the A write has no column offset.
         assert!(
             vec_fit(VecKind::Softmax, 8, 16, &w).is_err(),
-            "n=16 > pe_rows=8 (A write)"
+            "n=16: pe_rows < n <= pe_cols is not expressible"
         );
         w.pe_rows = 16;
-        assert!(vec_fit(VecKind::Softmax, 8, 16, &w).is_ok());
+        assert!(vec_fit(VecKind::Softmax, 8, 16, &w).is_ok(), "narrow");
         w.pe_cols = 2048;
         w.pe_rows = 2048;
-        assert!(vec_fit(VecKind::RmsNorm, 8, 1024, &w).is_err(), "n >= 2^10");
+        assert!(vec_fit(VecKind::RmsNorm, 8, 1024, &w).is_ok());
         assert!(vec_fit(VecKind::RmsNorm, 8, 512, &w).is_ok());
     }
 

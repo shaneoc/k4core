@@ -73,17 +73,20 @@ fn transformer_medium_dse() {
     assert_eq!(r.selected.rows.len(), 8);
     assert!(r.tops > 0.0);
 
-    // 1 mm² budget: feasible, but only the slimmest shape. RmsNorm{256,64}
-    // is bank-wide (pe_cols >= 64, c_depth >= 256 -> acc_sram_kb >= 64);
-    // SwiGLU{256,32} strip-schedules its A side (strips min(n, pe_rows)
-    // wide), so pe_rows need not reach n=32. The 16x64 config (~0.74 mm²
-    // die) is the only candidate under budget.
+    // 1 mm² budget: the wide RmsNorm changes the shape. RmsNorm{256,64}
+    // with pe_cols=32 now runs the per-row multi-strip protocol (n=64 >
+    // pe_cols) instead of forcing the old bank-wide c_depth >= 256
+    // (acc_sram_kb >= 64), so a small C scratchpad suffices. The sweep
+    // selects 64x32 (~0.79 mm² die): pe_rows=64 amortizes the matmul
+    // k-sweep and the n=64 stages n-tile at pe_cols=32.
     let r1 = explore(model, &tech(1.0)).expect("feasible at 1 mm²");
-    assert_eq!(r1.selected.config.pe_rows, 16, "only 16 rows fit 1 mm²");
-    assert_eq!(r1.selected.config.pe_cols, 64);
+    assert_eq!(
+        r1.selected.config.pe_rows, 64,
+        "64 rows amortize the k-sweep"
+    );
+    assert_eq!(r1.selected.config.pe_cols, 32, "n=64 n-tiles at pe_cols=32");
     assert!(
-        r1.selected.config.acc_sram_kb >= 64,
-        "c_depth >= 256 needs acc_sram_kb >= 64, got {}",
-        r1.selected.config.acc_sram_kb
+        r1.selected.area.die / 1e6 <= 1.0 + 1e-9,
+        "within the 1 mm² budget"
     );
 }

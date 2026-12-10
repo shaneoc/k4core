@@ -33,7 +33,9 @@
 
 use anyhow::{anyhow, bail, ensure, Result};
 use k4core_ir::microcode::{
-    MicroOp, UopKind, VecKind, BANK_A0, BANK_A1, BANK_C0, BANK_C1, BANK_W0, BANK_W1,
+    MicroOp, UopKind, VecKind, BANK_A0, BANK_A1, BANK_C0, BANK_C1, BANK_W0, BANK_W1, VEC_DIV_STEPS,
+    VEC_FLAG_ACCUM, VEC_FLAG_ACCUM_SE, VEC_FLAG_APPLY, VEC_FLAG_COMPUTE, VEC_FLAG_RESET,
+    VEC_ISQ_STEPS, VEC_SMX_DIV_STEPS,
 };
 use k4core_ir::tiling::{matmul_tiles, vec_fit};
 use k4core_ir::HwConfig;
@@ -109,45 +111,112 @@ impl Schedule {
                         u.k_t
                     );
                 }
-                UopKind::VecPost => match u.vec_kind()? {
-                    VecKind::ScaleShift | VecKind::Softmax => {
-                        ensure!(
-                            is_c(u.src) && is_a(u.dst),
-                            "uop {i}: {:?} reads a C bank and writes an A bank",
-                            u.vec_kind()?
-                        );
+                UopKind::VecPost => {
+                    check_vec_mode(i, u)?;
+                    match u.vec_kind()? {
+                        VecKind::ScaleShift | VecKind::Softmax => {
+                            ensure!(
+                                is_c(u.src) && is_a(u.dst),
+                                "uop {i}: {:?} reads a C bank and writes an A bank",
+                                u.vec_kind()?
+                            );
+                        }
+                        VecKind::Silu | VecKind::RmsNorm => {
+                            ensure!(
+                                is_c(u.src) && is_c(u.dst),
+                                "uop {i}: {:?} is a C-bank operation",
+                                u.vec_kind()?
+                            );
+                        }
+                        VecKind::Extend => {
+                            ensure!(
+                                is_a(u.src) && is_c(u.dst),
+                                "uop {i}: Extend reads an A bank and writes a C bank"
+                            );
+                        }
+                        VecKind::Transpose => {
+                            ensure!(
+                                is_c(u.src) && is_c(u.dst) && u.src != u.dst,
+                                "uop {i}: Transpose needs two disjoint C banks"
+                            );
+                        }
+                        VecKind::SwiGLU => {
+                            ensure!(
+                                is_c(u.src) && is_a(u.dst),
+                                "uop {i}: SwiGLU reads the gate from C and the up from A"
+                            );
+                        }
                     }
-                    VecKind::Silu | VecKind::RmsNorm => {
-                        ensure!(
-                            is_c(u.src) && is_c(u.dst),
-                            "uop {i}: {:?} is a C-bank operation",
-                            u.vec_kind()?
-                        );
-                    }
-                    VecKind::Extend => {
-                        ensure!(
-                            is_a(u.src) && is_c(u.dst),
-                            "uop {i}: Extend reads an A bank and writes a C bank"
-                        );
-                    }
-                    VecKind::Transpose => {
-                        ensure!(
-                            is_c(u.src) && is_c(u.dst) && u.src != u.dst,
-                            "uop {i}: Transpose needs two disjoint C banks"
-                        );
-                    }
-                    VecKind::SwiGLU => {
-                        ensure!(
-                            is_c(u.src) && is_a(u.dst),
-                            "uop {i}: SwiGLU reads the gate from C and the up from A"
-                        );
-                    }
-                },
-                UopKind::SelfTest | UopKind::Harvest | UopKind::Nop | UopKind::Halt => {}
+                }
+                UopKind::LoopBegin => {
+                    ensure!(u.len >= 1, "uop {i}: loop trip count must be >= 1");
+                }
+                UopKind::LoopEnd
+                | UopKind::SelfTest
+                | UopKind::Harvest
+                | UopKind::Nop
+                | UopKind::Halt => {}
             }
         }
+        verify_loop_structure(uops)?;
         Ok(())
     }
+}
+
+/// Verify the hardware-loop structure of a uop list: `LOOP_BEGIN`/`LOOP_END`
+/// are balanced and nested (depth <= `LOOP_DEPTH`), every `LOOP_BEGIN` has a
+/// trip count >= 1, and no `HALT` sits inside a loop body (a back-jump over
+/// a HALT would never fire).
+fn verify_loop_structure(uops: &[MicroOp]) -> Result<()> {
+    let mut depth: u32 = 0;
+    for (i, u) in uops.iter().enumerate() {
+        match u.kind {
+            UopKind::LoopBegin => {
+                ensure!(u.len >= 1, "uop {i}: loop trip count must be >= 1");
+                depth += 1;
+                ensure!(
+                    depth <= k4core_ir::microcode::LOOP_DEPTH,
+                    "uop {i}: loop nesting depth {depth} exceeds {}",
+                    k4core_ir::microcode::LOOP_DEPTH
+                );
+            }
+            UopKind::LoopEnd => {
+                ensure!(depth >= 1, "uop {i}: LOOP_END with no open loop");
+                depth -= 1;
+            }
+            UopKind::Halt => {
+                ensure!(depth == 0, "uop {i}: HALT inside a loop body");
+            }
+            _ => {}
+        }
+    }
+    ensure!(
+        depth == 0,
+        "unbalanced loop frames: {} open at end of program",
+        depth
+    );
+    Ok(())
+}
+
+/// Validate a `VEC_POST` uop's wide-strip mode flag: it must be `0` (legacy)
+/// or exactly one of the `VEC_FLAG_*` modes, and a non-zero mode is only
+/// legal on `RmsNorm`/`Softmax`.
+fn check_vec_mode(i: usize, u: &MicroOp) -> Result<()> {
+    if u.flags == 0 {
+        return Ok(());
+    }
+    let valid = matches!(
+        u.flags,
+        VEC_FLAG_RESET | VEC_FLAG_ACCUM | VEC_FLAG_ACCUM_SE | VEC_FLAG_COMPUTE | VEC_FLAG_APPLY
+    );
+    ensure!(valid, "uop {i}: invalid VEC_POST mode flag {:#x}", u.flags);
+    let is_row_op = matches!(u.vec_kind()?, VecKind::RmsNorm | VecKind::Softmax);
+    ensure!(
+        is_row_op,
+        "uop {i}: VEC_POST mode {:#x} is only legal on RmsNorm/Softmax",
+        u.flags
+    );
+    Ok(())
 }
 
 /// Bank-occupancy state: one tenant per bank, typed by the bank family.
@@ -175,6 +244,46 @@ struct SubTile {
     cols: u32,
 }
 
+/// A uop body under construction, tracking each DMA's per-iteration byte
+/// delta so the caller can decide whether to wrap the body in a hardware
+/// loop (`LOOP_BEGIN`/`LOOP_END`). The hardware advances the `ext_addr` of
+/// every DMA launched inside a frame by `iter · delta` per frame, so a body
+/// can be rolled only when every DMA in it steps by the *same* byte delta
+/// per iteration (the loop's `delta`).
+#[derive(Debug, Clone, Default)]
+struct Body {
+    uops: Vec<MicroOp>,
+    /// Per-iteration byte delta of each DMA, in emission order.
+    deltas: Vec<u32>,
+}
+
+impl Body {
+    fn new() -> Self {
+        Body {
+            uops: Vec::new(),
+            deltas: Vec::new(),
+        }
+    }
+
+    fn vec(&mut self, op: MicroOp) {
+        self.uops.push(op);
+    }
+
+    fn dma(&mut self, op: MicroOp, delta: u32) {
+        self.uops.push(op);
+        self.deltas.push(delta);
+    }
+
+    /// The single per-iteration byte delta shared by every DMA, when all
+    /// DMAs agree (None: no DMAs, or they disagree).
+    fn uniform_delta(&self) -> Option<u32> {
+        self.deltas
+            .first()
+            .copied()
+            .filter(|d| self.deltas.iter().all(|x| x == d))
+    }
+}
+
 struct Ctx<'a> {
     program: &'a Program,
     plan: &'a TensorPlan,
@@ -187,8 +296,10 @@ struct Ctx<'a> {
     ext_written: Vec<bool>,
     /// Per tensor: the last Program op index referencing it.
     last_use: Vec<usize>,
-    /// The C-domain output was C-stored by the matmul that produced it
-    /// (multi-tile outputs store per tile).
+    /// The C-domain output is already staged off-chip by the op that
+    /// produced it: a matmul stores per (m,n) tile, and a wide-strip
+    /// RmsNorm stores per row strip (a full-region C-store would exceed the
+    /// bank row width).
     output_c_stored: bool,
 }
 
@@ -766,6 +877,9 @@ impl<'a> Ctx<'a> {
                 // output, which is bank-wide + finalize C-store) does not.
                 if v.kind == VecKind::ScaleShift && v.n > self.cfg.pe_cols {
                     self.vec_strip_ss(i, v)?;
+                } else if v.kind == VecKind::Softmax && v.n > self.cfg.pe_cols {
+                    // Wide staged C -> A8: per-row multi-strip protocol.
+                    self.vec_strip_softmax(i, v)?;
                 } else {
                     // Bank-only live C: the pipe reads the resident row.
                     let src = self.bank_of_c(v.in1).ok_or_else(|| {
@@ -791,6 +905,9 @@ impl<'a> Ctx<'a> {
                 );
                 if v.kind == VecKind::Silu && v.n > self.cfg.pe_cols {
                     self.vec_strip_silu(i, v)?;
+                } else if v.kind == VecKind::RmsNorm && v.n > self.cfg.pe_cols {
+                    // Wide staged C, in place: per-row multi-strip protocol.
+                    self.vec_strip_rmsnorm(i, v)?;
                 } else {
                     let src = self.bank_of_c(v.in1).ok_or_else(|| {
                         anyhow!("op {i}: in1 C tensor {} is not in a C bank", v.in1)
@@ -930,6 +1047,275 @@ impl<'a> Ctx<'a> {
                 Ok(b)
             }
         }
+    }
+
+    /// Wide-strip in-place `RmsNorm` over a staged (CSlot) C region (doc
+    /// §4.3/§5.2): per row, `RESET` the row scalar, C-load + `ACCUM` each
+    /// n-strip (pass 1, `ss += Σx²`), run the divider once (`COMPUTE`,
+    /// carrying the full row width `n`), then C-load + `APPLY` + C-store
+    /// each n-strip (pass 2, `y = clamp8(x·r >> 20)`). The scalar row state
+    /// is held in pipe registers across the strip uops. The per-row body is
+    /// rolled into one hardware loop — every DMA in it steps by the region
+    /// stride per row — so an `m`-row region costs one body of uops.
+    fn vec_strip_rmsnorm(&mut self, i: usize, v: &VecOp) -> Result<()> {
+        ensure!(
+            v.out == v.in1,
+            "op {i}: wide RmsNorm must be in place (out == in1)"
+        );
+        let region = self
+            .plan
+            .region(v.in1)
+            .ok_or_else(|| anyhow!("op {i}: staged C tensor {} has no region", v.in1))?
+            .clone();
+        ensure!(
+            matches!(region.layout, RegionLayout::CSlot),
+            "op {i}: wide RmsNorm needs a CSlot region"
+        );
+        let cfg = self.cfg;
+        let n_s = cfg.pe_cols; // strip width (C-side: words per bank row)
+        let c_bank = self.c_bank_for(v.in1, i)?;
+        let n = v.n;
+        let n_strips = n.div_ceil(n_s);
+        let count = v.m;
+        let delta = region.stride; // every DMA in the body steps by this per row
+
+        let build = |row: u32| -> Body {
+            let mut b = Body::new();
+            b.vec(MicroOp::vec_post_mode(
+                c_bank,
+                c_bank,
+                VecKind::RmsNorm,
+                VEC_FLAG_RESET,
+                0,
+                1,
+                n_s as u16,
+            ));
+            // Pass 1: accumulate ss across the strips.
+            for s in 0..n_strips {
+                let col = s * n_s;
+                let cols = (n - col).min(n_s);
+                let addr = region.elem_off(cfg, row, col);
+                b.dma(
+                    MicroOp::dma_load_shape(c_bank, addr, 1, cols as u16, region.stride as u16),
+                    delta,
+                );
+                b.vec(MicroOp::vec_post_mode(
+                    c_bank,
+                    c_bank,
+                    VecKind::RmsNorm,
+                    VEC_FLAG_ACCUM,
+                    0,
+                    1,
+                    cols as u16,
+                ));
+            }
+            // One division + isqrt per row (the dividend carries the full n).
+            b.vec(MicroOp::vec_post_mode(
+                c_bank,
+                c_bank,
+                VecKind::RmsNorm,
+                VEC_FLAG_COMPUTE,
+                0,
+                1,
+                n as u16,
+            ));
+            // Pass 2: scale + store each strip.
+            for s in 0..n_strips {
+                let col = s * n_s;
+                let cols = (n - col).min(n_s);
+                let addr = region.elem_off(cfg, row, col);
+                b.dma(
+                    MicroOp::dma_load_shape(c_bank, addr, 1, cols as u16, region.stride as u16),
+                    delta,
+                );
+                b.vec(MicroOp::vec_post_mode(
+                    c_bank,
+                    c_bank,
+                    VecKind::RmsNorm,
+                    VEC_FLAG_APPLY,
+                    0,
+                    1,
+                    cols as u16,
+                ));
+                let saddr = region.elem_off(cfg, row, col);
+                b.dma(
+                    MicroOp::dma_store_shape(c_bank, saddr, 1, cols as u16, region.stride as u16),
+                    delta,
+                );
+            }
+            b
+        };
+        // Roll the per-row body into one loop (every DMA shares `delta`).
+        let probe = build(0);
+        if count >= 2 && probe.uniform_delta().is_some() {
+            self.uops.push(MicroOp::loop_begin(count, delta));
+            self.uops.extend(probe.uops);
+            self.uops.push(MicroOp::loop_end());
+        } else {
+            for r in 0..count {
+                let b = build(r);
+                self.uops.extend(b.uops);
+            }
+        }
+        self.banks[c_bank as usize] = Some(Tenant::C { t: v.out });
+        self.ext_written[v.out as usize] = true;
+        // The strip stores above already staged the whole region, so the
+        // finalize full-region C-store must not repeat it: the C bank holds
+        // one strip at a time, and a store wider than `pe_cols` would read
+        // past the bank row (doc §5.2).
+        if v.out == self.program.output {
+            self.output_c_stored = true;
+        }
+        Ok(())
+    }
+
+    /// Wide-strip `Softmax` over a staged (CSlot) C region with an A8
+    /// (ASlot) output (doc §4.3/§5.2): per row, `RESET`, C-load + `ACCUM`
+    /// each strip (pass 1, global row max), C-load + `ACCUM_SE` each strip
+    /// (pass 2, global exp sum), one division (`COMPUTE`, full row width),
+    /// then C-load + `APPLY` + A-store each strip (pass 3, normalize). The
+    /// per-row body is rolled into one hardware loop only when the C region
+    /// and A region share a row stride (every DMA must step by the same byte
+    /// delta); otherwise it is emitted per row, unrolled.
+    fn vec_strip_softmax(&mut self, i: usize, v: &VecOp) -> Result<()> {
+        let c_region = self
+            .plan
+            .region(v.in1)
+            .ok_or_else(|| anyhow!("op {i}: staged C tensor {} has no region", v.in1))?
+            .clone();
+        let a_region = self
+            .plan
+            .region(v.out)
+            .ok_or_else(|| anyhow!("op {i}: A8 tensor {} has no region", v.out))?
+            .clone();
+        ensure!(
+            matches!(c_region.layout, RegionLayout::CSlot),
+            "op {i}: wide Softmax needs a CSlot input region"
+        );
+        ensure!(
+            matches!(a_region.layout, RegionLayout::ASlot),
+            "op {i}: wide Softmax needs an ASlot output region"
+        );
+        let cfg = self.cfg;
+        // Strip width bounded by both the C read (pe_cols) and the A write
+        // (pe_rows): the pipe's A write has no column offset, so a strip
+        // must fit one A bank row.
+        let n_s = cfg.pe_cols.min(cfg.pe_rows);
+        let c_bank = self.c_bank_for(v.in1, i)?;
+        let a_bank = self.choose_a_bank(i)?;
+        self.evict_a(a_bank, i)?;
+        let n = v.n;
+        let shift = v.shift;
+        let n_strips = n.div_ceil(n_s);
+        let count = v.m;
+        // The body's DMAs step by the C stride (C-loads) and the A stride
+        // (A-stores): rollable only when they agree.
+        let rollable = c_region.stride == a_region.stride;
+        let delta = c_region.stride;
+
+        let build = |row: u32| -> Body {
+            let mut b = Body::new();
+            b.vec(MicroOp::vec_post_mode(
+                a_bank,
+                c_bank,
+                VecKind::Softmax,
+                VEC_FLAG_RESET,
+                shift,
+                1,
+                n_s as u16,
+            ));
+            // Pass 1: global row max across the strips.
+            for s in 0..n_strips {
+                let col = s * n_s;
+                let cols = (n - col).min(n_s);
+                let caddr = c_region.elem_off(cfg, row, col);
+                b.dma(
+                    MicroOp::dma_load_shape(c_bank, caddr, 1, cols as u16, c_region.stride as u16),
+                    c_region.stride,
+                );
+                b.vec(MicroOp::vec_post_mode(
+                    a_bank,
+                    c_bank,
+                    VecKind::Softmax,
+                    VEC_FLAG_ACCUM,
+                    shift,
+                    1,
+                    cols as u16,
+                ));
+            }
+            // Pass 2: global exp sum across the strips.
+            for s in 0..n_strips {
+                let col = s * n_s;
+                let cols = (n - col).min(n_s);
+                let caddr = c_region.elem_off(cfg, row, col);
+                b.dma(
+                    MicroOp::dma_load_shape(c_bank, caddr, 1, cols as u16, c_region.stride as u16),
+                    c_region.stride,
+                );
+                b.vec(MicroOp::vec_post_mode(
+                    a_bank,
+                    c_bank,
+                    VecKind::Softmax,
+                    VEC_FLAG_ACCUM_SE,
+                    shift,
+                    1,
+                    cols as u16,
+                ));
+            }
+            // One division per row (no isqrt); the dividend carries full n.
+            b.vec(MicroOp::vec_post_mode(
+                a_bank,
+                c_bank,
+                VecKind::Softmax,
+                VEC_FLAG_COMPUTE,
+                shift,
+                1,
+                n as u16,
+            ));
+            // Pass 3: normalize + A-store each strip.
+            for s in 0..n_strips {
+                let col = s * n_s;
+                let cols = (n - col).min(n_s);
+                let caddr = c_region.elem_off(cfg, row, col);
+                b.dma(
+                    MicroOp::dma_load_shape(c_bank, caddr, 1, cols as u16, c_region.stride as u16),
+                    c_region.stride,
+                );
+                b.vec(MicroOp::vec_post_mode(
+                    a_bank,
+                    c_bank,
+                    VecKind::Softmax,
+                    VEC_FLAG_APPLY,
+                    shift,
+                    1,
+                    cols as u16,
+                ));
+                let aaddr = a_region.elem_off(cfg, row, col);
+                b.dma(
+                    MicroOp::dma_store_shape(a_bank, aaddr, 1, cols as u16, a_region.stride as u16),
+                    a_region.stride,
+                );
+            }
+            b
+        };
+        let probe = build(0);
+        if count >= 2 && rollable && probe.uniform_delta().is_some() {
+            self.uops.push(MicroOp::loop_begin(count, delta));
+            self.uops.extend(probe.uops);
+            self.uops.push(MicroOp::loop_end());
+        } else {
+            for r in 0..count {
+                let b = build(r);
+                self.uops.extend(b.uops);
+            }
+        }
+        self.banks[c_bank as usize] = Some(Tenant::C { t: v.in1 });
+        self.banks[a_bank as usize] = Some(Tenant::A {
+            t: v.out,
+            full: false,
+        });
+        self.ext_written[v.out as usize] = true;
+        Ok(())
     }
 
     /// Strip-schedule a `ScaleShift` over a staged (CSlot) C region: per
@@ -1307,13 +1693,33 @@ fn uop_busy(u: &MicroOp, cfg: &HwConfig) -> u64 {
             let n = u64::from(u.n_off);
             let lanes = u64::from(cfg.vector_lanes.max(1));
             let chunks = n.div_ceil(lanes);
+            let div = u64::from(VEC_DIV_STEPS);
+            let isq = u64::from(VEC_ISQ_STEPS);
+            let smx_div = u64::from(VEC_SMX_DIV_STEPS);
             match VecKind::from_u8(u.vec_op) {
                 Ok(VecKind::ScaleShift)
                 | Ok(VecKind::Silu)
                 | Ok(VecKind::SwiGLU)
                 | Ok(VecKind::Extend) => m * chunks,
-                Ok(VecKind::RmsNorm) => m * (2 * chunks + 32),
-                Ok(VecKind::Softmax) => m * (3 * chunks + 65),
+                // RmsNorm row: P1 (chunks) + divider + isqrt + P2 (chunks);
+                // the wide-strip modes split that across per-row uops (the
+                // COMPUTE uop carries the one-shot divider + isqrt).
+                Ok(VecKind::RmsNorm) => match u.flags {
+                    VEC_FLAG_RESET => 0,
+                    VEC_FLAG_ACCUM => chunks,
+                    VEC_FLAG_COMPUTE => div + isq,
+                    VEC_FLAG_APPLY => chunks,
+                    _ => m * (2 * chunks + div + isq),
+                },
+                // Softmax row: P1 + P2 + divider (no isqrt) + P3.
+                Ok(VecKind::Softmax) => match u.flags {
+                    VEC_FLAG_RESET => 0,
+                    VEC_FLAG_ACCUM => chunks,
+                    VEC_FLAG_ACCUM_SE => chunks,
+                    VEC_FLAG_COMPUTE => smx_div,
+                    VEC_FLAG_APPLY => chunks,
+                    _ => m * (3 * chunks + smx_div),
+                },
                 Ok(VecKind::Transpose) => m * n,
                 Err(_) => 0,
             }
@@ -1347,13 +1753,54 @@ fn uop_busy(u: &MicroOp, cfg: &HwConfig) -> u64 {
                 + u64::from(cfg.pe_cols) * u64::from(cfg.c_slice_depth()))
         }
         UopKind::Harvest => u64::from(cfg.phys_cols()),
-        UopKind::Nop | UopKind::Halt => 0,
+        // Loop frames ride the 2-cycle FETCH+WAIT rhythm; the back-jump is
+        // zero-overhead (est_cycles repeats the body instead).
+        UopKind::LoopBegin | UopKind::LoopEnd | UopKind::Nop | UopKind::Halt => 0,
     }
 }
 
-/// Total estimated cycles: per uop, the 2-cycle FETCH+WAIT plus busy.
+/// Total estimated cycles: per uop, the 2-cycle FETCH+WAIT plus busy; a
+/// `LOOP_BEGIN` repeats the body up to its matching `LOOP_END` `len` times
+/// (the back-jump is zero-overhead; the framing uops ride the rhythm).
 pub fn est_cycles(uops: &[MicroOp], cfg: &HwConfig) -> u64 {
-    uops.iter().map(|u| 2 + uop_busy(u, cfg)).sum()
+    est_range(uops, cfg)
+}
+
+/// Like [`est_cycles`], but stops at the first `LOOP_END` of the current
+/// nesting level (it belongs to the enclosing `LOOP_BEGIN`, which accounts
+/// for it).
+fn est_range(uops: &[MicroOp], cfg: &HwConfig) -> u64 {
+    let mut total = 0;
+    let mut i = 0;
+    while i < uops.len() {
+        match uops[i].kind {
+            UopKind::LoopBegin => {
+                let count = u64::from(uops[i].len);
+                let mut depth: u32 = 1;
+                let mut j = i + 1;
+                while j < uops.len() && depth > 0 {
+                    match uops[j].kind {
+                        UopKind::LoopBegin => depth += 1,
+                        UopKind::LoopEnd => depth -= 1,
+                        _ => {}
+                    }
+                    if depth == 0 {
+                        break;
+                    }
+                    j += 1;
+                }
+                let body = est_range(&uops[i + 1..j], cfg);
+                total += 2 + count * body + 2;
+                i = j + 1;
+            }
+            UopKind::LoopEnd => break,
+            _ => {
+                total += 2 + uop_busy(&uops[i], cfg);
+                i += 1;
+            }
+        }
+    }
+    total
 }
 
 #[cfg(test)]
@@ -1677,5 +2124,30 @@ mod tests {
         assert_eq!(s.est_cycles, manual);
         // The self-test dominates the 1 KiB config.
         assert!(s.est_cycles > 2 * s.uops.len() as u64);
+    }
+
+    #[test]
+    fn est_cycles_counts_loop_bodies() {
+        let cfg = e2e_cfg();
+        // Loop of three NOPs (2 cycles each) with count 4:
+        // 2 (begin) + 4 * 6 (body) + 2 (end) = 28.
+        let flat = vec![
+            MicroOp::loop_begin(4, 16),
+            MicroOp::nop(),
+            MicroOp::nop(),
+            MicroOp::nop(),
+            MicroOp::loop_end(),
+        ];
+        assert_eq!(est_cycles(&flat, &cfg), 2 + 4 * 6 + 2);
+        // Nested loops: the inner framing rides the outer count. Inner =
+        // 2 + 3 * 2 + 2 = 10; outer = 2 + 2 * 10 + 2 = 24.
+        let nested = vec![
+            MicroOp::loop_begin(2, 16),
+            MicroOp::loop_begin(3, 8),
+            MicroOp::nop(),
+            MicroOp::loop_end(),
+            MicroOp::loop_end(),
+        ];
+        assert_eq!(est_cycles(&nested, &cfg), 2 + 2 * 10 + 2);
     }
 }

@@ -7,12 +7,20 @@
 //! w1: k_t(16) | k_off(16)
 //! w2: m_off(16) | n_off(16)
 //! w3: m_t(8) | n_t(8) | vec_op(4) | shift(5) | rsvd(7)
-//! w4: len(32)            # bytes for DMA ops
-//! w5: ext_addr(32)       # 4-byte-aligned offchip address
+//! w4: len(32)            # bytes for DMA ops; trip count for LOOP_BEGIN
+//! w5: ext_addr(32)       # 4-byte-aligned offchip address (DMA ops);
+//!                        # per-iteration byte delta for LOOP_BEGIN
 //! ```
 //!
 //! The compiler emits these words; the `npu_top` uop sequencer consumes them.
 //! For `VEC_POST`, `m_off`/`n_off` carry the region shape (m, n).
+//!
+//! `LOOP_BEGIN` (op 8) pushes a loop frame: `len` is the trip count and
+//! `ext_addr` is the per-iteration byte delta applied to the `ext_addr` of
+//! every DMA uop launched while the frame is active (so the loop body can
+//! sweep a row of a strided off-chip region). `LOOP_END` (op 9) closes the
+//! innermost open frame; when its trip count has been exhausted the PC
+//! back-jumps to `start − 1`. The sequencer supports up to 3 nested frames.
 
 use anyhow::{bail, Result};
 
@@ -39,7 +47,15 @@ pub enum UopKind {
     Harvest = 5,
     Nop = 6,
     Halt = 7,
+    /// Push a hardware loop frame: `len` = trip count, `ext_addr` =
+    /// per-iteration byte delta for DMAs launched inside the frame.
+    LoopBegin = 8,
+    /// Close the innermost open loop frame.
+    LoopEnd = 9,
 }
+
+/// Maximum nesting depth of [`UopKind::LoopBegin`] frames in `uop_seq`.
+pub const LOOP_DEPTH: u32 = 3;
 
 impl UopKind {
     pub fn from_u8(v: u8) -> Result<Self> {
@@ -52,6 +68,8 @@ impl UopKind {
             5 => Ok(UopKind::Harvest),
             6 => Ok(UopKind::Nop),
             7 => Ok(UopKind::Halt),
+            8 => Ok(UopKind::LoopBegin),
+            9 => Ok(UopKind::LoopEnd),
             other => bail!("invalid uop kind {other}"),
         }
     }
@@ -90,6 +108,37 @@ impl VecKind {
 /// COMPUTE_TILE flag bits.
 pub const FLAG_ZERO_ACC: u8 = 1 << 0;
 
+/// `VEC_POST` wide-strip mode flags (one-hot; only legal on `RmsNorm` /
+/// `Softmax` regions wider than `pe_cols`). `0` is the legacy single-shot
+/// mode (the whole region processed by one uop, `n <= pe_cols`).
+///
+/// A wide row is processed per-row (`m = 1` uops) with the scalar row state
+/// held in pipe registers across strip uops:
+/// - `RESET`: clear the row accumulators (no data read);
+/// - `ACCUM`: pass 1 — `ss += Σx²` (RmsNorm) or `mx = max(mx, x)` (Softmax);
+/// - `ACCUM_SE`: pass 2 — `se += Σexp(mx − x)` (Softmax);
+/// - `COMPUTE`: run the shared divider (plus isqrt for RmsNorm) once,
+///   producing the row scale `r` (RmsNorm) or `q` (Softmax);
+/// - `APPLY`: scale and store the strip using the held scalar.
+///
+/// The per-row order is `RESET → [C-load + ACCUM]×strips → COMPUTE →
+/// [C-load + (ACCUM_SE)]* → [C-load + APPLY + store]×strips`.
+pub const VEC_FLAG_RESET: u8 = 1 << 0;
+pub const VEC_FLAG_ACCUM: u8 = 1 << 1;
+pub const VEC_FLAG_ACCUM_SE: u8 = 1 << 2;
+pub const VEC_FLAG_COMPUTE: u8 = 1 << 3;
+pub const VEC_FLAG_APPLY: u8 = 1 << 4;
+
+/// Restoring-division steps of the vector pipe's 54-bit divider (the
+/// RmsNorm dividend `n·2^40` and the Softmax dividend `(2^32 + se/2)·2^21`
+/// both fit 54 bits for `n < 2^14` / `se < 2^33`).
+pub const VEC_DIV_STEPS: u32 = 54;
+/// Integer-sqrt steps of the vector pipe (32-bit result, seeded from 2^62).
+pub const VEC_ISQ_STEPS: u32 = 32;
+/// Softmax-only divider width: `q = floor((2^32 + se/2)/se) <= 2^32`, so the
+/// quotient needs 33 bits (RmsNorm's `n·2^40 / ss` needs all 54).
+pub const VEC_SMX_DIV_STEPS: u32 = 33;
+
 /// One microcode word (192 bits = 6 little-endian u32 words).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MicroOp {
@@ -120,9 +169,10 @@ pub struct MicroOp {
     pub vec_op: u8,
     /// Shift parameter (ScaleShift / Softmax), 5 bits (0..=31).
     pub shift: u8,
-    /// Byte length (DMA ops).
+    /// Byte length (DMA ops) or trip count (LOOP_BEGIN).
     pub len: u32,
-    /// Offchip byte address (4-byte aligned).
+    /// Offchip byte address (4-byte aligned; DMA ops) or per-iteration byte
+    /// delta (LOOP_BEGIN).
     pub ext_addr: u32,
 }
 
@@ -213,17 +263,9 @@ impl MicroOp {
         }
     }
 
+    /// Legacy single-shot `VEC_POST` (mode 0; the whole region in one uop).
     pub fn vec_post(dst: u8, src: u8, op: VecKind, shift: u8, m: u16, n: u16) -> Self {
-        MicroOp {
-            kind: UopKind::VecPost,
-            dst,
-            src,
-            m_off: m,
-            n_off: n,
-            vec_op: op as u8,
-            shift,
-            ..Self::nop()
-        }
+        Self::vec_post_mode(dst, src, op, 0, shift, m, n)
     }
 
     pub fn self_test() -> Self {
@@ -263,6 +305,52 @@ impl MicroOp {
     pub fn halt() -> Self {
         MicroOp {
             kind: UopKind::Halt,
+            ..Self::nop()
+        }
+    }
+
+    /// Push a loop frame: `count` iterations of the following uops until a
+    /// matching [`Self::loop_end`]. `delta` is added to the `ext_addr` of
+    /// every DMA uop launched inside the active frame, once per iteration,
+    /// so a body sweeping a row/strip of a strided region advances its
+    /// off-chip pointer automatically (all nested frames' deltas are summed).
+    pub fn loop_begin(count: u32, delta: u32) -> Self {
+        MicroOp {
+            kind: UopKind::LoopBegin,
+            len: count,
+            ext_addr: delta,
+            ..Self::nop()
+        }
+    }
+
+    /// Close the innermost open loop frame (see [`Self::loop_begin`]).
+    pub fn loop_end() -> Self {
+        MicroOp {
+            kind: UopKind::LoopEnd,
+            ..Self::nop()
+        }
+    }
+
+    /// `VEC_POST` with an explicit mode flag (wide-strip protocol; see the
+    /// `VEC_FLAG_*` constants). `mode == 0` is the legacy single-shot op.
+    pub fn vec_post_mode(
+        dst: u8,
+        src: u8,
+        op: VecKind,
+        mode: u8,
+        shift: u8,
+        m: u16,
+        n: u16,
+    ) -> Self {
+        MicroOp {
+            kind: UopKind::VecPost,
+            dst,
+            src,
+            flags: mode,
+            m_off: m,
+            n_off: n,
+            vec_op: op as u8,
+            shift,
             ..Self::nop()
         }
     }
@@ -336,7 +424,7 @@ impl MicroOp {
         if w[3] >> 25 != 0 {
             bail!("uop reserved bits must be zero, got {}", w[3] >> 25);
         }
-        if ext_addr & 0x3 != 0 {
+        if matches!(kind, UopKind::DmaLoad | UopKind::DmaStore) && ext_addr & 0x3 != 0 {
             bail!("uop ext_addr {ext_addr:#x} not 4-byte aligned");
         }
         let _ = vec_op; // validated by the consumer (VecKind::from_u8 at decode time)
@@ -385,6 +473,19 @@ mod tests {
             MicroOp::vec_post(BANK_C0, BANK_C0, VecKind::Softmax, 31, 32, 64), // 5-bit max
             MicroOp::vec_post(BANK_A0, BANK_A0, VecKind::ScaleShift, 13, 32, 64),
             MicroOp::vec_post(BANK_C1, BANK_A0, VecKind::Extend, 0, 32, 8),
+            MicroOp::vec_post_mode(BANK_C0, BANK_C0, VecKind::RmsNorm, VEC_FLAG_ACCUM, 0, 1, 8),
+            MicroOp::vec_post_mode(
+                BANK_C0,
+                BANK_C0,
+                VecKind::Softmax,
+                VEC_FLAG_COMPUTE,
+                14,
+                1,
+                8,
+            ),
+            MicroOp::vec_post_mode(BANK_C0, BANK_C0, VecKind::Softmax, VEC_FLAG_APPLY, 14, 1, 8),
+            MicroOp::loop_begin(64, 128),
+            MicroOp::loop_end(),
             MicroOp::self_test(),
             MicroOp::harvest(),
             MicroOp::nop(),
@@ -428,9 +529,29 @@ mod tests {
         let op = MicroOp::vec_post(BANK_C0, BANK_C0, VecKind::Softmax, 31, 4, 4);
         assert_eq!(MicroOp::from_words(op.to_words()).expect("decodes"), op);
 
-        let mut w = MicroOp::nop().to_words();
-        w[5] = 0x1; // unaligned ext addr
+        let mut w = MicroOp::dma_load(BANK_A0, 0, 8).to_words();
+        w[5] = 0x1; // unaligned DMA ext addr
         assert!(MicroOp::from_words(w).is_err());
+        // A loop delta is a byte step, not an address: unaligned values are
+        // legal for LOOP_BEGIN and round-trip.
+        let lb = MicroOp::loop_begin(4, 0x1);
+        assert_eq!(MicroOp::from_words(lb.to_words()).expect("decodes"), lb);
+    }
+
+    #[test]
+    fn loop_fields() {
+        let lb = MicroOp::loop_begin(3, 32);
+        assert_eq!(lb.len, 3, "trip count lives in len");
+        assert_eq!(lb.ext_addr, 32, "byte delta lives in ext_addr");
+        assert_eq!(lb.flags, 0);
+        assert_eq!(lb.kind, UopKind::LoopBegin);
+        let le = MicroOp::loop_end();
+        assert_eq!(le.kind, UopKind::LoopEnd);
+        assert_eq!(le.len, 0);
+        assert_eq!(le.ext_addr, 0);
+        // Loop uops touch no banks.
+        assert_eq!(lb.banks(), [0, 0]);
+        assert_eq!(le.banks(), [0, 0]);
     }
 
     #[test]

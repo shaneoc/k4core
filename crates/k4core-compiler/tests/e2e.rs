@@ -12,6 +12,7 @@ use k4core_compiler::{
     build_plan, fill_ext, golden_run, lower, schedule, Domain, Program, TensorPlan,
 };
 use k4core_hdl::word::Word;
+use k4core_ir::microcode::UopKind;
 use k4core_ir::model::LayerSpec;
 use k4core_ir::rng::XorShift64;
 use k4core_ir::{HwConfig, ModelGraph, Precision};
@@ -136,6 +137,52 @@ fn e2e_two_layer_matmul_bit_exact() -> Result<()> {
 #[test]
 fn e2e_matmul_rmsnorm_bit_exact() -> Result<()> {
     let (h, p, _s) = run_model(vec![mm(8, 8, 8), LayerSpec::RmsNorm { m: 8, n: 8 }])?;
+    let golden = golden_run(&p)?;
+    check_output(&h, &p, &cfg(), &golden)
+}
+
+/// Wide RmsNorm on 8x8 (doc §4.3/§5.2): the 8x32 C output (n = 32 >
+/// pe_cols = 8) is staged in a CSlot region and each row runs the
+/// multi-strip protocol (RESET, 2 x C-load+ACCUM, COMPUTE, 2 x
+/// C-load+APPLY+C-store; the row scalar is held in pipe registers across
+/// the strip uops). Every DMA in the per-row body steps by the region
+/// stride per row, so the body rolls into one hardware loop over the 8
+/// rows — bit-exact vs the golden.
+#[test]
+fn e2e_wide_rmsnorm_bit_exact() -> Result<()> {
+    let (h, p, s) = run_model(vec![mm(8, 32, 8), LayerSpec::RmsNorm { m: 8, n: 32 }])?;
+    assert!(
+        s.uops
+            .iter()
+            .any(|u| u.kind == UopKind::LoopBegin && u.len == 8),
+        "the wide RmsNorm per-row body should roll into one 8-trip loop"
+    );
+    let golden = golden_run(&p)?;
+    check_output(&h, &p, &cfg(), &golden)
+}
+
+/// Wide RmsNorm with more strips: n = 128 is 16 strips of 8 words on the
+/// 8-lane pipe (16 C-loads + 16 C-stores per row), still one hardware loop
+/// over the 8 rows.
+#[test]
+fn e2e_wide_rmsnorm_deep_bit_exact() -> Result<()> {
+    let (h, p, _s) = run_model(vec![mm(8, 128, 8), LayerSpec::RmsNorm { m: 8, n: 128 }])?;
+    let golden = golden_run(&p)?;
+    check_output(&h, &p, &cfg(), &golden)
+}
+
+/// Wide Softmax on 8x8: the 8x32 C output is staged (CSlot) and each row
+/// runs the 5-phase protocol (RESET, 2 x C-load+ACCUM, 2 x C-load+ACCUM_SE,
+/// COMPUTE, 2 x C-load+APPLY+A-store) into the 8x32 A8 region. The C-slot
+/// row pitch (128 B) and the A-slot row pitch (32 B) differ, so the per-row
+/// body does not roll and the schedule stays fully unrolled.
+#[test]
+fn e2e_wide_softmax_bit_exact() -> Result<()> {
+    let (h, p, s) = run_model(vec![mm(8, 32, 8), LayerSpec::Softmax { m: 8, n: 32 }])?;
+    assert!(
+        !s.uops.iter().any(|u| u.kind == UopKind::LoopBegin),
+        "disagreed C/A strides must not roll the wide Softmax body"
+    );
     let golden = golden_run(&p)?;
     check_output(&h, &p, &cfg(), &golden)
 }

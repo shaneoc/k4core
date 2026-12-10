@@ -9,7 +9,7 @@
 //! without counting in-chip re-pack traffic (documented approximation).
 
 use anyhow::Result;
-use k4core_ir::microcode::VecKind;
+use k4core_ir::microcode::{VecKind, VEC_DIV_STEPS, VEC_ISQ_STEPS, VEC_SMX_DIV_STEPS};
 use k4core_ir::model::{LayerSpec, ModelGraph};
 use k4core_ir::tiling::{attention_fit, matmul_tiles, vec_fit, MatMulTiles};
 use k4core_ir::{HwConfig, Precision, TechSpec};
@@ -116,6 +116,21 @@ fn chunks(n: u32, lanes: u32) -> u64 {
     u64::from((n + lanes.saturating_sub(1)) / lanes.max(1))
 }
 
+/// One Softmax row's pipe cycles (doc §4.3/§6): three chunk passes (row
+/// max, exp-sum, normalize) plus the single 33-step division (the legacy
+/// dead isqrt pass is gone). A wide region (`n > pe_cols`) runs the
+/// per-row multi-strip protocol over `min(pe_cols, pe_rows)`-wide strips
+/// (the pipe's A write has no column offset), so the strip count — not the
+/// lane count — bounds the passes.
+fn softmax_row_cycles(n: u32, cfg: &HwConfig, lanes: u32) -> u64 {
+    let c = if n > cfg.pe_cols {
+        chunks(n, cfg.pe_cols.min(cfg.pe_rows))
+    } else {
+        chunks(n, lanes)
+    };
+    3 * c + u64::from(VEC_SMX_DIV_STEPS)
+}
+
 /// Σ over every (m,n,k) sub-tile of `k_j + 2·m_j + pcols − 1` (the §4.1
 /// full-width stream, exact last tile, no padding). The n width does not
 /// change the sweep length, so the n-tiles multiply the work.
@@ -213,12 +228,24 @@ pub fn layer_row(
         }
         LayerSpec::RmsNorm { m, n } => {
             vec_fit(VecKind::RmsNorm, *m, *n, cfg)?;
-            let compute = u64::from(*m) * (2 * chunks(*n, lanes) + 32);
+            // Two chunk passes (accumulate the sum of squares, then scale)
+            // plus the 54-bit division and the 32-step integer square root.
+            // A wide region (n > pe_cols) runs the per-row multi-strip
+            // protocol: the same two passes over `chunks(n, pe_cols)` strips
+            // and one divider run per row. Off-chip C traffic is not counted
+            // here (documented approximation — the producer matmul already
+            // counts the C region output).
+            let compute =
+                u64::from(*m) * (2 * chunks(*n, lanes) + u64::from(VEC_DIV_STEPS + VEC_ISQ_STEPS));
             Ok(row("RmsNorm", format!("{}x{}", m, n), compute, 0, 2))
         }
         LayerSpec::Softmax { m, n } => {
             vec_fit(VecKind::Softmax, *m, *n, cfg)?;
-            let compute = u64::from(*m) * (3 * chunks(*n, lanes) + 65);
+            // Three chunk passes (row max, exp-sum, normalize) plus the
+            // 33-step division (the legacy dead isqrt pass is gone). A wide
+            // region (n > pe_cols) strips at min(pe_cols, pe_rows). Off-chip
+            // traffic is not counted (documented approximation, as RmsNorm).
+            let compute = u64::from(*m) * softmax_row_cycles(*n, cfg, lanes);
             Ok(row("Softmax", format!("{}x{}", m, n), compute, 0, 2))
         }
         LayerSpec::FusedAttention { m, d, heads, .. } => {
@@ -236,7 +263,7 @@ pub fn layer_row(
                 + u64::from(*m) * u64::from(d_h) // Transpose
                 + u64::from(d_h) * chunks(*m, lanes) // SS(0) (d_h,m)
                 + sum_tiles(*m, d_h, &ts, cfg) // S (k=d_h)
-                + u64::from(*m) * (3 * chunks(*m, lanes) + 65) // Softmax
+                + u64::from(*m) * softmax_row_cycles(*m, cfg, lanes) // Softmax (m x m scores)
                 + sum_tiles(*m, *m, &to, cfg) // O (k=m)
                 + u64::from(*m) * chunks(d_h, lanes) // SS o8
                 + sum_tiles(*m, d_h, &ty, cfg); // Y (k=d_h)
@@ -437,13 +464,13 @@ mod tests {
         assert_eq!(r.nops, 4 * 23 + 3);
         // per head: 3·(64+64+71) [QKV] + 3·32 [SS qkv] + 32 [Extend]
         //          + 32·16 [Transpose] + 16 [SS(0)] + (16+64+71) [S]
-        //          + 32·(3+65) [Softmax] + (32+64+71) [O] + 32 [SS o8]
-        //          + (16+64+71) [Y] = 3930.
-        assert_eq!(r.compute, 4 * 3930 + 32);
+        //          + 32·(3+33) [Softmax] + (32+64+71) [O] + 32 [SS o8]
+        //          + (16+64+71) [Y] = 2906.
+        assert_eq!(r.compute, 4 * 2906 + 32);
         assert_eq!(r.dma_bytes, 32 * 64 + 4 * 64 * 64 + 4 * 32 * 64);
         // dma = max(26624/32, ceil(26624/5)) = max(832, 5325) = 5325.
         assert_eq!(r.dma_cycles, 5325);
-        assert_eq!(r.cycles, 4 * 3930 + 32 + 2 * (4 * 23 + 3));
+        assert_eq!(r.cycles, 4 * 2906 + 32 + 2 * (4 * 23 + 3));
 
         // A small array: m=8, d=8, heads=2 (d_h=4) single-tiles on 8x8.
         let small = layer_row(
@@ -483,15 +510,15 @@ mod tests {
         assert_eq!(wide.nops, 67);
         // per head: 3·(32+32) [QKV k-tiles] + 3·8 [SS qkv] + 8 [Extend]
         //          + 64 [Transpose] + 8 [SS(0)] + 32 [S]
-        //          + 8·(3+65) [Softmax] + 32 [O] + 8 [SS o8] + 2·32 [Y]
-        //          = 976.
-        assert_eq!(wide.compute, 2 * 976 + 8 * 2);
+        //          + 8·(3+33) [Softmax] + 32 [O] + 8 [SS o8] + 2·32 [Y]
+        //          = 720.
+        assert_eq!(wide.compute, 2 * 720 + 8 * 2);
         // bytes = A 8·16 + W 4·16·16 + C 4·8·16 + wide-Y strips
         //         (2·heads−1)·4·8·16 = 128 + 1024 + 512 + 1536.
         assert_eq!(wide.dma_bytes, 3200);
         // dma = max(3200/64, ceil(3200/5)) = max(50, 640) = 640.
         assert_eq!(wide.dma_cycles, 640);
-        assert_eq!(wide.cycles, 2 * 976 + 16 + 2 * 67);
+        assert_eq!(wide.cycles, 2 * 720 + 16 + 2 * 67);
     }
 
     #[test]

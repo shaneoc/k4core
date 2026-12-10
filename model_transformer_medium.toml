@@ -10,9 +10,10 @@
 #   4-16 mm² sweep.
 # - No FusedAttention: S is a live m x m = 256 x 256 C region, which
 #   cannot be n-tiled and exceeds pe_cols (grid max 64).
-# - RmsNorm{256, 64} reads a C region of 256 rows, so the selected config
-#   needs c_slice_depth >= 256 (at pe_cols = 64: c_depth = acc_kb*4, so
-#   acc_sram_kb >= 64).
+# - RmsNorm{256, 64}: when pe_cols >= 64 it is bank-wide and reads a C
+#   region of 256 rows, forcing c_slice_depth >= 256 (at pe_cols = 64:
+#   c_depth = acc_kb*4, so acc_sram_kb >= 64). When pe_cols < 64 it runs
+#   the per-row multi-strip protocol (doc §4.3) and needs no such depth.
 
 [meta]
 description = "medium transformer workload (m=256, d=512): 3 width-64 matmul stages + SwiGLU FFN"
