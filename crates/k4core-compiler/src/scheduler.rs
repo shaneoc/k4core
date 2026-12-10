@@ -78,9 +78,19 @@ impl Schedule {
             match u.kind {
                 UopKind::DmaLoad => {
                     ensure!(
-                        is_a(u.dst) || u.dst < BANK_A0,
-                        "uop {i}: C loads do not exist"
+                        is_a(u.dst) || is_c(u.dst) || u.dst < BANK_A0,
+                        "uop {i}: DMA load dst must be a W/A/C bank"
                     );
+                    if is_c(u.dst) {
+                        // C loads are word-width-limited (the C bank holds
+                        // pe_cols words per row).
+                        ensure!(
+                            u32::from(u.n_off) <= cfg.pe_cols,
+                            "uop {i}: C-load width {} exceeds pe_cols={}",
+                            u.n_off,
+                            cfg.pe_cols
+                        );
+                    }
                     ensure!(u.m_off >= 1, "uop {i}: zero-row DMA transfer");
                 }
                 UopKind::DmaStore => {
@@ -389,6 +399,11 @@ impl<'a> Ctx<'a> {
             "A tensor {t}: region of tensor {} is not A-loadable",
             region.tensor
         );
+        ensure!(
+            rows <= self.cfg.a_slice_depth(),
+            "A tensor {t}: full-region A-load of {rows} rows exceeds the A slice depth {}",
+            self.cfg.a_slice_depth()
+        );
         self.uops.push(MicroOp::dma_load_shape(
             bank,
             region.ext_addr,
@@ -510,13 +525,18 @@ impl<'a> Ctx<'a> {
             "op {i}: the tile reads/writes bank address (0,0); nonzero a_off/c_off are not expressible"
         );
         let t = matmul_tiles(mm.m, mm.n, mm.k, self.cfg)?;
-        // A live C intermediate must stay a single m/n tile in its bank (there
-        // is no C load to re-stage a tiled one); k may still be tiled — the
-        // k-tiles accumulate in the C bank for the whole (m, n) strip.
+        // A live C intermediate with no off-chip region (narrow, bank-only)
+        // must stay a single m/n tile in its bank (nothing re-stages a tiled
+        // one). A wide live C (CSlot region) may m/n-tile: the strips are
+        // C-stored to the region and the strip-scheduled consumer C-loads
+        // them back. k may always be tiled — the k-tiles accumulate in the
+        // C bank for the whole (m, n) strip.
         if self.alive(mm.c, i) && (mm.m > t.m_t || mm.n > t.n_t) {
-            bail!(
+            ensure!(
+                self.plan.region(mm.c).is_some(),
                 "op {i}: matmul output `{}` is live and (m={}, n={}) exceeds the single \
-                 m/n tile ({}x{}) — a live C region cannot be m/n-tiled (there is no C load)",
+                 m/n tile ({}x{}) — a bank-only live C region cannot be m/n-tiled \
+                 (it has no off-chip region to stage the strips)",
                 p.tensor(mm.c)?.name,
                 mm.m,
                 mm.n,
@@ -559,21 +579,19 @@ impl<'a> Ctx<'a> {
             );
         }
 
-        // ---- C output region (the final output only; a live C intermediate
-        //      stays in its bank and is never stored) ----
-        let c_region = match mm.c == p.output {
-            true => Some(
-                self.plan
-                    .region(mm.c)
-                    .ok_or_else(|| anyhow!("op {i}: output C tensor {} has no region", mm.c))?,
-            ),
-            false => None,
-        };
+        // ---- C output region: every CSlot region (the C-domain model
+        //      output, or a wide C intermediate) is strip-stored per (m, n)
+        //      tile; a bank-only live C intermediate is never stored. ----
+        let c_region = self.plan.region(mm.c);
 
         // An accumulating pass (the C bank already holds this output's
-        // value, e.g. the head-group Y matmuls) never zero-accumulates:
-        // every k-tile adds on top of the resident sum.
+        // tenant, e.g. the per-head Y matmuls) never zero-accumulates: every
+        // k-tile adds on top of the resident sum. When the output is staged
+        // (a CSlot region), the resident bank data is stale (the previous
+        // producer C-stored its strips), so each strip is C-loaded back from
+        // the region before computing onto it (doc §4.2/§5.2).
         let accum = matches!(self.banks[c_bank as usize], Some(Tenant::C { t }) if t == mm.c);
+        let c_accum = accum && c_region.is_some();
 
         // ---- 3D tile loop: for each (m_tile, n_tile) accumulate over the
         //      k-tiles in the C bank, then store the (m x n) strip. The C
@@ -586,6 +604,12 @@ impl<'a> Ctx<'a> {
             for nt in 0..t.n_tiles {
                 let n_off = nt * t.n_t;
                 let n_cols = (mm.n - n_off).min(t.n_t);
+                // Accumulating into a staged output: C-load the running-sum
+                // strip (the previous producer's C-stored value) into the C
+                // bank at (0,0) before computing onto it.
+                if c_accum {
+                    self.c_load_sub(mm.c, c_bank, m_off, m_rows, n_off, n_cols)?;
+                }
                 for kt in 0..t.k_tiles {
                     let k_off = kt * t.k_t;
                     let k_rows = (mm.k - k_off).min(t.k_t);
@@ -637,7 +661,9 @@ impl<'a> Ctx<'a> {
                         n_cols as u16,
                         cr.stride as u16,
                     ));
-                    self.output_c_stored = true;
+                    if mm.c == p.output {
+                        self.output_c_stored = true;
+                    }
                 }
             }
         }
@@ -660,14 +686,7 @@ impl<'a> Ctx<'a> {
     /// Emit a strided W-load of a sub-tile of tensor `t` (bytes per element
     /// == 1 for the Int8/Ternary weights and the A8 re-pack). The sub-tile is
     /// loaded at bank (0,0); the row pitch is the region's layout stride.
-    fn w_load_sub(
-        &mut self,
-        w_bank: u8,
-        t: u32,
-        b_off: u32,
-        st: SubTile,
-        i: usize,
-    ) -> Result<()> {
+    fn w_load_sub(&mut self, w_bank: u8, t: u32, b_off: u32, st: SubTile, i: usize) -> Result<()> {
         let region = self
             .plan
             .region(t)
@@ -699,6 +718,41 @@ impl<'a> Ctx<'a> {
     fn vec(&mut self, i: usize, v: &VecOp) -> Result<()> {
         vec_fit(v.kind, v.m, v.n, self.cfg)?;
         let in1_t = self.program.tensor(v.in1)?;
+        // The strip-capable ops' `vec_fit` allows any width; when the region
+        // is bank-wide (n <= pe_cols) it must still fit the banks it touches
+        // (a non-square array can have pe_rows < n <= pe_cols, which the
+        // strip path would also not serve — it needs a staged C region).
+        if v.n <= self.cfg.pe_cols
+            && matches!(
+                v.kind,
+                VecKind::ScaleShift | VecKind::Silu | VecKind::SwiGLU | VecKind::Extend
+            )
+        {
+            let a_side = matches!(
+                v.kind,
+                VecKind::ScaleShift | VecKind::SwiGLU | VecKind::Extend
+            );
+            if a_side && (v.n > self.cfg.pe_rows || v.m > self.cfg.a_slice_depth()) {
+                bail!(
+                    "op {i}: {:?} region ({}x{}) does not fit bank-wide (n={} vs \
+                     pe_rows={}, m vs A depth) and is not wide enough (n > pe_cols) \
+                     to strip-schedule",
+                    v.kind,
+                    v.m,
+                    v.n,
+                    v.n,
+                    self.cfg.pe_rows
+                );
+            }
+            if v.m > self.cfg.c_slice_depth() {
+                bail!(
+                    "op {i}: {:?} region ({}x{}) rows exceed the C slice depth",
+                    v.kind,
+                    v.m,
+                    v.n
+                );
+            }
+        }
         match v.kind {
             // C read -> A write (byte).
             VecKind::ScaleShift | VecKind::Softmax => {
@@ -707,18 +761,26 @@ impl<'a> Ctx<'a> {
                     "op {i}: {:?} input must be C-domain",
                     v.kind
                 );
-                let src = self
-                    .bank_of_c(v.in1)
-                    .ok_or_else(|| anyhow!("op {i}: in1 C tensor {} is not in a C bank", v.in1))?;
-                let dst = self.choose_a_bank(i)?;
-                self.evict_a(dst, i)?;
-                self.uops.push(MicroOp::vec_post(
-                    dst, src, v.kind, v.shift, v.m as u16, v.n as u16,
-                ));
-                self.banks[dst as usize] = Some(Tenant::A {
-                    t: v.out,
-                    full: true,
-                });
+                // Wide (cols > pe_cols) staged C region: strip-schedule
+                // (doc §5.2). A narrow C input (incl. a narrow C-domain
+                // output, which is bank-wide + finalize C-store) does not.
+                if v.kind == VecKind::ScaleShift && v.n > self.cfg.pe_cols {
+                    self.vec_strip_ss(i, v)?;
+                } else {
+                    // Bank-only live C: the pipe reads the resident row.
+                    let src = self.bank_of_c(v.in1).ok_or_else(|| {
+                        anyhow!("op {i}: in1 C tensor {} is not in a C bank", v.in1)
+                    })?;
+                    let dst = self.choose_a_bank(i)?;
+                    self.evict_a(dst, i)?;
+                    self.uops.push(MicroOp::vec_post(
+                        dst, src, v.kind, v.shift, v.m as u16, v.n as u16,
+                    ));
+                    self.banks[dst as usize] = Some(Tenant::A {
+                        t: v.out,
+                        full: true,
+                    });
+                }
             }
             // C read -> C write (in place when out == in1).
             VecKind::Silu | VecKind::RmsNorm => {
@@ -727,20 +789,24 @@ impl<'a> Ctx<'a> {
                     "op {i}: {:?} input must be C-domain",
                     v.kind
                 );
-                let src = self
-                    .bank_of_c(v.in1)
-                    .ok_or_else(|| anyhow!("op {i}: in1 C tensor {} is not in a C bank", v.in1))?;
-                let dst = if v.out == v.in1 {
-                    src
+                if v.kind == VecKind::Silu && v.n > self.cfg.pe_cols {
+                    self.vec_strip_silu(i, v)?;
                 } else {
-                    let dst = self.choose_c_bank(i, Some(src))?;
-                    self.evict_c(dst, i)?;
-                    dst
-                };
-                self.uops.push(MicroOp::vec_post(
-                    dst, src, v.kind, v.shift, v.m as u16, v.n as u16,
-                ));
-                self.banks[dst as usize] = Some(Tenant::C { t: v.out });
+                    let src = self.bank_of_c(v.in1).ok_or_else(|| {
+                        anyhow!("op {i}: in1 C tensor {} is not in a C bank", v.in1)
+                    })?;
+                    let dst = if v.out == v.in1 {
+                        src
+                    } else {
+                        let dst = self.choose_c_bank(i, Some(src))?;
+                        self.evict_c(dst, i)?;
+                        dst
+                    };
+                    self.uops.push(MicroOp::vec_post(
+                        dst, src, v.kind, v.shift, v.m as u16, v.n as u16,
+                    ));
+                    self.banks[dst as usize] = Some(Tenant::C { t: v.out });
+                }
             }
             // A read (src) -> C write (dst), sign-extend.
             VecKind::Extend => {
@@ -748,27 +814,32 @@ impl<'a> Ctx<'a> {
                     in1_t.domain == Domain::A8,
                     "op {i}: Extend input must be A8"
                 );
-                let src = match self.bank_of_a(v.in1) {
-                    Some((b, true)) => b,
-                    _ => {
-                        // Partial or absent: A-load the full region.
-                        let b = self.choose_a_bank(i)?;
-                        self.evict_a(b, i)?;
-                        self.ensure_a_staged(v.in1, i)?;
-                        self.a_load_full(v.in1, b, v.m)?;
-                        self.banks[b as usize] = Some(Tenant::A {
-                            t: v.in1,
-                            full: true,
-                        });
-                        b
-                    }
-                };
-                let dst = self.choose_c_bank(i, None)?;
-                self.evict_c(dst, i)?;
-                self.uops.push(MicroOp::vec_post(
-                    dst, src, v.kind, 0, v.m as u16, v.n as u16,
-                ));
-                self.banks[dst as usize] = Some(Tenant::C { t: v.out });
+                if v.n > self.cfg.pe_cols {
+                    // The C output is wide (staged): strip-schedule.
+                    self.vec_strip_extend(i, v)?;
+                } else {
+                    let src = match self.bank_of_a(v.in1) {
+                        Some((b, true)) => b,
+                        _ => {
+                            // Partial or absent: A-load the full region.
+                            let b = self.choose_a_bank(i)?;
+                            self.evict_a(b, i)?;
+                            self.ensure_a_staged(v.in1, i)?;
+                            self.a_load_full(v.in1, b, v.m)?;
+                            self.banks[b as usize] = Some(Tenant::A {
+                                t: v.in1,
+                                full: true,
+                            });
+                            b
+                        }
+                    };
+                    let dst = self.choose_c_bank(i, None)?;
+                    self.evict_c(dst, i)?;
+                    self.uops.push(MicroOp::vec_post(
+                        dst, src, v.kind, 0, v.m as u16, v.n as u16,
+                    ));
+                    self.banks[dst as usize] = Some(Tenant::C { t: v.out });
+                }
             }
             // (m,n) C read -> (n,m) C write, disjoint banks.
             VecKind::Transpose => {
@@ -793,32 +864,389 @@ impl<'a> Ctx<'a> {
                     v.out == v.in2,
                     "op {i}: SwiGLU must overwrite its up operand (out == in2)"
                 );
-                let src = self.bank_of_c(v.in1).ok_or_else(|| {
-                    anyhow!("op {i}: SwiGLU gate tensor {} is not in a C bank", v.in1)
-                })?;
-                let dst = match self.bank_of_a(v.in2) {
-                    Some((b, true)) => b,
-                    _ => {
-                        let b = self.choose_a_bank(i)?;
-                        self.evict_a(b, i)?;
-                        self.ensure_a_staged(v.in2, i)?;
-                        self.a_load_full(v.in2, b, v.m)?;
-                        self.banks[b as usize] = Some(Tenant::A {
-                            t: v.in2,
-                            full: true,
-                        });
-                        b
-                    }
-                };
-                self.uops.push(MicroOp::vec_post(
-                    dst, src, v.kind, 0, v.m as u16, v.n as u16,
-                ));
-                self.banks[dst as usize] = Some(Tenant::A {
-                    t: v.out,
-                    full: true,
-                });
+                if v.n > self.cfg.pe_cols {
+                    // Wide staged gate: strip-schedule.
+                    self.vec_strip_swiglu(i, v)?;
+                } else {
+                    let src = self.bank_of_c(v.in1).ok_or_else(|| {
+                        anyhow!("op {i}: SwiGLU gate tensor {} is not in a C bank", v.in1)
+                    })?;
+                    let dst = match self.bank_of_a(v.in2) {
+                        Some((b, true)) => b,
+                        _ => {
+                            let b = self.choose_a_bank(i)?;
+                            self.evict_a(b, i)?;
+                            self.ensure_a_staged(v.in2, i)?;
+                            self.a_load_full(v.in2, b, v.m)?;
+                            self.banks[b as usize] = Some(Tenant::A {
+                                t: v.in2,
+                                full: true,
+                            });
+                            b
+                        }
+                    };
+                    self.uops.push(MicroOp::vec_post(
+                        dst, src, v.kind, 0, v.m as u16, v.n as u16,
+                    ));
+                    self.banks[dst as usize] = Some(Tenant::A {
+                        t: v.out,
+                        full: true,
+                    });
+                }
             }
         }
+        Ok(())
+    }
+
+    // ---- strip scheduling (doc §5.2) -------------------------------------
+
+    /// The strip geometry (m_s, n_s) of an element-wise vec op: the C-read
+    /// side is width-limited by `pe_cols`; the A side (an A read or an A
+    /// write) additionally by `pe_rows`; rows by the slice depths of the
+    /// banks the strip touches. `vec_fit` guarantees all are >= 1.
+    fn strip_shape(&self, kind: VecKind, m: u32, n: u32) -> (u32, u32) {
+        let a_side = matches!(
+            kind,
+            VecKind::ScaleShift | VecKind::SwiGLU | VecKind::Extend
+        );
+        let mut n_s = n.min(self.cfg.pe_cols);
+        let mut m_s = m.min(self.cfg.c_slice_depth());
+        if a_side {
+            n_s = n_s.min(self.cfg.pe_rows);
+            m_s = m_s.min(self.cfg.a_slice_depth());
+        }
+        (m_s, n_s)
+    }
+
+    /// The C bank for a strip-scheduled vec op: reuse the bank holding the
+    /// C tensor's tenant (the producer's last strip), else a free C bank
+    /// (a dead tenant is evicted store-free).
+    fn c_bank_for(&mut self, t: u32, i: usize) -> Result<u8> {
+        match self.bank_of_c(t) {
+            Some(b) => Ok(b),
+            None => {
+                let b = self.choose_c_bank(i, None)?;
+                self.evict_c(b, i)?;
+                Ok(b)
+            }
+        }
+    }
+
+    /// Strip-schedule a `ScaleShift` over a staged (CSlot) C region: per
+    /// (m-strip, n-strip) C-load the strip into a C bank, run the pipe on
+    /// it at bank (0,0), and A-strip-store the quantized result. On exit
+    /// the output region is fully staged off-chip; the banks hold the last
+    /// strip only (C bank: the input, A bank: the output).
+    fn vec_strip_ss(&mut self, i: usize, v: &VecOp) -> Result<()> {
+        self.plan
+            .region(v.in1)
+            .ok_or_else(|| anyhow!("op {i}: staged C tensor {} has no region", v.in1))?;
+        let (m_s, n_s) = self.strip_shape(v.kind, v.m, v.n);
+        let c_bank = self.c_bank_for(v.in1, i)?;
+        let a_bank = self.choose_a_bank(i)?;
+        self.evict_a(a_bank, i)?;
+        let m_us = v.m as usize;
+        let n_us = v.n as usize;
+        for m_off in (0..m_us).step_by(m_s as usize) {
+            let m_off = m_off as u32;
+            let m_rows = (v.m - m_off).min(m_s);
+            for n_off in (0..n_us).step_by(n_s as usize) {
+                let n_off = n_off as u32;
+                let n_cols = (v.n - n_off).min(n_s);
+                self.c_load_sub(v.in1, c_bank, m_off, m_rows, n_off, n_cols)?;
+                self.uops.push(MicroOp::vec_post(
+                    a_bank,
+                    c_bank,
+                    v.kind,
+                    v.shift,
+                    m_rows as u16,
+                    n_cols as u16,
+                ));
+                self.a_store_sub(v.out, a_bank, m_off, m_rows, n_off, n_cols)?;
+            }
+        }
+        self.banks[a_bank as usize] = Some(Tenant::A {
+            t: v.out,
+            full: false,
+        });
+        self.banks[c_bank as usize] = Some(Tenant::C { t: v.in1 });
+        self.ext_written[v.out as usize] = true;
+        Ok(())
+    }
+
+    /// Strip-schedule an in-place `Silu` over a staged (CSlot) C region:
+    /// per strip C-load, SiLU in the bank, C-strip-store to the same slot.
+    fn vec_strip_silu(&mut self, i: usize, v: &VecOp) -> Result<()> {
+        ensure!(
+            v.out == v.in1,
+            "op {i}: strip-scheduled SiLU must be in place (out == in1)"
+        );
+        self.plan
+            .region(v.in1)
+            .ok_or_else(|| anyhow!("op {i}: staged C tensor {} has no region", v.in1))?;
+        let (m_s, n_s) = self.strip_shape(v.kind, v.m, v.n);
+        let c_bank = self.c_bank_for(v.in1, i)?;
+        let m_us = v.m as usize;
+        let n_us = v.n as usize;
+        for m_off in (0..m_us).step_by(m_s as usize) {
+            let m_off = m_off as u32;
+            let m_rows = (v.m - m_off).min(m_s);
+            for n_off in (0..n_us).step_by(n_s as usize) {
+                let n_off = n_off as u32;
+                let n_cols = (v.n - n_off).min(n_s);
+                self.c_load_sub(v.in1, c_bank, m_off, m_rows, n_off, n_cols)?;
+                self.uops.push(MicroOp::vec_post(
+                    c_bank,
+                    c_bank,
+                    v.kind,
+                    v.shift,
+                    m_rows as u16,
+                    n_cols as u16,
+                ));
+                self.c_store_sub(v.out, c_bank, m_off, m_rows, n_off, n_cols)?;
+            }
+        }
+        self.banks[c_bank as usize] = Some(Tenant::C { t: v.out });
+        self.ext_written[v.out as usize] = true;
+        Ok(())
+    }
+
+    /// Strip-schedule a `SwiGLU` over a staged (CSlot) gate region: per
+    /// strip C-load the gate, A-load the up, run the pipe (gate from C,
+    /// up from A, in place on the up), and A-strip-store the result.
+    fn vec_strip_swiglu(&mut self, i: usize, v: &VecOp) -> Result<()> {
+        ensure!(
+            v.out == v.in2,
+            "op {i}: SwiGLU must overwrite its up operand (out == in2)"
+        );
+        self.plan
+            .region(v.in1)
+            .ok_or_else(|| anyhow!("op {i}: staged gate tensor {} has no region", v.in1))?;
+        let (m_s, n_s) = self.strip_shape(v.kind, v.m, v.n);
+        let c_bank = self.c_bank_for(v.in1, i)?;
+        let a_bank = self.choose_a_bank(i)?;
+        self.evict_a(a_bank, i)?;
+        self.ensure_a_staged(v.in2, i)?;
+        let m_us = v.m as usize;
+        let n_us = v.n as usize;
+        for m_off in (0..m_us).step_by(m_s as usize) {
+            let m_off = m_off as u32;
+            let m_rows = (v.m - m_off).min(m_s);
+            for n_off in (0..n_us).step_by(n_s as usize) {
+                let n_off = n_off as u32;
+                let n_cols = (v.n - n_off).min(n_s);
+                self.c_load_sub(v.in1, c_bank, m_off, m_rows, n_off, n_cols)?;
+                self.a_load_sub(v.in2, a_bank, m_off, m_rows, n_off, n_cols)?;
+                self.uops.push(MicroOp::vec_post(
+                    a_bank,
+                    c_bank,
+                    v.kind,
+                    0,
+                    m_rows as u16,
+                    n_cols as u16,
+                ));
+                self.a_store_sub(v.out, a_bank, m_off, m_rows, n_off, n_cols)?;
+            }
+        }
+        self.banks[a_bank as usize] = Some(Tenant::A {
+            t: v.out,
+            full: false,
+        });
+        self.banks[c_bank as usize] = Some(Tenant::C { t: v.in1 });
+        self.ext_written[v.out as usize] = true;
+        Ok(())
+    }
+
+    /// Strip-schedule an `Extend` whose C output is staged (wide CSlot
+    /// region): per strip A-load the source bytes, sign-extend in the
+    /// pipe, and C-strip-store the words.
+    fn vec_strip_extend(&mut self, i: usize, v: &VecOp) -> Result<()> {
+        self.plan
+            .region(v.out)
+            .ok_or_else(|| anyhow!("op {i}: staged C tensor {} has no region", v.out))?;
+        let (m_s, n_s) = self.strip_shape(v.kind, v.m, v.n);
+        let a_bank = self.choose_a_bank(i)?;
+        self.evict_a(a_bank, i)?;
+        self.ensure_a_staged(v.in1, i)?;
+        let c_bank = self.choose_c_bank(i, None)?;
+        self.evict_c(c_bank, i)?;
+        let m_us = v.m as usize;
+        let n_us = v.n as usize;
+        for m_off in (0..m_us).step_by(m_s as usize) {
+            let m_off = m_off as u32;
+            let m_rows = (v.m - m_off).min(m_s);
+            for n_off in (0..n_us).step_by(n_s as usize) {
+                let n_off = n_off as u32;
+                let n_cols = (v.n - n_off).min(n_s);
+                self.a_load_sub(v.in1, a_bank, m_off, m_rows, n_off, n_cols)?;
+                self.uops.push(MicroOp::vec_post(
+                    c_bank,
+                    a_bank,
+                    v.kind,
+                    0,
+                    m_rows as u16,
+                    n_cols as u16,
+                ));
+                self.c_store_sub(v.out, c_bank, m_off, m_rows, n_off, n_cols)?;
+            }
+        }
+        self.banks[a_bank as usize] = Some(Tenant::A {
+            t: v.in1,
+            full: false,
+        });
+        self.banks[c_bank as usize] = Some(Tenant::C { t: v.out });
+        self.ext_written[v.out as usize] = true;
+        Ok(())
+    }
+
+    /// C-load a sub-tile of tensor `t`'s CSlot region into `bank` at
+    /// bank (0,0): `rows` x `cols` 32-bit words at element (row, col),
+    /// row pitch = the region stride (the C-load streams 4 bytes per
+    /// off-chip word, doc §4.2).
+    fn c_load_sub(
+        &mut self,
+        t: u32,
+        bank: u8,
+        row: u32,
+        rows: u32,
+        col: u32,
+        cols: u32,
+    ) -> Result<()> {
+        let region = self
+            .plan
+            .region(t)
+            .ok_or_else(|| anyhow!("C tensor {t} has no off-chip region for a C-load"))?;
+        ensure!(
+            matches!(region.layout, RegionLayout::CSlot),
+            "tensor {t}: C-load needs a CSlot region"
+        );
+        ensure!(
+            cols <= self.cfg.pe_cols,
+            "tensor {t}: C-load width {cols} exceeds pe_cols={}",
+            self.cfg.pe_cols
+        );
+        ensure!(
+            rows <= self.cfg.c_slice_depth(),
+            "tensor {t}: C-load rows {rows} exceed the C slice depth {}",
+            self.cfg.c_slice_depth()
+        );
+        let addr = region.elem_off(self.cfg, row, col);
+        self.uops.push(MicroOp::dma_load_shape(
+            bank,
+            addr,
+            rows as u16,
+            cols as u16,
+            region.stride as u16,
+        ));
+        Ok(())
+    }
+
+    /// A-load a sub-tile of tensor `t`'s A8 (ASlot) or Dense (input)
+    /// region into `bank` at bank (0,0): `rows` x `cols` bytes at
+    /// (row, col), row pitch = the region stride.
+    fn a_load_sub(
+        &mut self,
+        t: u32,
+        bank: u8,
+        row: u32,
+        rows: u32,
+        col: u32,
+        cols: u32,
+    ) -> Result<()> {
+        let region = self
+            .plan
+            .region(t)
+            .ok_or_else(|| anyhow!("A tensor {t} has no off-chip region for an A-load"))?;
+        ensure!(
+            matches!(region.layout, RegionLayout::ASlot | RegionLayout::Dense),
+            "tensor {t}: A-load needs an ASlot or Dense region"
+        );
+        ensure!(
+            cols <= self.cfg.pe_rows,
+            "tensor {t}: A-load width {cols} exceeds pe_rows={}",
+            self.cfg.pe_rows
+        );
+        ensure!(
+            rows <= self.cfg.a_slice_depth(),
+            "tensor {t}: A-load rows {rows} exceed the A slice depth {}",
+            self.cfg.a_slice_depth()
+        );
+        let addr = region.elem_off(self.cfg, row, col);
+        self.uops.push(MicroOp::dma_load_shape(
+            bank,
+            addr,
+            rows as u16,
+            cols as u16,
+            region.stride as u16,
+        ));
+        Ok(())
+    }
+
+    /// A-strip-store `rows` x `cols` bytes of tensor `t`'s region at
+    /// (row, col) from `bank` (width-limited to `pe_rows` bytes per row).
+    /// A partial store: does not mark the region staged.
+    fn a_store_sub(
+        &mut self,
+        t: u32,
+        bank: u8,
+        row: u32,
+        rows: u32,
+        col: u32,
+        cols: u32,
+    ) -> Result<()> {
+        let region = self
+            .plan
+            .region(t)
+            .ok_or_else(|| anyhow!("tensor {t} has no off-chip region for an A-store"))?;
+        ensure!(
+            cols <= self.cfg.pe_rows,
+            "tensor {t}: A-strip-store width {cols} exceeds pe_rows={}",
+            self.cfg.pe_rows
+        );
+        let addr = region.elem_off(self.cfg, row, col);
+        self.uops.push(MicroOp::dma_store_shape(
+            bank,
+            addr,
+            rows as u16,
+            cols as u16,
+            region.stride as u16,
+        ));
+        Ok(())
+    }
+
+    /// C-strip-store `rows` x `cols` 32-bit words of tensor `t`'s CSlot
+    /// region at (row, col) from `bank` (width-limited to `pe_cols`
+    /// words per row). A partial store: does not mark the region staged.
+    fn c_store_sub(
+        &mut self,
+        t: u32,
+        bank: u8,
+        row: u32,
+        rows: u32,
+        col: u32,
+        cols: u32,
+    ) -> Result<()> {
+        let region = self
+            .plan
+            .region(t)
+            .ok_or_else(|| anyhow!("C tensor {t} has no off-chip region for a C-store"))?;
+        ensure!(
+            matches!(region.layout, RegionLayout::CSlot),
+            "tensor {t}: C-strip-store needs a CSlot region"
+        );
+        ensure!(
+            cols <= self.cfg.pe_cols,
+            "tensor {t}: C-strip-store width {cols} exceeds pe_cols={}",
+            self.cfg.pe_cols
+        );
+        let addr = region.elem_off(self.cfg, row, col);
+        self.uops.push(MicroOp::dma_store_shape(
+            bank,
+            addr,
+            rows as u16,
+            cols as u16,
+            region.stride as u16,
+        ));
         Ok(())
     }
 
@@ -894,7 +1322,10 @@ fn uop_busy(u: &MicroOp, cfg: &HwConfig) -> u64 {
             let rows = u64::from(u.m_off);
             let cols = u64::from(u.n_off);
             let bus = u64::from(cfg.dma_bus_bits);
-            rows * cols + rows * (1 + (cols * 8).div_ceil(bus)) + 8
+            // C loads stream 32-bit words per row (4 bytes each); A/W
+            // loads stream bytes.
+            let row_bytes = if u.dst >= BANK_C0 { 4 * cols } else { cols };
+            rows * row_bytes + rows * (1 + (row_bytes * 8).div_ceil(bus)) + 8
         }
         UopKind::DmaStore => {
             let rows = u64::from(u.m_off);
@@ -1082,7 +1513,7 @@ mod tests {
 
     #[test]
     fn attention_schedule_is_legal_and_stages_o8() {
-        let (p, _plan, s) = schedule_model(vec![LayerSpec::FusedAttention {
+        let (p, plan, s) = schedule_model(vec![LayerSpec::FusedAttention {
             m: 8,
             d: 8,
             heads: 2,
@@ -1091,9 +1522,9 @@ mod tests {
         }])
         .expect("schedules");
         s.verify(&e2e_cfg()).expect("legal");
-        // Pass B: the two Y matmuls (the last two computes — pass B runs
-        // after every pass-A op) share the y C tenant: the first
-        // zero-accumulates, the second does not.
+        // Pass B: the two per-head Y matmuls (the last two computes — pass B
+        // runs after every pass-A op) accumulate into the shared y C tenant:
+        // the first zero-accumulates, the second does not.
         let comps: Vec<&MicroOp> = s
             .uops
             .iter()
@@ -1107,12 +1538,24 @@ mod tests {
         assert_eq!(y_comps[0].dst, y_comps[1].dst);
         // Y tiles are (m=8, n=d=8, k=d_h=4).
         assert_eq!((y_comps[0].m_t, y_comps[0].n_t, y_comps[0].k_t), (8, 8, 4));
+        // Narrow d (d <= pe_cols): y stays bank-wide, so no C-store / C-load
+        // uops (the final y8 output is an A-store).
+        assert_eq!(
+            count(&s.uops, |u| u.kind == UopKind::DmaStore && u.src >= BANK_C0),
+            0,
+            "narrow Y is never C-stored"
+        );
+        assert_eq!(
+            count(&s.uops, |u| u.kind == UopKind::DmaLoad && u.dst >= BANK_C0),
+            0,
+            "narrow Y is never C-loaded"
+        );
         // A-stores: each ktr8 and v8 is stored once (staging for the
         // A->W re-pack / lazy eviction), each o8 once (pass B reloads it),
         // plus the final y8 output store: 2+2+2+1 = 7.
         let stores = count(&s.uops, |u| u.kind == UopKind::DmaStore && u.src < BANK_C0);
         assert_eq!(stores, 7, "A-stores for the re-packs, pass B, and output");
-        let _ = p;
+        let _ = (p, plan);
     }
 
     /// A hand-built program that pins both C banks with live regions and

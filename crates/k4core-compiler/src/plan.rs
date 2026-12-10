@@ -12,10 +12,12 @@
 //!   writes `cols` data bytes plus zero padding to the beat width
 //!   (staged A8 intermediates; the padding bytes are never re-read as
 //!   data);
-//! - `CSlot`: one C-store row per region row — `stride` is the
-//!   beat-padded row pitch (`ceil(4*cols/bbytes) * bbytes`): the C-store
-//!   writes `cols` words plus zero padding to the beat width (the
-//!   C-domain final output);
+//! - `CSlot`: one C-store row per region row, split into beat-aligned
+//!   per-n-strip slots (`ceil(4*n_t/bbytes) * bbytes` each,
+//!   `n_t = min(cols, pe_cols)`): the width-limited C-store writes one
+//!   slot per n-strip (the C-domain final output and any wide C
+//!   intermediate, `cols > pe_cols` — those are C-loaded back per strip
+//!   by the strip-scheduled vector ops);
 //! - `HeadSliced`: `heads` blocks of `block_rows × block_cols` bytes
 //!   (per-head weight slices of FusedAttention; block `b_off/off_step`).
 
@@ -145,7 +147,11 @@ impl TensorPlan {
 ///   several matmuls consume head slices of it (FusedAttention);
 /// - every other A8 tensor: `ASlot` (A-store eviction / A→W re-pack /
 ///   pass-B re-load / A8 final output);
-/// - the final output, when C-domain: `CSlot`.
+/// - every C-domain tensor with `cols > pe_cols`, and the C-domain model
+///   output: `CSlot` (strip-stored by the producer matmul, C-loaded per
+///   strip by the strip-scheduled vector ops). The remaining C tensors
+///   (live, `cols <= pe_cols`) never leave their C banks — there is no
+///   region for them.
 pub fn build_plan(program: &Program, cfg: &HwConfig) -> Result<TensorPlan> {
     let mut regions: Vec<Region> = Vec::new();
     let mut total: u64 = 0;
@@ -215,28 +221,37 @@ pub fn build_plan(program: &Program, cfg: &HwConfig) -> Result<TensorPlan> {
                     },
                 )?;
             }
-            (false, crate::program::Domain::C, true) => {
-                // The C-store writes one beat-padded slot per n-strip
-                // (n_t = min(cols, pe_cols) words), so the row pitch is the
-                // sum of the strip slots (all full-width but the last).
-                let n_t = t.cols.min(cfg.pe_cols);
-                let n_tiles = t.cols.div_ceil(n_t);
-                let last = t.cols - (n_tiles - 1) * n_t;
-                push(
-                    &mut regions,
-                    &mut total,
-                    Region {
-                        tensor: t.id,
-                        ext_addr: 0,
-                        rows: t.rows,
-                        cols: t.cols,
-                        stride: (n_tiles - 1) * beat_pad(cfg, n_t * 4) + beat_pad(cfg, last * 4),
-                        layout: RegionLayout::CSlot,
-                    },
-                )?;
+            (false, crate::program::Domain::C, is_output) => {
+                // Wide C tensors (cols > pe_cols) cannot live bank-wide: the
+                // C bank holds pe_cols words per row. The C-domain model
+                // output always stages (even when narrow); the wide
+                // intermediates stage so the strip-scheduled vector ops can
+                // C-load them per strip.
+                if !is_output && t.cols <= cfg.pe_cols {
+                    // Narrow live C: bank-only, no region.
+                } else {
+                    // The C-store writes one beat-padded slot per n-strip
+                    // (n_t = min(cols, pe_cols) words), so the row pitch is
+                    // the sum of the strip slots (all full-width but the
+                    // last).
+                    let n_t = t.cols.min(cfg.pe_cols);
+                    let n_tiles = t.cols.div_ceil(n_t);
+                    let last = t.cols - (n_tiles - 1) * n_t;
+                    push(
+                        &mut regions,
+                        &mut total,
+                        Region {
+                            tensor: t.id,
+                            ext_addr: 0,
+                            rows: t.rows,
+                            cols: t.cols,
+                            stride: (n_tiles - 1) * beat_pad(cfg, n_t * 4)
+                                + beat_pad(cfg, last * 4),
+                            layout: RegionLayout::CSlot,
+                        },
+                    )?;
+                }
             }
-            // C intermediates never leave the C banks (there is no C load).
-            (false, crate::program::Domain::C, false) => {}
         }
     }
 

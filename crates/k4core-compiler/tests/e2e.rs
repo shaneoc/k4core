@@ -166,6 +166,51 @@ fn e2e_attention_bit_exact() -> Result<()> {
     check_output(&h, &p, &cfg(), &golden)
 }
 
+/// Wide attention on 8x8 (doc §5.1 pass B): d=16 > pe_cols=8, so the Y
+/// output (8x16) stages its two (m,n) strips in a CSlot region. Each head
+/// runs its own (8, 16, k=4) Y matmul: head 0 computes the strips and
+/// C-stores them; heads 1..3 C-load the running-sum strip before
+/// accumulating and C-store it back (the new RTL C-load path, doc §4.2).
+/// The final ScaleShift strip-schedules the 8x16 A8 output.
+#[test]
+fn e2e_wide_attention_bit_exact() -> Result<()> {
+    let (h, p, _s) = run_model(vec![LayerSpec::FusedAttention {
+        m: 8,
+        d: 16,
+        heads: 4,
+        weight: Precision::Int8,
+        act: Precision::Int8,
+    }])?;
+    let golden = golden_run(&p)?;
+    check_output(&h, &p, &cfg(), &golden)
+}
+
+/// Two-layer wide: the first matmul's 8x16 output is a *live* wide C
+/// (CSlot region, per-strip C-store), quantized by the strip-scheduled
+/// ScaleShift into an 8x16 A8 region; the second matmul reduces over it
+/// (k=16 = two k-tiles of 8, strided A sub-tile loads).
+#[test]
+fn e2e_wide_two_layer_bit_exact() -> Result<()> {
+    let (h, p, _s) = run_model(vec![mm(8, 16, 8), mm(8, 8, 16)])?;
+    let golden = golden_run(&p)?;
+    check_output(&h, &p, &cfg(), &golden)
+}
+
+/// Wide SwiGLU on 8x8: the gate/up matmuls (8, 16, k=32) n/k-tile
+/// (2 n-tiles x 4 k-tiles each) and the SwiGLU pipe strip-schedules its
+/// 8x16 A8 output (2 strips of 8 columns).
+#[test]
+fn e2e_wide_swiglu_bit_exact() -> Result<()> {
+    let (h, p, _s) = run_model(vec![LayerSpec::SwiGLU {
+        m: 8,
+        n: 16,
+        weight: Precision::Int8,
+        act: Precision::Int8,
+    }])?;
+    let golden = golden_run(&p)?;
+    check_output(&h, &p, &cfg(), &golden)
+}
+
 /// Wide matmul on 8x8: m=16 (2 m-tiles), n=32 (4 n-tiles), k=16 (2
 /// k-tiles) — exercises all three tile axes, the per-strip C-store into
 /// the beat-aligned CSlot slots (bus=64: a full n-strip is 32 words = 128

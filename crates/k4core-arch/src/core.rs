@@ -908,10 +908,13 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     // ext_addr = off-chip base (4-byte aligned). A/W loads consume a
     // 1-byte-per-element stream from the bus-wide shift register (issue a
     // fresh beat when one byte is left and more remains; the 1-cycle read
-    // latency is the `rwait` stall). The C store reads C rows
-    // combinationally and writes off-chip chunks of bus/32 words. The A
-    // store mirrors it: each A row (the full `rows`-byte row, regardless of
-    // dma_cols) streams out over `chm_a = ceil(rows*8/bus)` chunks.
+    // latency is the `rwait` stall). The C load streams the same way but 4
+    // bytes per 32-bit word column (dma_cols is the word count), gathering
+    // the stream into words in `d_cword` and writing them to the C bank as
+    // they complete. The C store reads C rows combinationally and writes
+    // off-chip chunks of bus/32 words. The A store mirrors it: each A row
+    // (the full `rows`-byte row, regardless of dma_cols) streams out over
+    // `chm_a = ceil(rows*8/bus)` chunks.
     let h_drun = b.reg_new("d_run", Word::from_u64(0, 1), None)?;
     let h_drow = b.reg_new("d_row", Word::from_u64(0, 16), None)?;
     let h_dcol = b.reg_new("d_col", Word::from_u64(0, 16), None)?;
@@ -924,6 +927,8 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let h_bfull = b.reg_new("d_bfull", Word::from_u64(0, 1), None)?;
     let h_wrow = b.reg_new("d_wrow", Word::from_u64(0, 16), None)?;
     let h_beat = b.reg_new("d_beat", Word::from_u64(0, cols * 8), None)?;
+    // C-load word accumulator (shifts in one byte per consumed stream byte).
+    let h_cword = b.reg_new("d_cword", Word::from_u64(0, 32), None)?;
     let h_rv = b.reg_new("d_req_valid", Word::from_u64(0, 1), None)?;
     let h_ra = b.reg_new("d_req_addr", Word::from_u64(0, 32), None)?;
     let h_rw = b.reg_new("d_req_we", Word::from_u64(0, 1), None)?;
@@ -966,12 +971,17 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let d_is_w = b.or_("d_is_w", &d_is_w0, &d_is_w1)?;
     let d_is_a = b.or_("d_is_a", &d_is_a0, &d_is_a1)?;
     let d_is_c = b.or_("d_is_c", &d_is_c0, &d_is_c1)?;
-    // `dma_op` (0 = load, 1 = store) selects the A-bank direction: an A bank
-    // with op 1 is an A-store (full row-width A -> offchip), op 0 an A-load.
+    // `dma_op` (0 = load, 1 = store) selects each bank's direction: an A
+    // bank with op 1 is an A-store (full row-width A -> offchip), op 0 an
+    // A-load; a C bank with op 1 is a C-store (row -> offchip words), op 0
+    // a C-load (offchip 4-byte stream -> C words).
     let not_op_store = b.not_("d_notst", &d_op_q)?;
     let d_is_a_load = b.and_("d_is_aload", &d_is_a, &not_op_store)?;
     let d_is_a_store = b.and_("d_is_astore", &d_is_a, &d_op_q)?;
-    let d_is_load = b.or_("d_is_load", &d_is_w, &d_is_a_load)?;
+    let d_is_c_load = b.and_("d_is_cload", &d_is_c, &not_op_store)?;
+    let d_is_c_store = b.and_("d_is_cstore", &d_is_c, &d_op_q)?;
+    let t_dil1 = b.or_("d_is_ld", &d_is_w, &d_is_a_load)?;
+    let d_is_load = b.or_("d_is_load", &t_dil1, &d_is_c_load)?;
 
     let dcol0 = h_dcol.out();
     let drem0 = h_drem.out();
@@ -993,11 +1003,20 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let bc_one = b.eq("bc_one", &dbc0, &one7)?;
     let bc_zero = b.eq("bc_zero", &dbc0, &z7)?;
     let not_rwait = b.not_("ie2n", &rwait0)?;
-    let col_inc_c = b.add_u("d_col_inc_c", &dcol0, &one16)?;
+    // Per-row byte length: A/W loads stream `d_cols_q` bytes; a C-load
+    // streams 4 bytes per 32-bit word column (`d_cols_q` words). 17 bits
+    // hold the x4 (the runtime width never exceeds the slice depth).
+    let cl_dcol17 = b.zero_ext("cl_dcol17", &dcol0, 17)?;
+    let cl_cols17 = b.zero_ext("cl_cols17", &d_cols_q, 17)?;
+    let cl_two17 = b.const_("cl_two17", Word::from_u64(2, 17))?;
+    let cl_cols_x4 = b.shl("cl_cols_x4", &cl_cols17, &cl_two17)?;
+    let cl_row_len = b.mux("cl_row_len", &d_is_c_load, &cl_cols_x4, &cl_cols17)?;
+    let cl_one17 = b.const_("cl_one17", Word::from_u64(1, 17))?;
+    let col_inc_c17 = b.add_u("d_col_inc_c17", &cl_dcol17, &cl_one17)?;
     // In-row next beat: the shift register is about to run empty and more
     // bytes remain in the current row (the issue and that byte's consume
     // happen on the same cycle, as before).
-    let more_in_row = b.lt_u("more_in_row", &col_inc_c, &d_cols_q)?;
+    let more_in_row = b.lt_u("more_in_row", &col_inc_c17, &cl_row_len)?;
     let t122 = b.and_("ie2", &load_active, &not_rwait)?;
     let t120 = b.and_("ie3", &bc_one, &more_in_row)?;
     let need_next = b.and_("need_next", &t122, &t120)?;
@@ -1011,7 +1030,7 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let load_issue = b.or_("load_issue", &need_first, &need_next)?;
     // Consume is bounded by the per-row column counter (and the global byte
     // count as a net), so over-read bytes are never consumed.
-    let t115 = b.lt_u("ce5", &dcol0, &d_cols_q)?;
+    let t115 = b.lt_u("ce5", &cl_dcol17, &cl_row_len)?;
     let t116 = b.lt_u("ce4", &z7, &dbc0)?;
     let t117 = b.and_("ce3", &t116, &t115)?;
     let t119 = b.and_("ce2", &load_active, &not_rwait)?;
@@ -1021,9 +1040,28 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let shift8 = b.const_("sh8", Word::from_u64(8, 8))?;
     let shift_dec = b.shr("d_shift_dec", &dsh0, &shift8)?;
 
+    // C-load word gathering: each consumed byte shifts into the accumulator's
+    // top byte (right shift, new byte at bits [31:24]); after 4 bytes the
+    // register holds the little-endian word (stream byte 0 in the low byte),
+    // matching the C store's word->bytes layout. The word is complete when
+    // the byte index is 3 mod 4. Rows start and end at word boundaries
+    // (4 bytes per column), so the accumulator needs no re-alignment between
+    // rows (stale low bytes are shifted out before a word is used).
+    let cl_cwsh = b.shr("cl_cwsh", &h_cword.out(), &shift8)?;
+    let cl_cwm = merge_byte_at(&mut b, "cl_cwm", &cl_cwsh, &byte0, 3, 32)?;
+    let cl_byte = b.and_("cl_byte", &consume_en, &d_is_c_load)?;
+    let cl_cwn = b.mux("cl_cwn", &cl_byte, &cl_cwm, &h_cword.out())?;
+    let _cl_cword = b.reg_finish(h_cword, &cl_cwn)?;
+    let cl_two16 = b.const_("cl_two16", Word::from_u64(2, 16))?;
+    let cl_dcolw = b.shr("cl_dcolw", &dcol0, &cl_two16)?; // word index dcol >> 2
+    let cl_l2 = slc(&mut b, "cl_l2", &dcol0, 0, 2)?;
+    let cl_three2 = b.const_("cl_three2", Word::from_u64(3, 2))?;
+    let cl_w3 = b.eq("cl_w3", &cl_l2, &cl_three2)?;
+    let c_word_en = b.and_("c_word_en", &cl_byte, &cl_w3)?;
+
     // counters
     let col_inc = b.add_u("d_col_inc", &dcol0, &one16)?;
-    let col_last = b.eq("col_last", &col_inc, &d_cols_q)?;
+    let col_last = b.eq("col_last", &col_inc_c17, &cl_row_len)?;
     let col_nxt = b.mux("d_col_n", &consume_en, &col_inc, &dcol0)?;
     let t114 = b.and_("cw", &consume_en, &col_last)?;
     let col_nxt2 = b.mux("d_col_n2", &t114, &z16, &col_nxt)?;
@@ -1055,7 +1093,7 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let dch16 = b.zero_ext("dch16", &dch0, 16)?;
     let chunk_last = b.eq("chunk_last", &dch16, &chm_c_m1)?;
     let chunk_last_a = b.eq("chunk_last_a", &dch16, &chm_ac_m1)?;
-    let store_active = b.and_("store_active", &drun0, &d_is_c)?;
+    let store_active = b.and_("store_active", &drun0, &d_is_c_store)?;
     let a_store_active = b.and_("a_store_act", &drun0, &d_is_a_store)?;
     let t110 = b.and_("rn4", &store_active, &chunk_last)?;
     let t110a = b.and_("rn4a", &a_store_active, &chunk_last_a)?;
@@ -1082,7 +1120,19 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     // d_rows_q/d_cols_q only settle at this very edge.
     let in_rows32 = b.zero_ext("d_ir32", &dma_rows, 32)?;
     let in_cols32 = b.zero_ext("d_ic32", &dma_cols, 32)?;
-    let rem_tot = b.mul_u("d_rem_tot", &in_rows32, &in_cols32)?;
+    // C loads move 4 bytes per word column. The latched bank/op only settle
+    // at the launch edge, so the launch-time classification uses the input
+    // ports (as does the pointer preload below).
+    let cl_opl_in = b.eq("d_opl_in", &dma_op, &z1)?;
+    let cl_icb4 = onehot(&mut b, "d_icb4", &dma_bank, 4)?;
+    let cl_icb5 = onehot(&mut b, "d_icb5", &dma_bank, 5)?;
+    let cl_icb_in = b.or_("d_icb_in", &cl_icb4, &cl_icb5)?;
+    let cl_icl_in = b.and_("d_icl_in", &cl_icb_in, &cl_opl_in)?;
+    // Multiply by 4 = shift by 2 bits.
+    let cl_two32 = b.const_("d_two32", Word::from_u64(2, 32))?;
+    let in_cols4 = b.shl("d_ic4x", &in_cols32, &cl_two32)?;
+    let rem_unit = b.mux("d_remu", &cl_icl_in, &in_cols4, &in_cols32)?;
+    let rem_tot = b.mul_u("d_rem_tot", &in_rows32, &rem_unit)?;
     let rem_nxt2 = b.mux("d_rem_n2", &dma_launch, &rem_tot, &rem_nxt)?;
     b.reg_finish(h_drem, &rem_nxt2)?;
 
@@ -1143,7 +1193,7 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let done_a_store = b.and_("done_astore", &a_store_active, &t89a)?;
     let t88 = b.mux("d_done2", &d_is_w, &done_w, &done_a)?;
     let t88a = b.mux("d_done2a", &d_is_a_store, &done_a_store, &t88)?;
-    let done = b.mux("d_done", &d_is_c, &done_c, &t88a)?;
+    let done = b.mux("d_done", &d_is_c_store, &done_c, &t88a)?;
     let t86 = b.not_("d_not_done", &done)?;
     let t87 = b.and_("d_run_hold", &drun0, &t86)?;
     let run_nxt = b.or_("d_run_n2", &dma_launch, &t87)?;
@@ -1166,10 +1216,13 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let bb16 = b.const_("bb16", Word::from_u64(u64::from(bbytes), 16))?;
     let c_beat = b.mul_u("d_cbeat", &chm_c, &bb16)?; // chm_c * bbytes (bytes)
     let a_beat = b.mul_u("d_abeat", &chm_ac, &bb16)?; // chm_ac * bbytes (bytes)
-    let store_beat_stride = b.mux("d_sbs", &d_is_c, &c_beat, &a_beat)?;
-    let is_store_path = b.or_("d_isst", &d_is_c, &d_is_a_store)?;
+    let store_beat_stride = b.mux("d_sbs", &d_is_c_store, &c_beat, &a_beat)?;
+    let is_store_path = b.or_("d_isst", &d_is_c_store, &d_is_a_store)?;
     let stride_zero = b.eq("d_strz", &d_stride_q, &z16)?;
-    let stride_contig = b.mux("d_sc", &is_store_path, &store_beat_stride, &d_cols_q)?;
+    // A C-load strides 4 bytes per word column; A/W loads stream bytes.
+    let cl_cols4 = b.shl("d_cols4", &d_cols_q, &cl_two16)?;
+    let load_stride = b.mux("d_lstride", &d_is_c_load, &cl_cols4, &d_cols_q)?;
+    let stride_contig = b.mux("d_sc", &is_store_path, &store_beat_stride, &load_stride)?;
     let stride_eff = b.mux("d_se", &stride_zero, &stride_contig, &d_stride_q)?;
     let stride32 = b.zero_ext("d_str32", &stride_eff, 32)?;
     let drow32 = b.zero_ext("d_row32", &drow0, 32)?;
@@ -1661,7 +1714,10 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
         let mut bank_mb = Vec::with_capacity(cols as usize);
         let arr_on = if bb == 0 { arr_c0 } else { arr_c1 };
         let t38 = onehot(&mut b, &format!("cmatch{bb}"), &d_bank_q, 4 + bb)?;
-        let store_on = b.and_(&format!("cstore{bb}"), &d_run, &t38)?;
+        // The store row read (raddr = d_row for the request data) is a
+        // C-store activity; a C-load only writes, it never row-reads.
+        let t_stb = b.and_(&format!("cstoreb{bb}"), &d_run, &t38)?;
+        let store_on = b.and_(&format!("cstore{bb}"), &t_stb, &d_is_c_store)?;
         let t37 = onehot(&mut b, &format!("crdb{bb}"), &c_rd_bank, bb)?;
         let crd_on = b.and_(&format!("crrd{bb}"), &c_rd_en, &t37)?;
         let bank_match_c = onehot(&mut b, &format!("cwk{bb}"), &bank_q, bb)?;
@@ -1712,21 +1768,33 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
             // Bank-selected: only the destination C bank takes the TE write.
             let t142b = b.and_(&format!("vtewenb{bb}_{s}"), &vec_match_c, &t142)?;
             let te_wen = b.and_(&format!("vtewen{bb}_{s}"), &te_we, &t142b)?;
+            // C-load DMA write: overwrite word s of row d_row with the
+            // byte-stream word (it completes at dcol[1:0]==3, one word per
+            // 4 consumed bytes). Mutually exclusive with the drain/vec
+            // writes per the sequencer bank masks.
+            let t_clc = onehot(&mut b, &format!("cldck{bb}_{s}"), &cl_dcolw, s)?;
+            let t_clcb = b.and_(&format!("cldcb{bb}_{s}"), &c_word_en, &t_clc)?;
+            let c_dma_wen = b.and_(&format!("cldwen{bb}_{s}"), &t_clcb, &t38)?;
             let t141 = b.or_(&format!("cwenvx{bb}_{s}"), &v_cwen, &te_wen)?;
-            let wen = b.or_(&format!("cwenx{bb}_{s}"), &wen_drain, &t141)?;
+            let wen3 = b.or_(&format!("cwenx{bb}_{s}"), &wen_drain, &t141)?;
+            let wen = b.or_(&format!("cweny{bb}_{s}"), &wen3, &c_dma_wen)?;
             let t140 = b.or_(&format!("crsv{bb}_{s}"), &v_cwen, &te_wen)?;
-            let rmw_sel = b.or_(&format!("crs{bb}_{s}"), &zero_q, &t140)?;
+            let rmw_sel3 = b.or_(&format!("crs{bb}_{s}"), &zero_q, &t140)?;
+            let rmw_sel = b.or_(&format!("crsc{bb}_{s}"), &rmw_sel3, &c_dma_wen)?;
             let t103 = b.mux(
                 &format!("crav{bb}_{s}"),
                 &v_cwen,
                 &vout_n[s as usize],
                 &fifo_w,
             )?;
-            let rmw_add = b.mux(&format!("cra{bb}_{s}"), &te_wen, &te_data, &t103)?;
+            let rmw_add3 = b.mux(&format!("cra{bb}_{s}"), &te_wen, &te_data, &t103)?;
+            let rmw_add = b.mux(&format!("cracl{bb}_{s}"), &c_dma_wen, &cl_cwm, &rmw_add3)?;
             let waddr_v = addr_w(&mut b, &format!("vcwad{bb}_{s}"), &v_row, ab_c)?;
             let waddr_te = addr_w(&mut b, &format!("vtead{bb}_{s}"), &v_te, ab_c)?;
             let t101 = b.mux(&format!("cwadv{bb}_{s}"), &v_cwen, &waddr_v, &dr_wrow_c)?;
-            let waddr = b.mux(&format!("cwadx{bb}_{s}"), &te_wen, &waddr_te, &t101)?;
+            let waddr3 = b.mux(&format!("cwadx{bb}_{s}"), &te_wen, &waddr_te, &t101)?;
+            let waddr_cl = addr_w(&mut b, &format!("cldwad{bb}_{s}"), &d_row, ab_c)?;
+            let waddr = b.mux(&format!("cwadc{bb}_{s}"), &c_dma_wen, &waddr_cl, &waddr3)?;
             let t26 = slc(&mut b, &format!("cmbrad{bb}_{s}"), &mb_raddr, 0, ab_c)?;
             let t27 = slc(&mut b, &format!("cmbwa{bb}_{s}"), &mb_waddr, 0, ab_c)?;
             let t28 = b.sram1rw_rmw_add_mux(
@@ -1972,7 +2040,10 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
         let arr_on = if bb == 0 { arr_c0 } else { arr_c1 };
         let dr_ren = b.and_(&format!("sdr{bb}"), &dr_push, &arr_on)?;
         let t13 = onehot(&mut b, &format!("ssco{bb}"), &d_bank_q, 4 + bb)?;
-        let store_on = b.and_(&format!("ssto{bb}"), &d_run, &t13)?;
+        // C-store only: a C-load's accesses are the per-cell DMA writes
+        // (counted through `c_wen` below), not a whole-bank row read.
+        let t_ssb = b.and_(&format!("sstob{bb}"), &d_run, &t13)?;
+        let store_on = b.and_(&format!("ssto{bb}"), &t_ssb, &d_is_c_store)?;
         let t12 = onehot(&mut b, &format!("scrb{bb}"), &c_rd_bank, bb)?;
         let crd_on = b.and_(&format!("scrd{bb}"), &c_rd_en, &t12)?;
         for s in 0..cols {

@@ -229,7 +229,7 @@ pub fn layer_row(
             let tq = matmul_tiles(*m, d_h, *d, cfg)?; // QKV
             let ts = matmul_tiles(*m, *m, d_h, cfg)?; // S (k=d_h)
             let to = matmul_tiles(*m, d_h, *m, cfg)?; // O (k=m)
-            let ty = matmul_tiles(*m, *d, d_h, cfg)?; // Y (k=d_h)
+            let ty = matmul_tiles(*m, *d, d_h, cfg)?; // Y per head (k=d_h)
             let per_head = 3 * sum_tiles(*m, *d, &tq, cfg) // QKV (k=d)
                 + 3 * u64::from(*m) * chunks(d_h, lanes) // SS q8/k8/v8
                 + u64::from(*m) * chunks(d_h, lanes) // Extend (m,d_h)
@@ -241,21 +241,38 @@ pub fn layer_row(
                 + u64::from(*m) * chunks(d_h, lanes) // SS o8
                 + sum_tiles(*m, d_h, &ty, cfg); // Y (k=d_h)
             let compute = u64::from(*heads) * per_head + u64::from(*m) * chunks(*d, lanes); // final SS y8
+                                                                                            // Wide Y (d > pe_cols) stages its (m,n) strips in a CSlot
+                                                                                            // region: head 0 C-stores them and each later head C-loads the
+                                                                                            // running sum before accumulating (one C DMA uop per strip each
+                                                                                            // way) — (2·heads−1)·4·m·d extra bytes. A narrow Y accumulates
+                                                                                            // in the C bank (no C traffic).
+            let wide_y = *d > cfg.pe_cols;
+            let y_c_bytes = if wide_y {
+                (2 * u64::from(*heads) - 1) * u64::from(*m) * u64::from(*d) * 4
+            } else {
+                0
+            };
             let bytes = u64::from(*m) * u64::from(*d)
                 + 4 * u64::from(*d) * u64::from(*d)
-                + 4 * u64::from(*m) * u64::from(*d);
+                + 4 * u64::from(*m) * u64::from(*d)
+                + y_c_bytes;
             // nops: the four matmul families (A/W/compute per sub-tile)
             // plus the vector ops and A->W re-pack DMAs, per head.
             let subs = tq.m_tiles * tq.n_tiles * tq.k_tiles
                 + ts.m_tiles * ts.n_tiles * ts.k_tiles
                 + to.m_tiles * to.n_tiles * to.k_tiles
                 + ty.m_tiles * ty.n_tiles * ty.k_tiles;
+            let y_c_nops = if wide_y {
+                (2 * *heads - 1) * ty.m_tiles * ty.n_tiles
+            } else {
+                0
+            };
             Ok(row(
                 "FusedAttention",
                 format!("m={} d={} h={}", m, d, heads),
                 compute,
                 bytes,
-                *heads * (3 * subs + 11) + 3,
+                *heads * (3 * subs + 11) + 3 + y_c_nops,
             ))
         }
     }
@@ -442,7 +459,9 @@ mod tests {
             &t,
         );
         assert!(small.is_ok());
-        // d=16 > pe_cols=8: the Y output is a live m×d C region (no C load).
+        // Wide Y (d=16 > pe_cols=8): feasible since the per-head Y matmuls
+        // (m, d, k=d_h) n-tile, staging (m,n) strips in the CSlot region
+        // (head 0 C-stores, later heads C-load the running sum).
         let wide = layer_row(
             0,
             &LayerSpec::FusedAttention {
@@ -454,8 +473,25 @@ mod tests {
             },
             &cfg(8, 8, 64, 64, 64, 512),
             &t,
-        );
-        assert!(wide.is_err(), "d=16 > pe_cols=8");
+        )
+        .expect("wide Y tiles");
+        // 8x8 / 512-bit bus / 64 KiB: phys_cols = 9, c_depth = 2048.
+        // QKV tiles (m=8, n=d_h=8, k=d=16): k-tiles 2 -> subs = 2+1+1+2 = 6
+        // (S and O single-tile; Y (m, d, k=d_h) n-tiles 2).
+        // nops = heads·(3·subs + 11) + 3 + (2·heads−1)·ty_subtiles
+        //      = 2·29 + 3 + 3·2 = 67.
+        assert_eq!(wide.nops, 67);
+        // per head: 3·(32+32) [QKV k-tiles] + 3·8 [SS qkv] + 8 [Extend]
+        //          + 64 [Transpose] + 8 [SS(0)] + 32 [S]
+        //          + 8·(3+65) [Softmax] + 32 [O] + 8 [SS o8] + 2·32 [Y]
+        //          = 976.
+        assert_eq!(wide.compute, 2 * 976 + 8 * 2);
+        // bytes = A 8·16 + W 4·16·16 + C 4·8·16 + wide-Y strips
+        //         (2·heads−1)·4·8·16 = 128 + 1024 + 512 + 1536.
+        assert_eq!(wide.dma_bytes, 3200);
+        // dma = max(3200/64, ceil(3200/5)) = max(50, 640) = 640.
+        assert_eq!(wide.dma_cycles, 640);
+        assert_eq!(wide.cycles, 2 * 976 + 16 + 2 * 67);
     }
 
     #[test]

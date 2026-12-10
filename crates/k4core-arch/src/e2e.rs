@@ -179,6 +179,88 @@ fn top_ternary_matmul_e2e() {
     assert_eq!(h.output("selftest_fail").expect("f").as_u64(), 0);
 }
 
+/// C-load / C-store round-trip (doc §4.2): an off-chip CSlot block
+/// (4 bytes/word, beat-padded row pitch) is C-loaded into a C bank (the DMA
+/// byte stream gathers into 32-bit words), C-stored to a second off-chip
+/// block, and the blocks are byte-identical. A second phase C-loads the
+/// second n-strip of a wide (16-word) row at its column offset — the
+/// strided wide-tile pattern the attention pass B uses.
+#[test]
+fn top_c_load_store_roundtrip_via_uops() {
+    let cfg = test_cfg();
+    // Disjoint layout: block A @0 (8x8 words, pitch 32), dest 1 @256,
+    // wide block B @512 (8x16 words, pitch 64), dest 2 @1024.
+    let mut h = Harness::new(&cfg, 7, 1280).expect("build");
+    // Source block A: 8 rows x 8 words at 0, row pitch 32 (bus 128).
+    let mut expect = [[0i32; 8]; 8];
+    for i in 0..8u32 {
+        for j in 0..8u32 {
+            let v = (((i * 31 + j * 17) % 4001) as i32) - 2000;
+            expect[i as usize][j as usize] = v;
+            for (b, byte) in v.to_le_bytes().iter().enumerate() {
+                h.ext[(i as usize) * 32 + (j as usize) * 4 + b] = *byte;
+            }
+        }
+    }
+    // Wide source block B at 512: 8 rows x 16 words, row pitch 64; its
+    // second n-slot is poisoned so a misaligned strip load (reading the
+    // first slot) is caught.
+    for i in 0..8u32 {
+        for j in 0..16u32 {
+            let v = if j < 8 {
+                expect[i as usize][j as usize]
+            } else {
+                -9999 - i as i32
+            };
+            for (b, byte) in v.to_le_bytes().iter().enumerate() {
+                h.ext[512 + (i as usize) * 64 + (j as usize) * 4 + b] = *byte;
+            }
+        }
+    }
+    // Pre-fill the destination regions with a distinct pattern so partial
+    // or mis-directed writes are caught.
+    for b in 256..512 {
+        h.ext[b] = 0xA5;
+    }
+    for b in 1024..1280 {
+        h.ext[b] = 0x5A;
+    }
+    let uops = [
+        // Phase 1: whole 8x8-word block, contiguous stride.
+        MicroOp::dma_load_shape(BANK_C0, 0, 8, 8, 32),
+        MicroOp::dma_store_shape(BANK_C0, 256, 8, 8, 32),
+        // Phase 2: the second n-strip (words 8..16) of the wide rows, at
+        // its slot offset, strided by the wide row pitch.
+        MicroOp::dma_load_shape(BANK_C0, 544, 8, 8, 64),
+        MicroOp::dma_store_shape(BANK_C0, 1024, 8, 8, 32),
+        MicroOp::halt(),
+    ];
+    h.load_program(&uops).expect("load program");
+    h.start().expect("start");
+    h.run_to_halt(20_000).expect("halts");
+
+    let read = |h: &Harness, off: usize| {
+        i32::from_le_bytes([h.ext[off], h.ext[off + 1], h.ext[off + 2], h.ext[off + 3]])
+    };
+    for i in 0..8u32 {
+        for j in 0..8u32 {
+            assert_eq!(
+                read(&h, 256 + (i as usize) * 32 + (j as usize) * 4),
+                expect[i as usize][j as usize],
+                "phase 1 C[{i}][{j}]"
+            );
+            // Phase 2 loaded the poisoned second slot, so the destination
+            // must hold the poison values.
+            assert_eq!(
+                read(&h, 1024 + (i as usize) * 32 + (j as usize) * 4),
+                -9999 - i as i32,
+                "phase 2 strip C[{i}][{j}]"
+            );
+        }
+    }
+    assert_eq!(h.output("selftest_fail").expect("f").as_u64(), 0);
+}
+
 /// Defective-column harvest end-to-end (doc §9.3): a stuck-at-0 physical
 /// column is found by the self-test (PE check), harvest remaps the logical
 /// column onto the spare, and a subsequent matmul is still bit-exact.

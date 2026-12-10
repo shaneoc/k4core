@@ -28,9 +28,11 @@
 //! - **FusedAttention lowers to per-head weight-sliced projections**
 //!   (bit-identical to full QKV + column slicing) in two passes: pass A
 //!   (per head: Q/K/V projections, the K^T re-pack chain, S, Softmax, O)
-//!   runs with no live Y, then pass B (per head: `Y += O8_h·Wo_h`)
-//!   accumulates into one C bank (the scheduler emits `zero_acc` on the
-//!   first head only). The K^T re-pack transposes the *quantized* K8
+//!   runs with no live Y, then pass B (per head: `Y += O8_h·Wo[:,h]`,
+//!   (m, d, k=d_h)) accumulates into one C tensor — 3D-tiled, with the
+//!   scheduler C-load/C-store-stripping the running sum between heads when
+//!   d > pe_cols. The final `ScaleShift` quantizes Y (strip-scheduled when
+//!   wide). The K^T re-pack transposes the *quantized* K8
 //!   (`Extend` -> `Transpose` -> `ScaleShift(0)`); the scheduler A-stores
 //!   the result and W-loads it as the S operand (A->W re-pack).
 
@@ -431,9 +433,10 @@ fn ensure_full_c(
 
 /// FusedAttention{m,d,heads} -> per-head weight-sliced projections (doc
 /// §5.1). Pass A per head (no live Y): Q, K (+ K^T re-pack chain), V, S,
-/// Softmax, O. Pass B per head: `Y += O8_h·Wo_h` into one shared C tensor
-/// (the scheduler zero-accumulates only the first head). Final `ScaleShift`
-/// quantizes Y to the A8 output.
+/// Softmax, O. Pass B per head: `Y += O8_h·Wo[:,h]` into one shared C
+/// tensor (m, d, k=d_h) — 3D-tiled; when d > pe_cols the scheduler
+/// C-load/C-store-strips the running sum between heads. Final
+/// `ScaleShift` quantizes Y to the A8 output (strip-scheduled when wide).
 /// The FusedAttention layer fields (bundled so `lower_attention` stays
 /// under the argument limit).
 struct AttnLayer {
@@ -610,9 +613,12 @@ fn lower_attention(
         o8_by_head.push(o8);
     }
 
-    // Pass B: Y = sum_h O8_h·Wo[h]  (m, d, k=d_h), accumulated in one C
-    // tensor. Runs after every O8_h is staged off-chip by the scheduler,
-    // so the bank-wide Y never overlaps the per-head C traffic.
+    // Pass B: Y = sum_h O8_h·Wo[:,h]  (m, d, k=d_h), accumulated in one C
+    // tensor. Each head's matmul is 3D-tiled (n over d, k=d_h is a single
+    // k-tile); for a wide Y (d > pe_cols) the scheduler C-loads the running
+    // sum per (m, n) strip before head h>0 accumulates onto it and
+    // C-stores the result (doc §5.2). Runs after every O8_h is staged
+    // off-chip by the scheduler.
     for (h, o8) in o8_by_head.iter().enumerate() {
         ops.push(PrimOp::MatMul(MatMul {
             a: *o8,
@@ -753,16 +759,18 @@ mod tests {
         assert_eq!(p.tensors.len(), 1 + 4 + 1 + 2 * 13 + 1);
         assert_eq!(p.output, p.tensors.len() as u32 - 1);
         // Head 0 pass A = ops 0..12, head 1 pass A = ops 13..25, pass B
-        // (Y matmuls) = ops 26,27, final SS = op 28. The two Y matmuls
-        // share the y C tensor (id 5: after x_in=0 and the four weights).
-        for idx in [26, 27] {
-            let mm = match &p.ops[idx] {
+        // (the per-head Y matmuls) = ops 26,27, final SS = op 28. Both Y
+        // matmuls write the y C tensor (id 5: after x_in=0 and the four
+        // weights), are d-wide, and reduce over d_h.
+        for (idx, b_off) in [(26u32, 0u32), (27, 4)] {
+            let mm = match &p.ops[idx as usize] {
                 PrimOp::MatMul(mm) => *mm,
                 _ => panic!("expected matmul at op {idx}"),
             };
             assert_eq!(mm.c, 5, "y tensor id");
-            assert_eq!(mm.n, 8);
-            assert_eq!(mm.k, 4);
+            assert_eq!(mm.n, 8, "Y is d-wide");
+            assert_eq!(mm.k, 4, "Y reduces over d_h");
+            assert_eq!(mm.b_off, b_off, "Y selects head's Wo block");
         }
         // The final SS reads y and produces the A8 output.
         let final_ss = match &p.ops[28] {

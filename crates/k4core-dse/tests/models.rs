@@ -29,12 +29,13 @@ fn transformer_block_dse() {
     let t = tech(4.0);
 
     let r = explore(model, &t).expect("feasible");
-    // 3D tiling makes every (pe_rows >= m=32, pe_cols >= d=64) grid point
-    // feasible (QKV/O k-tile); the sweep still selects the 64x64 shape —
-    // the largest array amortizes the per-tile k-sweep and the live-C
-    // widths (d=64, m=32) fit bank-wide without n/m tiling.
+    // 3D tiling makes every (pe_rows >= m=32, pe_cols >= m=32) grid point
+    // feasible: the QKV/Y reductions k-tile and the wide Y n-tiles (CSlot
+    // strips); d_h = 16 only needs pe_rows/pe_cols >= 16. The sweep still
+    // selects the 64x64 shape — the largest array amortizes the per-tile
+    // k-sweep and the n=64 widths fit bank-wide without n/m tiling.
     assert_eq!(r.selected.config.pe_rows, 64, "64x64 wins the cycle sweep");
-    assert_eq!(r.selected.config.pe_cols, 64, "n=d=64 fits bank-wide");
+    assert_eq!(r.selected.config.pe_cols, 64, "n=64 fits bank-wide");
     assert!(r.candidates_feasible > 0);
     assert!(r.candidates_feasible < r.candidates_total);
     assert!(r.rejected_fit > 0, "smaller PE shapes must be rejected");
@@ -72,8 +73,17 @@ fn transformer_medium_dse() {
     assert_eq!(r.selected.rows.len(), 8);
     assert!(r.tops > 0.0);
 
-    // 1 mm² budget: even the smallest 64x64 config (~0.8 mm² die) does not
-    // fit: every candidate is rejected (fit or area), so explore errors.
-    let err = explore(model, &tech(1.0)).expect_err("infeasible at 1 mm²");
-    assert!(err.to_string().contains("no feasible candidate"), "{err}");
+    // 1 mm² budget: feasible, but only the slimmest shape. RmsNorm{256,64}
+    // is bank-wide (pe_cols >= 64, c_depth >= 256 -> acc_sram_kb >= 64);
+    // SwiGLU{256,32} strip-schedules its A side (strips min(n, pe_rows)
+    // wide), so pe_rows need not reach n=32. The 16x64 config (~0.74 mm²
+    // die) is the only candidate under budget.
+    let r1 = explore(model, &tech(1.0)).expect("feasible at 1 mm²");
+    assert_eq!(r1.selected.config.pe_rows, 16, "only 16 rows fit 1 mm²");
+    assert_eq!(r1.selected.config.pe_cols, 64);
+    assert!(
+        r1.selected.config.acc_sram_kb >= 64,
+        "c_depth >= 256 needs acc_sram_kb >= 64, got {}",
+        r1.selected.config.acc_sram_kb
+    );
 }

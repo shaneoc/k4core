@@ -456,7 +456,7 @@ in:  dma_rdata[dma_bus_bits-1:0]      # 1-cycle read latency
 
   Every uop is a **strided, width-limited 2-D transfer**: `rows`
   (`m_off`) rows, each `cols` (`n_off`) elements (bytes for A/W loads and
-  A stores, 32-bit words for C stores), at an off-chip row pitch of
+  A stores, 32-bit words for C loads and C stores), at an off-chip row pitch of
   `stride` bytes (the `dma_stride` signal, latched at launch). `stride ==
   0` selects the natural contiguous layout (loads: the raw row width,
   `cols` bytes; stores: the beat-aligned row width `chm·bbytes`, since a
@@ -475,6 +475,15 @@ in:  dma_rdata[dma_bus_bits-1:0]      # 1-cycle read latency
     (`cols = region stride`, the extra slot-padding bytes land in bank
     slices the consumer never reads — A-bank writes are one-hot masked to
     the slice count, W writes gated to `cols`).
+  - **Load** (C): the byte stream is gathered into 32-bit words: a word
+    accumulator shifts in one stream byte per cycle (little-endian: stream
+    byte 0 lands in the word's low byte) and the word writes its C-bank
+    slice when the byte index reaches 3 mod 4. `cols` is the **word**
+    count (row length `cols·4` bytes, one write per row word); the
+    row-stride select is `cols·4` bytes, and rows start and end on word
+    boundaries, so no re-alignment is needed between rows. This is the
+    strip-staging path: the scheduler C-loads `(m_s, n_s)` CSlot sub-tiles
+    into the bank at (0,0) before the op that consumes them (§5.2).
   - **Store** (C): width-limited to the uop `cols` words per row —
     `chm = ceil(cols·32 / dma_bus_bits)` 32-bit words per beat, streamed
     over `chm` chunks per row; bytes beyond `cols` in the last chunk are
@@ -502,10 +511,14 @@ one op per uop (`ScaleShift`/`SiLU`/`RmsNorm`/`Softmax`/`Transpose`/`SwiGLU`/
   `Extend` (reads the `src` A-bank byte, writes the `dst` C-bank word, no
   math) are single-pass.
 
-**Tile-fit rules enforced by the compiler (doc §5.2):** `RmsNorm` needs
-`n < 2^10` (accumulator width); an A-bank destination is capped at `n <= rows`;
-`Softmax` needs `lanes | n` (whole rows per chunk); `n <= lanes` chunks the
-elementwise ops.
+**Tile-fit rules enforced by the compiler (doc §5.2):** the *elementwise*
+ops (`ScaleShift`, `SiLU`, `SwiGLU`, `Extend`) **strip-schedule** — the
+scheduler splits the region into `(m_s, n_s)` strips at bank (0,0) with
+`n_s = min(n, pe_cols, pe_rows for the A side)` and C-loads (or A-loads)
+each strip, so they fit **any** region width; the row-reduction ops
+(`RmsNorm`: `n < 2^10` accumulator width; `Softmax`: `lanes | n` whole rows
+per chunk) and `Transpose` (bank-wide rows, output `(n, m)`) keep the
+bank-width bounds. `n <= lanes` chunks the elementwise ops.
 
 **Cycle counts (DSE + sim agree):**
 `ScaleShift/SiLU/SwiGLU/Extend: ceil(n/lanes) * m`;
@@ -682,9 +695,15 @@ evictions). In-place ops use `out == in1`. Lowerings:
   `Softmax(S_h, shift_to_bits(d_h,8))` -> Int8 `P8_h`;
   `O_h = P8_h·v8` (m×d_h×m; B is the A->W re-pack of `v8`);
   `ScaleShift(shift_to_bits(m,8))` -> Int8 `O8_h`. **Pass B** (per head):
-  `Y += O8_h·Wo[...]` into one **shared** Int32 C tensor `Y` (m×d) — the
-  scheduler zero-accumulates only the first head's write. A final
-  `ScaleShift(shift_to_bits(d,8))` quantizes `Y` to the Int8 `y8` output.
+  `Y += O8_h·Wo[:, h·d_h..]` into one **shared** Int32 C tensor `Y` (m×d):
+  each head is its own (m, d, k=d_h) matmul over the HeadSliced `Wo`, and
+  the scheduler zero-accumulates only the first head's write. A **wide** Y
+  (d > pe_cols) is not a bank-wide row, so it gets a CSlot region: each
+  head C-stores its `(m, n)` strips after computing, and heads after the
+  first **C-load the running-sum strip before accumulating** (doc §4.2);
+  a narrow Y accumulates in its C bank with zero C traffic. A final
+  `ScaleShift(shift_to_bits(d,8))` quantizes `Y` to the Int8 `y8` output
+  (strip-scheduled for wide d).
 
 Scale shifts (`ir::fp::shift_to_bits`): a k-deep Int8×Int8 accumulator has
 |acc| ≤ k·127², so `shift_to_bits(k, out) = clamp(ceil_log2(k·16129) + 1
@@ -702,7 +721,9 @@ matmuls consume head slices of it — FusedAttention: `heads` blocks of
 `k × d_h` bytes, block `b_off/off_step`), every other A8 intermediate
 (`ASlot`: one A-store row per region row; the row pitch is
 `beat_pad(cols)` — the width-limited A-store writes `cols` data bytes plus
-zero padding to the beat width), the C-domain final output (`CSlot`: one
+zero padding to the beat width), every wide C intermediate
+(`cols > pe_cols`: the strips a narrow bank cannot hold bank-wide), and
+the C-domain final output (`CSlot`: one
 C-store row per region row; each row is split into **beat-aligned per
 n-strip slots** — strip `i` (of `n_tiles = ceil(cols/n_t)`,
 `n_t = min(cols, pe_cols)`) occupies `beat_pad(n_t·4)` bytes, the last
@@ -717,20 +738,29 @@ dimensions tile** — `m_t = min(m, pe_rows, a_depth, c_depth)`,
 exact last tiles (no padding). The tile `(m_t×n_t×k_t)` fits one bank
 pair, and the C bank accumulates over the k-tiles of each
 `(m-tile, n-tile)` before the strip is stored (the scheduler's 3D loop
-below). A **live** C output region cannot be m/n-tiled (there is no C
-load to re-stage a tiled one): `m > m_t` or `n > n_t` with a live dst is
-a hard error; its k may still tile. The 5-bit `shift` field (0..=31)
+below). A **live** C output that has an off-chip region (the model output,
+or a wide row: `cols > pe_cols`) **may** m/n-tile — the strips are
+C-stored to the region and the strip-scheduled consumer C-loads them back
+(doc §4.2); a live C **without** a region (narrow, bank-only) cannot
+m/n-tile (nothing would re-stage a tiled one): `m > m_t` or `n > n_t`
+with a regionless live dst is a hard error. Any C output's k may still
+tile. The 5-bit `shift` field (0..=31)
 matches the `shift_to_bits` clamp, so the quantization shift always fits.
-`vec_fit` checks the vec ops the same way (ScaleShift/Softmax: C-read +
-A-write fit; SiLU/RmsNorm: C-read fit, RmsNorm `n < 2^10`; Transpose: the
-(n,m) output fits; SwiGLU/Extend: A/C fit). `attention_fit` is the
+`vec_fit` checks the vec ops the same way: the elementwise ops
+(ScaleShift/SiLU/SwiGLU/Extend) **strip-schedule** and fit any region
+width (the strip is at most `pe_cols`/`pe_rows` wide, C-/A-loaded from the
+region); the row-reduction and transpose ops keep the bank-width bounds
+(RmsNorm: C-read fit + `n < 2^10`; Softmax: C-read + A-write fit;
+Transpose: the (n,m) output fits). `attention_fit` is the
 FusedAttention-specific rule (doc §5.1's per-head lowering): the live-C
-intermediates (Q/K/V32, S, P, O32, Y) must fit one m/n tile each
-(`m ≤ pe_rows`, `m ≤ pe_cols` for S/P, `d ≤ pe_cols` for Y,
-`d_h ≤ pe_cols` for QKV), the quantized A-stored regions (q8/k8/v8/o8,
-p8, ktr8) need `m ≤ pe_rows` and `d_h ≤ min(pe_rows, a_depth, c_depth)` —
-and the QKV reduction (`k=d`) and the O projection (`k=m`) k-tile like any
-other matmul.
+intermediates (Q/K/V32, S, P, O32) must fit one m/n tile each
+(`m ≤ pe_rows` and `m ≤ pe_cols` for S/P, `d_h ≤ pe_cols` for QKV);
+`d` is **unbounded** — the per-head Y matmuls (m, d, k=d_h) n/k-tile, and
+a wide Y stages its strips in the CSlot region — and the quantized
+A-stored regions (q8/k8/v8/o8, p8, ktr8) need `m ≤ pe_rows` and
+`d_h ≤ min(pe_rows, a_depth, c_depth)`. The QKV reduction (`k=d`), the O
+projection (`k=m`), and the Y projections (`k=d_h`) k-tile like any other
+matmul.
 
 **Scheduling** (`scheduler::schedule`): a sequential uop program — no
 DMA/compute overlap is emitted (the hardware's bank-conflict masks still
@@ -764,24 +794,39 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
   e.g. the attention `ktr8`/`v8`) is A-stored first, then W-loaded from
   its `ASlot` (row pitch = the beat-padded slot, `cols = n_t'` data
   bytes).
+- *vec op* — an elementwise op with `n > pe_cols` (ScaleShift, SiLU,
+  SwiGLU, Extend) strip-schedules over its staged region: per
+  `(m_off, n_off)` strip (`m_s = min(m, c_depth[, a_depth])`,
+  `n_s = min(n, pe_cols[, pe_rows for the A side])`) it C-loads (or
+  A-loads) the strip into the bank at (0,0), runs the pipe over the
+  strip, and strip-stores the result (A-store for an A8 output, C-store
+  for a C output, in place to the same slot for SiLU). Ops with
+  `n <= pe_cols` run bank-wide over their resident rows; the
+  row-reduction ops (RmsNorm, Softmax) and Transpose are always
+  bank-wide.
 - *3D tile loop & zero-acc* — for each `(m-tile, n-tile)` the k-tiles run
   as `A-load, W-load, COMPUTE_TILE` triples accumulating in the C bank
   (the A sub-tile is re-loaded per n-tile, the W sub-tile per m-tile —
   the price of the single C bank pair); `zero_acc` is set on the first
-  k-tile of a fresh strip only, and a pass whose C bank already holds the
+  k-tile of a fresh strip only. A pass whose C bank already holds the
   same output (FusedAttention's per-head Y matmuls) **never**
-  zero-accumulates — every k-tile adds on top of the resident sum.
-  Afterwards, the model-output C strip is stored width-limited
-  (`rows = m_rows`, `cols = n_t'` words) into its slot at
-  `(m_off, n_off)` (row pitch = the region stride); a live C
-  intermediate is never stored (it stays in its bank).
+  zero-accumulates: when the output is a wide C (a CSlot region), the
+  strip is **C-loaded first** (`rows = m_rows`, `cols = n_t'` words,
+  strided to `(m_off, n_off)`) so every k-tile adds on top of the
+  running sum; a narrow Y has no region and accumulates in the bank
+  with zero C traffic. Afterwards, a C output that has a region
+  (the model output, or a wide live intermediate) is stored
+  width-limited per strip (`rows = m_rows`, `cols = n_t'` words) into
+  its slot at `(m_off, n_off)` (row pitch = the region stride); a
+  narrow live C intermediate is never stored (it stays in its bank).
 - *evictions* — A tenants evict in order dead > staged/partial >
   live-unstaged; W tenants always evict (re-loadable from offchip).
-- *output* — the model output is stored at the end: A8 via A-store
-  (its producer is the final op, so the A tenant is still resident),
-  C-domain via the per-strip C-stores above (a final vector-op output is
-  stored width-limited from its C bank, `cols = region cols`). Then `HALT`
-  (sticky).
+- *output* — the model output is stored at the end: A8 via A-store,
+  strip-scheduled when `n > pe_cols` (per strip a width-limited A-store,
+  `cols = min(n, pe_cols)` — a full beat is always written, so
+  column-offset A-stores never exist), C-domain via the per-strip
+  C-stores above (a final vector-op output is stored width-limited from
+  its C bank, `cols = region cols`). Then `HALT` (sticky).
 
 Output: `Schedule { uops: Vec<MicroOp>, plan: TensorPlan, est_cycles: u64 }`.
 `est_cycles` is a documented *estimate* for reporting (`k4core sim` prints it
@@ -845,7 +890,10 @@ dma_bytes: MatMul n_tiles·m·k + m_tiles·k·n + 4·m·n
            # lowering, §5.2); the C output is counted unconditionally
            # (it is stored only for the model output — approximation);
            SwiGLU 2·n·m + 2·(2n·n) + m·n;
-           FusedAttention m·d + 4·d·d + 4·m·d;
+           FusedAttention m·d + 4·d·d + 4·m·d
+               + (2·heads−1)·4·m·d if d > pe_cols
+               # wide-Y CSlot strip traffic (head 0 C-stores, later
+               # heads C-load the running sum; §5.1 pass B);
            RmsNorm/Softmax 0  (in-chip re-pack traffic is not counted)
 dma      = max(⌈dma_bytes/(bus/8)⌉, ⌈dma_bytes/offchip_bytes_per_cycle⌉)
 layer    = max(compute, dma) + 2·nops
@@ -854,8 +902,10 @@ layer    = max(compute, dma) + 2·nops
 with `sub = m_tiles·n_tiles·k_tiles` and `nops` = the standard 3D
 lowering's uop count (MatMul: `3·sub + (1 if output) + 3`; SwiGLU:
 `6·sub + 3`; RmsNorm/Softmax: `2`; FusedAttention: `heads·(3·Σsub + 11)
-+ 3` — A-load/W-load/compute per sub-tile, the output C-store per (m,n)
-strip, plus the program frame). The model total is `Σ over layers`;
++ 3`, plus `(2·heads−1)·ty_subtiles` for a wide Y (d > pe_cols: one C
+DMA uop per (m,n) strip, per head — C-store, and C-load of the running
+sum for heads after the first) — A-load/W-load/compute per sub-tile,
+plus the program frame). The model total is `Σ over layers`;
 deliberately pessimistic, but every candidate is scored with the same
 formula, so the ranking is consistent.
 

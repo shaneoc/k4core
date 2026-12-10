@@ -119,6 +119,15 @@ pub fn a_slot_reloadable(cfg: &HwConfig, into_w: bool) -> bool {
 }
 
 /// Tile fit for a `VEC_POST` region (m, n) of `kind` (doc §4.3/§5.2).
+///
+/// Element-wise ops strip: the scheduler splits the region into
+/// `(m_s x n_s)` strips at bank (0,0), with `n_s = min(n, pe_cols[, pe_rows])`
+/// (the C read, plus the A read/write when the op touches the A bank) and
+/// `m_s = min(m, c_depth[, a_depth])`, C-loading (or A-loading) each strip
+/// from its off-chip region. They therefore fit any region width — the strip
+/// only needs a non-degenerate bank geometry. Row-reduction ops (Softmax,
+/// RmsNorm) and Transpose read or write whole bank rows and keep the
+/// bank-width bounds.
 pub fn vec_fit(kind: VecKind, m: u32, n: u32, cfg: &HwConfig) -> Result<()> {
     if m == 0 || n == 0 {
         bail!(
@@ -134,6 +143,29 @@ pub fn vec_fit(kind: VecKind, m: u32, n: u32, cfg: &HwConfig) -> Result<()> {
     }
     let c_depth = cfg.c_slice_depth();
     let a_depth = cfg.a_slice_depth();
+    // Strip fit: every (m_s x n_s) strip is non-empty iff each bank family
+    // the strip touches has at least one usable slice/row.
+    let strip = |a_side: bool| -> Result<()> {
+        if cfg.pe_cols == 0 {
+            bail!(
+                "vector op {:?}: pe_cols=0 — the strip C read has no width",
+                kind
+            );
+        }
+        if a_side && cfg.pe_rows == 0 {
+            bail!(
+                "vector op {:?}: pe_rows=0 — the strip A side has no width",
+                kind
+            );
+        }
+        if c_depth == 0 {
+            bail!("vector op {:?}: C slice depth is 0 — no strip rows", kind);
+        }
+        if a_side && a_depth == 0 {
+            bail!("vector op {:?}: A slice depth is 0 — no strip rows", kind);
+        }
+        Ok(())
+    };
     let c_read = |m: u32, n: u32| -> Result<()> {
         if n > cfg.pe_cols {
             bail!(
@@ -169,13 +201,10 @@ pub fn vec_fit(kind: VecKind, m: u32, n: u32, cfg: &HwConfig) -> Result<()> {
         Ok(())
     };
     match kind {
-        // C read -> A write (byte).
-        VecKind::ScaleShift => {
-            c_read(m, n)?;
-            a_rw(m, n)?;
-        }
-        // C read (Int16 domain) -> C write (Int16 word).
-        VecKind::Silu => c_read(m, n)?,
+        // C read -> A write (byte); strips (n_s <= min(pe_cols, pe_rows)).
+        VecKind::ScaleShift => strip(true)?,
+        // C read (Int16 domain) -> C write (Int16 word), in place; strips.
+        VecKind::Silu => strip(false)?,
         // C read -> C write, two passes; the n*2^40 dividend is 50 bits.
         VecKind::RmsNorm => {
             c_read(m, n)?;
@@ -202,31 +231,30 @@ pub fn vec_fit(kind: VecKind, m: u32, n: u32, cfg: &HwConfig) -> Result<()> {
                 bail!("Transpose: output rows n={n} exceed the C slice depth {c_depth}");
             }
         }
-        // gate from C (src), up + output in A (dst).
-        VecKind::SwiGLU => {
-            c_read(m, n)?;
-            a_rw(m, n)?;
-        }
-        // A read (src) -> C write (dst), sign-extend only.
-        VecKind::Extend => {
-            a_rw(m, n)?;
-            c_read(m, n)?;
-        }
+        // gate from C (src), up + output in A (dst); strips (both banks).
+        VecKind::SwiGLU => strip(true)?,
+        // A read (src) -> C write (dst), sign-extend only; strips (both banks).
+        VecKind::Extend => strip(true)?,
     }
     Ok(())
 }
 
 /// Tile fit for `FusedAttention{m, d, heads}` (doc §5.1/§5.2).
 ///
-/// The per-head lowering (weight-sliced projections) produces matmuls
-/// (m, d_h, k=d) [QKV], (m, m, k=d_h) [S], (m, d_h, k=m) [O] and the
-/// accumulated (m, d, k=d_h) [Y], plus the K^T/V/O8 A→W re-packs.
+/// The lowering (doc §5.1) runs the per-head weight-sliced projections
+/// (matmuls (m, d_h, k=d) [QKV], (m, m, k=d_h) [S], (m, d_h, k=m) [O]),
+/// then one Y matmul per head, `Y += O8_h·Wo[:,h]` (each (m, d, k=d_h),
+/// `Wo` HeadSliced): a wide Y (d > pe_cols) stages its (m,n) strips in a
+/// CSlot region (head 0 C-stores them, later heads C-load the running sum
+/// before accumulating), a narrow Y accumulates in the C bank. The final
+/// ScaleShift (m×d) strip-schedules over the region.
 ///
-/// The k dimensions (QKV's k=d, O's k=m) now k-tile in the C bank (bounded
-/// only by the shared slice depths, checked by [`matmul_tiles`]). What
-/// still bounds the array geometry: the *live* C intermediates (Q/K/V32,
-/// S, O32, Y) cannot be m/n-tiled (there is no C load), and the quantized
-/// q8/k8/v8/o8/p8/ktr8 regions A-store with one A slice per column.
+/// The k dimensions (QKV's k=d, O's k=m, Y's k=d_h) k-tile in the C bank
+/// (bounded only by the shared slice depths, checked by [`matmul_tiles`]).
+/// What bounds the array geometry: the *live* C intermediates (Q/K/V32, S,
+/// O32) cannot be m/n-tiled (bank-wide, no CSlot region), and the quantized
+/// q8/k8/v8/o8/p8/ktr8 regions A-store with one A slice per column. `d`
+/// itself is unbounded (the Y matmul n/k-tiles and the final SS strips).
 pub fn attention_fit(m: u32, d: u32, heads: u32, cfg: &HwConfig) -> Result<()> {
     if d % heads != 0 {
         bail!("FusedAttention: d={d} must be divisible by heads={heads}");
@@ -250,13 +278,6 @@ pub fn attention_fit(m: u32, d: u32, heads: u32, cfg: &HwConfig) -> Result<()> {
         bail!(
             "FusedAttention: m={m} exceeds pe_cols={} — the S/P regions are \
              m×m C regions (bank-wide rows)",
-            cfg.pe_cols
-        );
-    }
-    if d > cfg.pe_cols {
-        bail!(
-            "FusedAttention: d={d} exceeds pe_cols={} — the Y output is an \
-             m×d C region (bank-wide rows)",
             cfg.pe_cols
         );
     }
@@ -380,10 +401,13 @@ mod tests {
             vec_fit(VecKind::Transpose, 16, 8, &c).is_err(),
             "out width m=16 > 8"
         );
-        assert!(
-            vec_fit(VecKind::ScaleShift, 8, 9, &c).is_err(),
-            "n > pe_cols (C read)"
-        );
+        // Element-wise ops strip: any n fits (the scheduler C/A-loads the
+        // strips), so widths beyond the bank width are legal.
+        assert!(vec_fit(VecKind::ScaleShift, 8, 9, &c).is_ok(), "strips");
+        assert!(vec_fit(VecKind::ScaleShift, 8, 512, &c).is_ok(), "strips");
+        assert!(vec_fit(VecKind::Silu, 8, 512, &c).is_ok(), "strips");
+        assert!(vec_fit(VecKind::SwiGLU, 8, 512, &c).is_ok(), "strips");
+        assert!(vec_fit(VecKind::Extend, 8, 512, &c).is_ok(), "strips");
         assert!(vec_fit(VecKind::Extend, 8, 8, &c).is_ok());
 
         // Wider config: exercise the Softmax A-write rule (n must fit the A
@@ -406,25 +430,24 @@ mod tests {
 
     #[test]
     fn attention_fit_rules() {
-        // rows=8, cols=8, bus=64: m <= 8, d <= 8 (all live-C and A-store
-        // widths fit; the bus no longer constrains the re-pack).
+        // rows=8, cols=8, bus=64: m <= 8, d_h <= 8 (the live-C and A-store
+        // widths); d itself is unbounded (Y 3D-tiles + CSlot, SS strips).
         let mut c = cfg();
         c.dma_bus_bits = 64;
         assert!(attention_fit(8, 8, 2, &c).is_ok());
-        // d=16 > pe_cols=8: Y is a live m×d C region (not n-tileable).
-        assert!(attention_fit(8, 16, 2, &c).is_err(), "d=16 > pe_cols=8");
+        // d=16 (d_h=8) fits: the Y matmul n/k-tiles over d and CSlot-stores
+        // its strips; the final SS strips at width min(d, pe_cols).
+        assert!(
+            attention_fit(8, 16, 2, &c).is_ok(),
+            "d=16 Y-tiles on 8 cols"
+        );
+        // Deep d with d_h=8: d=64 k-tiles the QKV/Y reductions.
+        assert!(attention_fit(8, 64, 8, &c).is_ok(), "deep d, d_h=8");
         // m=16 > pe_rows=8: the P8/K^T8 A-store needs m columns of A slices.
         assert!(attention_fit(16, 8, 2, &c).is_err(), "m=16 > pe_rows=8");
-        // k-tileable: with pe_cols=16 the same d=16 now k-tiles the QKV
-        // projections (previously a hard reject at d > pe_rows).
-        let mut w = c;
-        w.pe_cols = 16;
-        assert!(
-            attention_fit(8, 16, 2, &w).is_ok(),
-            "d=16 k-tiles on 16 cols"
-        );
-        // d_h=16 > pe_rows=8: the q8/k8/v8 A-store widths.
-        w.pe_cols = 32;
-        assert!(attention_fit(8, 16, 1, &w).is_err(), "d_h=16 > pe_rows=8");
+        // d_h=16 > pe_cols=8: the QKV output width (bank-wide C rows).
+        assert!(attention_fit(8, 16, 1, &c).is_err(), "d_h=16 > pe_cols=8");
+        // d_h=16 > pe_rows=8: the q8/k8/v8 A-store widths (heads=2, d=32).
+        assert!(attention_fit(8, 32, 2, &c).is_err(), "d_h=16 > pe_rows=8");
     }
 }

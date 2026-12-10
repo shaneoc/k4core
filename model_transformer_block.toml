@@ -2,14 +2,17 @@
 # d=64 embedding.
 #
 # Fit notes (doc §5.2, `ir::tiling`):
-# - FusedAttention{m=32, d=64} needs pe_rows >= 32 (the P8/K^T8 A-stores
-#   are m wide) and pe_cols >= 64 (the Y output is a live m x d C region,
-#   not n-tileable); the QKV projections k-tile k=d in the C bank, so
-#   pe_rows no longer needs to reach d. The S/P regions are m x m.
+# - FusedAttention{m=32, d=64, heads=4} needs pe_rows >= 32 and
+#   pe_cols >= 32 (the P8/K^T8 A-stores are m wide, the S/P regions are
+#   m x m bank-wide C rows) and d_h = 16 <= pe_rows/pe_cols (the QKV
+#   output width and the quantized q8/k8/v8 A-slices); d itself is
+#   unbounded: the per-head Y matmuls (m, d, k=d_h) n-tile, wide Y strips
+#   stage in the CSlot region, and the final SS strip-schedules. The QKV
+#   projections k-tile k=d in the C bank, so pe_rows need not reach d.
 # - SwiGLU{m=32, n=32} keeps the FFN projections at k2 = 2n = 64, which
 #   k-tiles on any array; the output projection (MatMul 32x64x32)
 #   restores the d=64 width.
-# - DSE: every (pe_rows >= 32, pe_cols >= 64) grid point is feasible; the
+# - DSE: every (pe_rows >= 32, pe_cols >= 32) grid point is feasible; the
 #   sweep still selects 64x64 (it amortizes the k-sweep) and trades SRAM
 #   size and bus width within the budget.
 
