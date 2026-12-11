@@ -1,0 +1,43 @@
+# Fast sim/test path (AGENTS.md): one BitNet-style block at m=32 tokens,
+# d=64 embedding — ternary weights, squared-ReLU FFN, residual skips.
+#
+# Fit notes (doc §5.2, `ir::tiling`):
+# - Relu2FFN{m=32, n=32, k=64} lowers to H = X·W_up (m x n x k = 32x32x64),
+#   an in-place Relu2 over the n=32 C rows, then Y = H·W_down
+#   (32x64x32) — both projections 3D-tile on any array (m/n/k-tile); the
+#   Relu2 region (m=32, n=32) runs bank-wide when n = 32 <= pe_cols and
+#   strip-schedules below that.
+# - Ternary weights are multiplierless (add/sub/skip) — the array
+#   precision mode is ternary, and the DSE prices it with
+#   pe_area_ternary_um2 / pe_energy_ternary_pj.
+# - DSE: every grid point is feasible (no attention bounds); the sweep
+#   selects 64x64 (it amortizes the k-sweep) and trades SRAM size and
+#   bus width within the budget.
+
+[meta]
+description = "bitnet-style block (m=32, d=64): ternary Relu2FFN + residual"
+
+[[model]]
+name = "bitnet_block"
+seed = 11
+
+  [[model.layers]]
+  kind = "ResidualSave"
+  slot = 0
+
+  [[model.layers]]
+  kind = "RmsNorm"
+  m = 32
+  n = 64
+
+  [[model.layers]]
+  kind = "Relu2FFN"
+  m = 32
+  n = 32
+  k = 64
+  weight = "Ternary"
+  act = "Int8"
+
+  [[model.layers]]
+  kind = "ResidualAdd"
+  slot = 0

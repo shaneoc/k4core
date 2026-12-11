@@ -72,10 +72,29 @@ pub enum Precision { Int8, Int4, Ternary }
 pub enum LayerSpec {
     MatMul { m: u32, n: u32, k: u32, weight: Precision, act: Precision },
     // Self-attention block: d = d_model, heads, d_head = d/heads.
-    FusedAttention { m: u32, d: u32, heads: u32, weight: Precision, act: Precision },
+    // `kv_heads` (default `heads`) enables GQA: K/V are projected to
+    // `kv_heads` groups, head h attends group h / (heads / kv_heads).
+    // `rope_dim` (default `d_head`) applies RoPE to Q and K per head right
+    // before QK^T (even, <= d_head; partial RoPE leaves trailing dims).
+    FusedAttention {
+        m: u32, d: u32, heads: u32, weight: Precision, act: Precision,
+        kv_heads: Option<u32>, rope_dim: Option<u32>,
+    },
     RmsNorm { m: u32, n: u32 },
     SwiGLU { m: u32, n: u32, weight: Precision, act: Precision }, // in: m x 2n, out: m x n
     Softmax { m: u32, n: u32 },
+    // Squared-ReLU FFN (BitNet-style): H = relu2(X·W_up) (k x n weights),
+    // Y = H·W_down (n x k); in: m x k, out: m x k (residual-friendly).
+    Relu2FFN { m: u32, n: u32, k: u32, weight: Precision, act: Precision },
+    // Standalone RoPE over the m x d activation (`d_head = d / heads`):
+    // each head's pairs (2i, 2i+1) with 2i < rope_dim rotate at position
+    // row + pos_offset.
+    RoPE { m: u32, d: u32, heads: u32, rope_dim: u32, pos_offset: u32 },
+    // Residual skip (shape-preserving; slots validated in
+    // `ModelGraph::validate` against the running (m, n)): save the current
+    // activation / add a saved one in place (`cur = clamp8(cur + saved)`).
+    ResidualSave { slot: u32 },
+    ResidualAdd { slot: u32 },
 }
 
 pub struct ModelGraph { pub name: String, pub seed: u64, pub layers: Vec<LayerSpec> }
@@ -153,7 +172,17 @@ them as `logic [w-1:0] LUT [0:N-1] = '{...}`):
 ```
 SILU_LUT[i], i in 0..1024:  round(32768 * sigmoid(i/16 - 32))
 EXP_LUT[i],  i in 0..256:   round(2048  * exp(-i/16))
+ROPE_SIN_LUT[a], a in 0..1024: round(16384 * sin(2*pi*a/1024))   (i16, Q1.14)
+ROPE_FREQ_ROM[(log2(d_h/2)) << 6 | i], i in 0..64, d_h in {2..128}:
+    round((1024 / 2*pi) * 10000^(-2i/d_h) * 2^26)   (u34; pair freq F_i)
 ```
+
+The RoPE ROMs: `ROPE_SIN_LUT` is the Q1.14 sine over the 1024-step
+full-circle index space (the cosine is the same ROM at `(a + 256) mod
+1024`). `ROPE_FREQ_ROM` precomputes each head-pair's fixed-point frequency
+`F_i` for every head-dimension class `d_h` (the uop's `k_t` field selects
+the class `log2(d_h/2)`); entries past a class's `d_h/2` pairs are zero,
+and block 7 (`d_h = 256`, unsupported) is reserved.
 
 Operations (exact integer semantics; the golden implements these verbatim in
 Rust and the vector pipe implements the same algorithms in RTL):
@@ -179,6 +208,25 @@ Rust and the vector pipe implements the same algorithms in RTL):
 - **Extend** (in: Int8, out: Int32): `y = sext(x)` — sign-extension only,
   no math.
 - **Transpose** (in: Int32 m×n, out: Int32 n×m): exact, no rounding.
+- **Relu2** (in: Int8, out: Int8, in place on C; parameter `shift`):
+  squared ReLU — `y = 0` for `x <= 0`, else
+  `clamp8(((x*x) + (1 << (shift-1))) >> shift)` (round-half-up on the
+  truncating shift; `shift == 0` is a plain clamp of `x*x`).
+- **Add** (in1, in2: Int8, out: Int8, in place on the destination):
+  element-wise residual add `y = clamp8(in1 + in2)` (Int8-clamped inputs,
+  clamped output).
+- **RoPE** (in: Int8, out: Int8, in place on A; parameters the head pair
+  frequency class, `rope_dim`, and position `pos`): rotate each adjacent
+  pair (2i, 2i+1) with `2i < rope_dim` of the `head_dim`-wide row by the
+  position angle of intra-head pair `i`, leave `rope_dim` and above
+  unchanged. `a_i = ((pos * F_i) >> 26) & 1023`, `s = SIN[a_i]`,
+  `c = SIN[(a_i + 256) & 1023]` (Q1.14):
+  - even 2i:    `y0 = clamp8(((x0*c - x1*s) + 8192) >> 14)`
+  - odd  2i+1:  `y1 = clamp8(((x1*c + x0*s) + 8192) >> 14)`
+
+  `pos` is 16-bit (`row + pos_offset mod 2^16` in the golden). The lane
+  computes `xj*c ± partner*s`: even lanes subtract the (j+1) partner, odd
+  lanes add the (j-1) partner.
 
 `isqrt(n)` — restoring bit-by-bit, 32 iterations (the RTL FSM mirrors it
 cycle-for-cycle):
@@ -240,13 +288,18 @@ Bank ids are in the **microcode space and unified across every unit** (DMA,
 `COMPUTE_TILE`, and the vector pipe's `dst`/`src`): 0=W0, 1=W1, 2=A0, 3=A1,
 4=C0, 5=C1 (double-buffered pairs).
 `vec_op` (4 bits): 0=ScaleShift(out8), 1=SiLU, 2=RmsNorm, 3=Softmax,
-4=Transpose, 5=SwiGLU, 6=Extend; `shift` (5 bits, 0..=31) parameterizes
-ScaleShift/Softmax.
+4=Transpose, 5=SwiGLU, 6=Extend, 7=Relu2, 8=RoPE, 9=Add; `shift`
+(5 bits, 0..=31) parameterizes ScaleShift/Softmax/Relu2.
 For `VEC_POST`, `m_off`/`n_off` carry the region shape (m, n).
 SwiGLU reads the `src` C bank (silued gate, Int16-in-C domain) and the
 `dst` A bank (up, Int8 domain); the result overwrites the `dst` A bank.
 Extend reads the `src` bank (Int8 domain) and writes the `dst` C bank
-(sign-extended words).
+(sign-extended words). Relu2 is in place on C (`src == dst`), the Int8
+value of the C word is the input. Add reads the `src` A bank (in1) and the
+`dst` A bank (in2) and overwrites the `dst` A bank. RoPE is in place on A
+(`src == dst`) and reuses three otherwise-free VEC_POST fields for its
+parameters: `k_t` = `log2(d_h / 2)` (the FREQ ROM class; n == d_h, the
+head dimension), `k_off` = `rope_dim`, `ext_addr` = `pos_offset`.
 
 `VEC_POST` `flags` (8 bits) select the wide-strip mode. `0` is the legacy
 single-shot mode (the whole region processed by one uop, `n <= pe_cols`).
@@ -472,7 +525,8 @@ tile_cycles(k_t, m_t) = (k_t + m_t + pcols - 2)     # stream (fills the full wid
   harness; in RTL it is the SoC-side slave port):
 
 ```
-out: dma_req_valid, dma_req_addr[31:0], dma_req_we, dma_req_data[dma_bus_bits-1:0]
+out: dma_req_valid, dma_req_addr[31:0], dma_req_we, dma_req_data[dma_bus_bits-1:0],
+     dma_req_be[dma_bus_bits/8-1:0]   # store byte enables (gate the zero pad)
 in:  dma_rdata[dma_bus_bits-1:0]      # 1-cycle read latency
 ```
 
@@ -486,7 +540,11 @@ in:  dma_rdata[dma_bus_bits-1:0]      # 1-cycle read latency
   region (a sub-tile load/store, §5.2). Off-chip sub-row `r` starts at
   `ext_addr + r·stride`; a beat may run past the sub-row end — on a load
   the over-read bytes are discarded at the row boundary (the `d_bcnt`
-  flush), on a store the tail is zero-padded — so a beat boundary need not
+  flush), on a store the tail is zero-padded AND byte-disabled (`dma_req_be`
+  enables exactly the row's data bytes: `byte_g < cols` for an A store,
+  `byte_g < 4·cols` for a C store) so the pad never commits off-chip; a
+  strided sub-store's beat may therefore overrun the sub-row without
+  clobbering adjacent live region bytes — so a beat boundary need not
   coincide with the row pitch.
 
   - **Load** (A/W): a byte-stream shift register de-packs beats into the
@@ -509,22 +567,27 @@ in:  dma_rdata[dma_bus_bits-1:0]      # 1-cycle read latency
   - **Store** (C): width-limited to the uop `cols` words per row —
     `chm = ceil(cols·32 / dma_bus_bits)` 32-bit words per beat, streamed
     over `chm` chunks per row; bytes beyond `cols` in the last chunk are
-    zero-padded.
+    zero-padded and byte-disabled.
   - **Store** (A): mirrors the C store, width-limited to `cols` bytes per
     row — `chm_a = ceil(cols·8 / dma_bus_bits)` beats per row; the row
     bytes occupy the first `cols` bytes of the slot, zero-padded to the
-    beat width (the slot pitch is beat-aligned, §5.2).
+    beat width (the slot pitch is beat-aligned, §5.2); the pad bytes are
+    byte-disabled, so a sub-row store (columns inside a wider row) never
+    clobbers the row's live bytes beyond the sub-row.
 
 ### 4.3 Vector post pipe
 
 `vector_lanes` lanes of 32-bit data, fed from C-bank slice reads (one region
 row = `n` values per cycle, chunked by `lanes`). Ops per `ir::fp` semantics,
 one op per uop (`ScaleShift`/`SiLU`/`RmsNorm`/`Softmax`/`Transpose`/`SwiGLU`/
-`Extend`):
+`Extend`/`Relu2`/`RoPE`/`Add`):
 
 - **LUTs**: a 12-bit **EXP ROM** (natural-exponential table for `Softmax`,
-  indexed by the reduced exponent/mantissa) and a 16-bit **SILU ROM**. Both are
-  `Rom` nodes (combinational, registered at the pipe boundary).
+  indexed by the reduced exponent/mantissa), a 16-bit **SILU ROM**, a
+  16-bit **SIN ROM** (Q1.14 sine over the 1024-step full circle, §2.2) and
+  a 34-bit × 512-entry **FREQ ROM** (the RoPE pair frequencies, one 64-entry
+  block per head-dimension class, §2.2). All are `Rom` nodes
+  (combinational, registered at the pipe boundary).
 - **Per-row restoring division and integer `isqrt`** run as their own pipe
   states (`DIV`, `ISQ`); the golden mirrors them exactly. The divider is a
   fixed **54-bit** restoring divider (`VEC_DIV_STEPS = 54` steps) wide enough
@@ -538,6 +601,23 @@ one op per uop (`ScaleShift`/`SiLU`/`RmsNorm`/`Softmax`/`Transpose`/`SwiGLU`/
   single-shot passes. `Transpose` (m×n → n×m, one output write per cycle),
   `SwiGLU` (reads gate + up bank, one pass), and `Extend` (reads the `src`
   A-bank byte, writes the `dst` C-bank word, no math) are single-pass.
+  `Relu2` (in place on C: square the Int8 value of the C word, shift
+  round-half-up, clamp) and `Add` (two A banks: `y = clamp8(in1 + in2)`
+  in place on the `dst` bank) are single-pass element-wise lanes.
+- **`RoPE` is in place on the A bank and single-shot only** (`src == dst`):
+  one (m, n) strip per uop, with `n = d_h` (the head dimension) and the
+  region at bank column 0 — the pipe's A read has no column offset, so a
+  head sub-view at a nonzero column is strip-loaded to column 0 first
+  (the scheduler's load/rotate/store path, §5.2). The lane `j` (the A-row
+  column, 0..n) rotates pair `j/2` of the row at position = the A-row row
+  `+ pos_offset` (16-bit); lanes `j >= rope_dim` pass their byte through
+  (partial RoPE). The per-lane angle index rebuilds the 50-bit `pos·F`
+  product without a wide multiplier: `F = F_hi·2^16 + F_lo` from the FREQ
+  ROM, `P_hi = pos·F_hi` (< 2^34) and `P_lo = pos·F_lo` (< 2^32) are
+  16-bit-wide products, and `a = ((P_hi + (P_lo >> 16)) >> 10) & 1023` —
+  the disjoint bit ranges make the shift exact. Lane `j` then computes
+  `xj·c ± partner·s` (odd lanes take partner `j−1` and add, even lanes
+  partner `j+1` and subtract), `+ 2^13`, `>> 14`, `clamp8` (§2.2).
 
 **Wide multi-strip row reduction (doc §2.3 flags).** When `n > pe_cols` a row
 does not fit one C-bank row, so the pipe processes it per row (`m = 1` uops),
@@ -573,10 +653,13 @@ protocol — their only extra bounds are the 54-bit dividend (`RmsNorm`:
 unexpressible case `pe_rows < n <= pe_cols` (the C input stays bank-only with
 no region to strip-load, and the A write has no column offset). `Transpose`
 reads/writes whole bank rows and keeps the bank-width bounds. `n <= lanes`
-chunks the elementwise ops.
+chunks the elementwise ops. `RoPE` is single-shot (no strips): the whole
+(m, d_h) region is one pass, so `n = d_h <= pe_rows` (the A row width) and
+`m <= a_depth`; a head sub-view never exceeds a bank row.
 
-**Cycle counts (DSE + sim agree):** `ScaleShift/SiLU/SwiGLU/Extend:
-ceil(n/lanes) * m`; `RmsNorm: 2*ceil(n/lanes)*m + m*(54+32)` (two chunk
+**Cycle counts (DSE + sim agree):** `ScaleShift/SiLU/SwiGLU/Extend/Relu2/Add:
+ceil(n/lanes) * m`; `RoPE: ceil(n/lanes) * m` (one pass, the lane math is
+per-cycle); `RmsNorm: 2*ceil(n/lanes)*m + m*(54+32)` (two chunk
 passes + the 54-step division + the 32-step `isqrt`; a wide region uses
 `ceil(n/pe_cols)` strips per pass); `Softmax: 3*ceil(n/lanes)*m + m*33`
 (three chunk passes + the 33-step division; a wide region uses
@@ -694,7 +777,8 @@ exist.
 
 ```
 clk, rst_n
-dma_req_valid, dma_req_addr[31:0], dma_req_we, dma_req_data[bus-1:0]   (out)
+dma_req_valid, dma_req_addr[31:0], dma_req_we, dma_req_data[bus-1:0],
+dma_req_be[bus/8-1:0]                                                (out)
 dma_rdata[bus-1:0]                                                    (in)
 uop_load_valid, uop_load_addr, uop_load_data[191:0]                  (in, boot)
 start                                                                (in, pulse)
@@ -756,11 +840,19 @@ evictions). In-place ops use `out == in1`. Lowerings:
   `SwiGLU(g16, u8)` -> Int8 (overwrites `u8`). There is **no Int16 matmul
   output**: the gate is quantized to Int8, sign-extended into a C word,
   and SiLU runs in Q10.2 on that word.
-- `FusedAttention{m,d,heads}` (d_h = d/heads) -> a **two-pass, per-head**
-  expansion. **Pass A** (per head `h`, no live Y):
+- `FusedAttention{m,d,heads,kv_heads?,rope_dim?}` (d_h = d/heads) -> a
+  **two-pass, per-head** expansion. **Pass A** (per head `h`, no live Y):
   `Q_h = X·Wq[:, h·d_h..]`, `K_h = X·Wk[...]`, `V_h = X·Wv[...]` (each
   m×d_h, k=d; `b_off = h·d_h` selects the head's weight block), each
-  followed by `ScaleShift(shift_to_bits(d,8))` -> Int8; then the K^T
+  followed by `ScaleShift(shift_to_bits(d,8))` -> Int8. **GQA**
+  (`kv_heads < heads`): the K/V projections run **once per KV group**
+  `kv_h = h / (heads / kv_heads)` (at the group's first head) and are
+  shared by the group's `heads / kv_heads` query heads — the K/V weight
+  blocks are `kv_heads·d_h` wide and head `h` reads column
+  `kv_h·d_h + [0..d_h)`. **RoPE** (`rope_dim` set): right after its
+  quantization, each `Q8_h` and each group's `K8` is rotated **in place**
+  by a single-shot `Vec RoPE` (n = d_h, `off2 = rope_dim`, position = row,
+  `pos_offset = 0` — doc §4.3). Then the K^T
   re-pack chain on the *quantized* K8 — `Extend` (A->C), `Transpose`
   (C->C), `ScaleShift(0)` (C->A) — producing the A8 tensor `ktr8`;
   `S_h = Q8_h·ktr8` (m×m×d_h; B is the A->W re-pack of `ktr8`);
@@ -776,6 +868,23 @@ evictions). In-place ops use `out == in1`. Lowerings:
   a narrow Y accumulates in its C bank with zero C traffic. A final
   `ScaleShift(shift_to_bits(d,8))` quantizes `Y` to the Int8 `y8` output
   (strip-scheduled for wide d).
+- `Relu2FFN{m,n,k}` (BitNet-style; in: m×k, out: m×k) -> 5 ops:
+  `H32 = X·W_up` (m×n×k), `ScaleShift(shift_to_bits(k,8))` -> Int8 `h8`
+  (in place on C), `Vec Relu2` in place on the same C region (the
+  square/shift/clamp of §2.2), `ScaleShift(0)` (the Int8 clamp before the
+  next matmul), `Y32 = h8·W_down` (m×k×n), and the final quantizing
+  `ScaleShift(shift_to_bits(n,8))` -> the m×k `y8` output (the
+  residual-friendly m×k shape).
+- `RoPE{m,d,heads,rope_dim,pos_offset}` (standalone; in: m×d A8) -> per
+  head `h`, one single-shot `Vec RoPE` on the head sub-view
+  (n = d_h, `off1 = h·d_h`, `off2 = rope_dim`, `pos = pos_offset`;
+  position = region row + pos_offset — doc §4.3).
+- `ResidualSave{slot}` / `ResidualAdd{slot}` (slot-only, shape-
+  preserving) -> the save resolves the running activation to the A-bank
+  byte domain (`ensure_a8`) and pins it in the scheduler's slot table
+  (no op); the add is a `Vec Add` (in place on the current activation,
+  the saved tensor as in1). Slot existence and matching (m, n) are
+  validated in `ModelGraph::validate`.
 
 Scale shifts (`ir::fp::shift_to_bits`): a k-deep Int8×Int8 accumulator has
 |acc| ≤ k·127², so `shift_to_bits(k, out) = clamp(ceil_log2(k·16129) + 1
@@ -891,6 +1000,28 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
   shares the same byte `delta` (RmsNorm: always — one C stride; Softmax:
   only when the C and A regions share a row stride) and `m >= 2`;
   otherwise it is emitted per row, unrolled.
+  `Relu2` is in place on C and follows the in-place SiLU shape (bank-wide
+  when `n <= pe_cols`, strip C-load/in-place C-store otherwise). `Add`
+  (two distinct A banks, in place on the `dst` bank) runs bank-wide when
+  `n <= pe_cols` (the resident dst rows read their in1 from the other
+  bank) and strip-schedules otherwise (per strip: A-load in2 into the dst
+  bank, A-load in1 into the other bank, run the pipe, A-strip-store).
+  `RoPE` is **single-shot** (doc §4.3): when the tensor's full region is a
+  full tenant at bank column 0 **and the region is not staged yet**
+  (`!ext_written` — the bank is then the sole authoritative copy; a staged
+  region is canonical off-chip, and a full re-store after the in-bank
+  mutation could clobber newer columns held by a *partial* tenant of the
+  same tensor in the other bank), the uop runs in place in the bank with
+  zero DMA. Gated off (partial tenant, or already staged), it goes through
+  the strip path: stage the region, A-load the (m, d_h) sub-view to bank
+  column 0, run the pipe, A-strip-store the sub-row.
+  **Staging invariants:** a strip path stages its operand(s) *before*
+  choosing/evicting a bank (an eviction of a bank holding the sole
+  unstaged full tenant of an operand not needed later would drop the
+  data; a staged full tenant evicts store-free), and an in-bank op that
+  rewrites the *whole* dst row at region width (Add, SwiGLU) marks the
+  region dirty (`ext_written = false`) so the next eviction or the
+  finalize re-stores it.
 - *3D tile loop & zero-acc* — for each `(m-tile, n-tile)` the k-tiles run
   as `A-load, W-load, COMPUTE_TILE` triples accumulating in the C bank
   (the A sub-tile is re-loaded per n-tile, the W sub-tile per m-tile —
@@ -908,10 +1039,13 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
   narrow live C intermediate is never stored (it stays in its bank).
 - *evictions* — A tenants evict in order dead > staged/partial >
   live-unstaged; W tenants always evict (re-loadable from offchip).
-- *output* — the model output is stored at the end: A8 via A-store,
-  strip-scheduled when `n > pe_cols` (per strip a width-limited A-store,
-  `cols = min(n, pe_cols)` — a full beat is always written, so
-  column-offset A-stores never exist), C-domain via the per-strip
+- *output* — the model output is stored at the end: A8 via A-store
+  (re-stored when an in-bank op — Add, SwiGLU — marked the region
+  dirty after it was staged, doc above), strip-scheduled when
+  `n > pe_cols` (per strip a width-limited A-store, `cols = min(n,
+  pe_cols)` — a full beat is always written, but its pad bytes are
+  byte-disabled, so a sub-row store never clobbers the row's live bytes
+  — column-offset A-stores never exist), C-domain via the per-strip
   C-stores above. A C-domain output that a *producing* op already staged
   off-chip per strip — a matmul (per `(m,n)` tile) or a **wide** RmsNorm
   (per row strip) — is marked stored and the finalize full-region
@@ -926,8 +1060,8 @@ Output: `Schedule { uops: Vec<MicroOp>, plan: TensorPlan, est_cycles: u64 }`.
 next to the DSE prediction and the measured run; the DSE itself uses its own
 per-layer roofline, doc §6 — it must not depend on this crate): per
 uop, the 2-cycle FETCH+WAIT plus the busy cycles — compute
-`k_t + 2·m_t + pcols − 1` (§4.1 full-width stream); ScaleShift/SiLU/
-SwiGLU/Extend `m·ceil(n/lanes)`; RmsNorm (legacy) `m·(2·ceil(n/lanes)+54+32)`
+`k_t + 2·m_t + pcols − 1` (§4.1 full-width stream);
+ScaleShift/SiLU/SwiGLU/Extend/Relu2/Add/RoPE `m·ceil(n/lanes)`; RmsNorm (legacy) `m·(2·ceil(n/lanes)+54+32)`
 (two chunk passes + the 54-step division + the 32-step `isqrt`); Softmax
 (legacy) `m·(3·ceil(n/lanes)+33)` (three chunk passes + the 33-step
 division); the wide-strip modes bill per uop — `RESET` 0, `ACCUM`/`ACCUM_SE`/
@@ -987,11 +1121,16 @@ dma_bytes: MatMul n_tiles·m·k + m_tiles·k·n + 4·m·n
            # lowering, §5.2); the C output is counted unconditionally
            # (it is stored only for the model output — approximation);
            SwiGLU 2·n·m + 2·(2n·n) + m·n;
-           FusedAttention m·d + 4·d·d + 4·m·d
+           FusedAttention m·d + 2·d·(d + kv_d) + 2·m·(d + kv_d)
                + (2·heads−1)·4·m·d if d > pe_cols
-               # wide-Y CSlot strip traffic (head 0 C-stores, later
-               # heads C-load the running sum; §5.1 pass B);
+               # Wq/Wo full width, Wk/Wv at the GQA projection width
+               # kv_d = kv_heads·d_h (kv_d = d without GQA); Q/Y per
+               # head, K/V per KV group; wide-Y CSlot strip traffic
+               # (head 0 C-stores, later heads C-load the running sum;
+               # §5.1 pass B);
+           Relu2FFN m·k + 2·n·k + m·k;   # X, W_up + W_down, Y
            RmsNorm/Softmax 0  (in-chip re-pack traffic is not counted)
+           RoPE/Residual* 0  (in-bank passes)
 dma      = max(⌈dma_bytes/(bus/8)⌉, ⌈dma_bytes/offchip_bytes_per_cycle⌉)
 layer    = max(compute, dma) + 2·nops
 ```
@@ -1001,7 +1140,13 @@ lowering's uop count (MatMul: `3·sub + (1 if output) + 3`; SwiGLU:
 `6·sub + 3`; RmsNorm/Softmax: `2`; FusedAttention: `heads·(3·Σsub + 11)
 + 3`, plus `(2·heads−1)·ty_subtiles` for a wide Y (d > pe_cols: one C
 DMA uop per (m,n) strip, per head — C-store, and C-load of the running
-sum for heads after the first) — A-load/W-load/compute per sub-tile,
+sum for heads after the first), plus inline RoPE `heads + kv_heads`
+(one in-bank uop per Q head and per K group), minus the GQA
+`kvn = 2·sub_tq + 8` uops each of the `heads − kv_heads` group followers
+skips (the K/V matmul uops + the re-pack/quant chain); Relu2FFN:
+`3·sub_u + 3·sub_d + 5` (the two matmuls + the Relu2/SS chain);
+standalone RoPE: `3·heads`; ResidualAdd: `3` (A-load both, add,
+A-store); ResidualSave: `0`) — A-load/W-load/compute per sub-tile,
 plus the program frame). The model total is `Σ over layers`;
 deliberately pessimistic, but every candidate is scored with the same
 formula, so the ranking is consistent.
@@ -1085,7 +1230,12 @@ first diverging offset.
 4. **`k4core-compiler`**: tiler bounds (tiles fit SRAMs), schedule legality
    (uop word round-trip, per-uop bank/geometry legality via the static
    verifier), golden self-consistency (matmul vs
-   naive nested loops).
+   naive nested loops). Full-NPU e2e (`tests/e2e.rs`, doc §9.3): the
+   compiler's uop schedule executed on the cycle-accurate harness must
+   stage the same off-chip output regions as the golden — bit for bit —
+   covering GQA attention, Ternary Relu2FFN, standalone full + partial
+   RoPE, residual add, and a full pre-norm block (RmsNorm + GQA/RoPE +
+   residual, RmsNorm + SwiGLU + projection + residual).
 5. **`k4core-dse`**: hand-computed roofline for a tiny model/tech (assert exact
    cycle count of the selected candidate); area enforcement (impossible budget
    -> `Err`; tight budget -> selected area ≤ budget); determinism.

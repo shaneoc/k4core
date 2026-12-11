@@ -144,9 +144,59 @@ pub fn run(program: &Program) -> Result<Vec<i32>> {
                                 );
                             }
                         }
+                        // Squared ReLU, in place on the Int8-in-C region.
+                        VecKind::Relu2 => {
+                            for j in 0..v.n {
+                                o[r as usize * v.n as usize + j as usize] = fp::relu2(
+                                    in1[r as usize * v.n as usize + j as usize],
+                                    u32::from(v.shift),
+                                );
+                            }
+                        }
+                        // Rotary embedding, in place: the region is the
+                        // tensor's columns off1..off1+d_h (off1 == 0 for
+                        // the per-head attention tensors), position =
+                        // row + pos.
+                        VecKind::RoPE => {
+                            let cols = in1.len() / v.m as usize;
+                            let row: Vec<i32> = (0..v.n)
+                                .map(|j| in1[r as usize * cols + v.off1 as usize + j as usize])
+                                .collect();
+                            let y = fp::rope_row(&row, r + v.pos, v.n, v.off2);
+                            for j in 0..v.n {
+                                o[r as usize * v.n as usize + j as usize] = y[j as usize];
+                            }
+                        }
+                        // Residual add: out == in2, in1 from its own A bank.
+                        VecKind::Add => {
+                            let in2 = in2.ok_or_else(|| {
+                                anyhow::anyhow!("op {i}: Add in2 tensor not produced")
+                            })?;
+                            for j in 0..v.n {
+                                o[r as usize * v.n as usize + j as usize] = fp::add8(
+                                    in1[r as usize * v.n as usize + j as usize],
+                                    in2[r as usize * v.n as usize + j as usize],
+                                );
+                            }
+                        }
                     }
                 }
-                data[v.out as usize] = Some(o);
+                // In-place RoPE over a sub-view of a wider tensor: write
+                // the region back into a copy of the full tensor's data
+                // (every other op's output is exactly the region).
+                if v.kind == VecKind::RoPE {
+                    let mut full = in1.clone();
+                    let cols = full.len() / v.m as usize;
+                    for r in 0..v.m {
+                        for j in 0..v.n {
+                            full[r as usize * cols + v.off1 as usize + j as usize] =
+                                o[r as usize * v.n as usize + j as usize];
+                        }
+                    }
+                    data[v.out as usize] = Some(full);
+                } else {
+                    data[v.out as usize] = Some(o);
+                }
             }
         }
     }

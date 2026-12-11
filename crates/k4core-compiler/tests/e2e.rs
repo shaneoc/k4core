@@ -208,6 +208,8 @@ fn e2e_attention_bit_exact() -> Result<()> {
         heads: 2,
         weight: Precision::Int8,
         act: Precision::Int8,
+        kv_heads: None,
+        rope_dim: None,
     }])?;
     let golden = golden_run(&p)?;
     check_output(&h, &p, &cfg(), &golden)
@@ -227,6 +229,8 @@ fn e2e_wide_attention_bit_exact() -> Result<()> {
         heads: 4,
         weight: Precision::Int8,
         act: Precision::Int8,
+        kv_heads: None,
+        rope_dim: None,
     }])?;
     let golden = golden_run(&p)?;
     check_output(&h, &p, &cfg(), &golden)
@@ -339,6 +343,117 @@ fn e2e_defect_injection_harvest_still_exact() -> Result<()> {
     h.start()?;
     h.run_to_halt(1_000_000)?;
     assert_eq!(h.output("selftest_fail")?.as_u64(), 0, "no fatal fault");
+    let golden = golden_run(&p)?;
+    check_output(&h, &p, &cfg(), &golden)
+}
+
+fn attn(m: u32, d: u32, heads: u32, kv_heads: Option<u32>, rope_dim: Option<u32>) -> LayerSpec {
+    LayerSpec::FusedAttention {
+        m,
+        d,
+        heads,
+        weight: Precision::Int8,
+        act: Precision::Int8,
+        kv_heads,
+        rope_dim,
+    }
+}
+
+/// GQA on 8x8 (doc §5.1): d = 8, heads = 4, kv_heads = 2 — the K/V
+/// projections run once per KV group (kv_d = 4 columns) and each query
+/// head h reads group h / 2. d_h = 2 keeps the per-head QK^T / PV at
+/// k = 2. Bit-exact vs the golden.
+#[test]
+fn e2e_gqa_attention_bit_exact() -> Result<()> {
+    let (h, p, _s) = run_model(vec![attn(8, 8, 4, Some(2), None)])?;
+    let golden = golden_run(&p)?;
+    check_output(&h, &p, &cfg(), &golden)
+}
+
+/// Squared-ReLU FFN with Ternary weights (BitNet-style, doc §2.2):
+/// H = relu2(X·W_up) in place on C, Y = H·W_down, k = 8 (single k-tile).
+#[test]
+fn e2e_relu2ffn_ternary_bit_exact() -> Result<()> {
+    let (h, p, _s) = run_model(vec![LayerSpec::Relu2FFN {
+        m: 8,
+        n: 8,
+        k: 8,
+        weight: Precision::Ternary,
+        act: Precision::Int8,
+    }])?;
+    let golden = golden_run(&p)?;
+    check_output(&h, &p, &cfg(), &golden)
+}
+
+/// Standalone RoPE on 8x8 (doc §2.2/§4.3): d = 8, heads = 2 (d_h = 4).
+/// The first layer rotates the full head (rope_dim = 4) at pos = row;
+/// the second is Qwen-style partial RoPE (rope_dim = 2) with a position
+/// offset of 3, so each head's trailing pair passes through untouched.
+/// The quantizing ScaleShift after the matmul plus the two single-shot
+/// in-place A-bank rotations must stay bit-exact vs the golden.
+#[test]
+fn e2e_rope_standalone_full_and_partial_bit_exact() -> Result<()> {
+    let (h, p, _s) = run_model(vec![
+        mm(8, 8, 8),
+        LayerSpec::RoPE {
+            m: 8,
+            d: 8,
+            heads: 2,
+            rope_dim: 4,
+            pos_offset: 0,
+        },
+        LayerSpec::RoPE {
+            m: 8,
+            d: 8,
+            heads: 2,
+            rope_dim: 2,
+            pos_offset: 3,
+        },
+    ])?;
+    let golden = golden_run(&p)?;
+    check_output(&h, &p, &cfg(), &golden)
+}
+
+/// Residual skip on 8x8: save the first matmul's quantized output to slot
+/// 0, run a second matmul, and fold the slot back in with the in-bank
+/// element-wise Add (`cur = clamp8(cur + saved)`); the saved A-bank
+/// tenant must survive across the whole second matmul's schedule.
+#[test]
+fn e2e_residual_add_bit_exact() -> Result<()> {
+    let (h, p, _s) = run_model(vec![
+        mm(8, 8, 8),
+        LayerSpec::ResidualSave { slot: 0 },
+        mm(8, 8, 8),
+        LayerSpec::ResidualAdd { slot: 0 },
+    ])?;
+    let golden = golden_run(&p)?;
+    check_output(&h, &p, &cfg(), &golden)
+}
+
+/// A full pre-norm transformer block on 8x8 (doc §9.3): RmsNorm ->
+/// GQA attention (heads = 4, kv_heads = 2, full RoPE at d_h = 2) with a
+/// residual skip, then RmsNorm -> SwiGLU FFN (8x4) -> output projection
+/// (8x8x4) with a second residual skip. The two saved slots exercise
+/// A-bank liveness across the attention and FFN schedules, and the
+/// whole block must come out bit-exact vs the golden.
+#[test]
+fn e2e_pre_norm_block_gqa_rope_residual_bit_exact() -> Result<()> {
+    let (h, p, _s) = run_model(vec![
+        LayerSpec::ResidualSave { slot: 0 },
+        LayerSpec::RmsNorm { m: 8, n: 8 },
+        attn(8, 8, 4, Some(2), Some(2)),
+        LayerSpec::ResidualAdd { slot: 0 },
+        LayerSpec::ResidualSave { slot: 1 },
+        LayerSpec::RmsNorm { m: 8, n: 8 },
+        LayerSpec::SwiGLU {
+            m: 8,
+            n: 4,
+            weight: Precision::Int8,
+            act: Precision::Int8,
+        },
+        mm(8, 8, 4),
+        LayerSpec::ResidualAdd { slot: 1 },
+    ])?;
     let golden = golden_run(&p)?;
     check_output(&h, &p, &cfg(), &golden)
 }

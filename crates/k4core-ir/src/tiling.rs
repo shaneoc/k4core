@@ -274,6 +274,38 @@ pub fn vec_fit(kind: VecKind, m: u32, n: u32, cfg: &HwConfig) -> Result<()> {
         VecKind::SwiGLU => strip(true)?,
         // A read (src) -> C write (dst), sign-extend only; strips (both banks).
         VecKind::Extend => strip(true)?,
+        // Int8 in place on C (src == dst); same bank geometry as Silu.
+        VecKind::Relu2 => strip(false)?,
+        // A read + A write, in place (src == dst): pair rotation inside the
+        // A row. Single-shot only: the pipe's pair index is the lane's
+        // A-row column and its position the A-row row (it has no column or
+        // row offset), so the region must fit one (m, n) A strip.
+        VecKind::RoPE => {
+            strip(true)?;
+            if n > cfg.pe_rows {
+                bail!(
+                    "RoPE: region width n={n} exceeds pe_rows={} — the rotation \
+                     pairs index the A row (one slice per column) and the pipe \
+                     has no column offset",
+                    cfg.pe_rows
+                );
+            }
+            if m > a_depth {
+                bail!(
+                    "RoPE: region rows m={m} exceed the A slice depth {a_depth} \
+                     — the position is the A row index and the pipe has no \
+                     row offset"
+                );
+            }
+        }
+        // Two-bank A read (src, dst) + A write on dst: residual add.
+        VecKind::Add => {
+            if n <= cfg.pe_rows && m <= a_depth {
+                a_rw(m, n)?;
+            } else {
+                strip(true)?;
+            }
+        }
     }
     Ok(())
 }

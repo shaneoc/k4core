@@ -146,6 +146,24 @@ impl Schedule {
                                 "uop {i}: SwiGLU reads the gate from C and the up from A"
                             );
                         }
+                        VecKind::Relu2 => {
+                            ensure!(
+                                is_c(u.src) && is_c(u.dst) && u.src == u.dst,
+                                "uop {i}: Relu2 is in place on one C bank"
+                            );
+                        }
+                        VecKind::RoPE => {
+                            ensure!(
+                                is_a(u.src) && is_a(u.dst) && u.src == u.dst,
+                                "uop {i}: RoPE is in place on one A bank"
+                            );
+                        }
+                        VecKind::Add => {
+                            ensure!(
+                                is_a(u.src) && is_a(u.dst) && u.src != u.dst,
+                                "uop {i}: Add reads two distinct A banks and writes the dst"
+                            );
+                        }
                     }
                 }
                 UopKind::LoopBegin => {
@@ -836,7 +854,11 @@ impl<'a> Ctx<'a> {
         if v.n <= self.cfg.pe_cols
             && matches!(
                 v.kind,
-                VecKind::ScaleShift | VecKind::Silu | VecKind::SwiGLU | VecKind::Extend
+                VecKind::ScaleShift
+                    | VecKind::Silu
+                    | VecKind::Relu2
+                    | VecKind::SwiGLU
+                    | VecKind::Extend
             )
         {
             let a_side = matches!(
@@ -897,13 +919,13 @@ impl<'a> Ctx<'a> {
                 }
             }
             // C read -> C write (in place when out == in1).
-            VecKind::Silu | VecKind::RmsNorm => {
+            VecKind::Silu | VecKind::RmsNorm | VecKind::Relu2 => {
                 ensure!(
                     in1_t.domain == Domain::C,
                     "op {i}: {:?} input must be C-domain",
                     v.kind
                 );
-                if v.kind == VecKind::Silu && v.n > self.cfg.pe_cols {
+                if matches!(v.kind, VecKind::Silu | VecKind::Relu2) && v.n > self.cfg.pe_cols {
                     self.vec_strip_silu(i, v)?;
                 } else if v.kind == VecKind::RmsNorm && v.n > self.cfg.pe_cols {
                     // Wide staged C, in place: per-row multi-strip protocol.
@@ -1009,6 +1031,105 @@ impl<'a> Ctx<'a> {
                         t: v.out,
                         full: true,
                     });
+                    // The up row is rewritten in the bank (region width),
+                    // so the bank is now ahead of any staged copy: drop
+                    // the staging flag so the next store re-stages it.
+                    self.ext_written[v.out as usize] = false;
+                }
+            }
+            // A read + A write, in place (the per-head RoPE region at
+            // column off1 of the tensor).
+            VecKind::RoPE => {
+                ensure!(in1_t.domain == Domain::A8, "op {i}: RoPE input must be A8");
+                ensure!(
+                    v.out == v.in1 && v.in2 == v.in1,
+                    "op {i}: RoPE is in place (in1 == in2 == out)"
+                );
+                match self.bank_of_a(v.in1) {
+                    // In-bank single-shot: a full tenant at column 0 (the
+                    // pipe's A read has no column offset), the region is
+                    // the tenant's whole row (n == d_h <= pe_rows), and
+                    // the region is not staged yet — the bank is the sole
+                    // authoritative copy (a staged region is canonical
+                    // off-chip, and a full re-store after the in-bank
+                    // mutation could clobber newer columns held by a
+                    // partial tenant of the same tensor in the other
+                    // bank). Gated off, the op goes through the
+                    // load/rotate/store strip path, which is always
+                    // consistent with the off-chip copy.
+                    Some((b, true)) if v.off1 == 0 && !self.ext_written[v.in1 as usize] => {
+                        self.uops
+                            .push(rope_uop(b, b, v.m as u16, v.n as u16, v.n, v.off2, v.pos));
+                        self.banks[b as usize] = Some(Tenant::A {
+                            t: v.out,
+                            full: true,
+                        });
+                    }
+                    // Sub-view (off1 > 0) or not resident: strip-schedule
+                    // (A-load the strip at the column offset, rotate,
+                    // A-store it back).
+                    _ => self.vec_strip_rope(i, v)?,
+                }
+            }
+            // Two-bank A read (src, dst) + A write on dst (out == in2).
+            VecKind::Add => {
+                ensure!(in1_t.domain == Domain::A8, "op {i}: Add in1 must be A8");
+                ensure!(
+                    self.program.tensor(v.in2)?.domain == Domain::A8,
+                    "op {i}: Add in2 must be A8"
+                );
+                ensure!(
+                    v.out == v.in2,
+                    "op {i}: Add must overwrite its in2 operand (out == in2)"
+                );
+                if v.n <= self.cfg.pe_rows {
+                    // In-bank: both operands as full rows in two distinct
+                    // A banks, one pipe pass over m rows.
+                    let dst = match self.bank_of_a(v.in2) {
+                        Some((b, true)) => b,
+                        _ => {
+                            let b = self.choose_a_bank(i)?;
+                            self.evict_a(b, i)?;
+                            self.ensure_a_staged(v.in2, i)?;
+                            self.a_load_full(v.in2, b, v.m)?;
+                            self.banks[b as usize] = Some(Tenant::A {
+                                t: v.in2,
+                                full: true,
+                            });
+                            b
+                        }
+                    };
+                    let src = if dst == BANK_A0 { BANK_A1 } else { BANK_A0 };
+                    match self.bank_of_a(v.in1) {
+                        Some((b, true)) if b != dst => {}
+                        _ => {
+                            self.evict_a(src, i)?;
+                            self.ensure_a_staged(v.in1, i)?;
+                            self.a_load_full(v.in1, src, v.m)?;
+                            self.banks[src as usize] = Some(Tenant::A {
+                                t: v.in1,
+                                full: true,
+                            });
+                        }
+                    }
+                    self.uops.push(MicroOp::vec_post(
+                        dst,
+                        src,
+                        VecKind::Add,
+                        0,
+                        v.m as u16,
+                        v.n as u16,
+                    ));
+                    self.banks[dst as usize] = Some(Tenant::A {
+                        t: v.out,
+                        full: true,
+                    });
+                    // The dst row is rewritten in the bank (region width),
+                    // so the bank is now ahead of any staged copy: drop
+                    // the staging flag so the next store re-stages it.
+                    self.ext_written[v.out as usize] = false;
+                } else {
+                    self.vec_strip_add(i, v)?;
                 }
             }
         }
@@ -1022,9 +1143,10 @@ impl<'a> Ctx<'a> {
     /// write) additionally by `pe_rows`; rows by the slice depths of the
     /// banks the strip touches. `vec_fit` guarantees all are >= 1.
     fn strip_shape(&self, kind: VecKind, m: u32, n: u32) -> (u32, u32) {
+        // RoPE never reaches this: it is single-shot (see vec_strip_rope).
         let a_side = matches!(
             kind,
-            VecKind::ScaleShift | VecKind::SwiGLU | VecKind::Extend
+            VecKind::ScaleShift | VecKind::SwiGLU | VecKind::Extend | VecKind::Add
         );
         let mut n_s = n.min(self.cfg.pe_cols);
         let mut m_s = m.min(self.cfg.c_slice_depth());
@@ -1360,12 +1482,13 @@ impl<'a> Ctx<'a> {
         Ok(())
     }
 
-    /// Strip-schedule an in-place `Silu` over a staged (CSlot) C region:
-    /// per strip C-load, SiLU in the bank, C-strip-store to the same slot.
+    /// Strip-schedule an in-place `Silu`/`Relu2` over a staged (CSlot)
+    /// C region: per strip C-load, run the pipe in the bank, C-strip-store
+    /// to the same slot.
     fn vec_strip_silu(&mut self, i: usize, v: &VecOp) -> Result<()> {
         ensure!(
             v.out == v.in1,
-            "op {i}: strip-scheduled SiLU must be in place (out == in1)"
+            "op {i}: strip-scheduled SiLU/Relu2 must be in place (out == in1)"
         );
         self.plan
             .region(v.in1)
@@ -1481,6 +1604,100 @@ impl<'a> Ctx<'a> {
             full: false,
         });
         self.banks[c_bank as usize] = Some(Tenant::C { t: v.out });
+        self.ext_written[v.out as usize] = true;
+        Ok(())
+    }
+
+    /// Schedule an in-place `RoPE` over an A8 region as ONE (m, n) pipe
+    /// pass: A-load the region at its column offset (`off1`) into the bank
+    /// origin, rotate, A-store it back to the same off-chip location
+    /// (`off_out`). No stripping: the pipe's pair index is the lane's
+    /// A-row column and its position the A-row row, so a strip offset would
+    /// mis-rotate the pairs (see `vec_fit`'s single-shot RoPE rule).
+    fn vec_strip_rope(&mut self, i: usize, v: &VecOp) -> Result<()> {
+        ensure!(
+            v.out == v.in1 && v.in2 == v.in1,
+            "op {i}: RoPE must be in place (in1 == in2 == out)"
+        );
+        ensure!(
+            v.n <= self.cfg.pe_rows && v.m <= self.cfg.a_slice_depth(),
+            "op {i}: RoPE region ({}, {}) must fit one A strip (n <= pe_rows, \
+             m <= a_depth)",
+            v.m,
+            v.n
+        );
+        self.plan
+            .region(v.in1)
+            .ok_or_else(|| anyhow!("op {i}: A tensor {} has no region for RoPE", v.in1))?;
+        // Stage BEFORE choosing/evicting: if the chosen bank holds the
+        // sole (unstaged) full tenant, the eviction must see a staged
+        // region and keep the store (a full tenant is evicted store-free
+        // once staged, so the data is safe off-chip).
+        self.ensure_a_staged(v.in1, i)?;
+        let a_bank = self.choose_a_bank(i)?;
+        self.evict_a(a_bank, i)?;
+        self.a_load_sub(v.in1, a_bank, 0, v.m, v.off1, v.n)?;
+        self.uops.push(rope_uop(
+            a_bank, a_bank, v.m as u16, v.n as u16, v.n, v.off2, v.pos,
+        ));
+        self.a_store_sub(v.out, a_bank, 0, v.m, v.off_out, v.n)?;
+        self.banks[a_bank as usize] = Some(Tenant::A {
+            t: v.out,
+            full: false,
+        });
+        self.ext_written[v.out as usize] = true;
+        Ok(())
+    }
+
+    /// Strip-schedule a two-bank `Add` (out == in2): per strip A-load the
+    /// in2 strip into the dst bank and the in1 strip into the other A
+    /// bank, run the pipe (dst = in2 bank, src = in1 bank), and
+    /// A-strip-store the result from the dst bank.
+    fn vec_strip_add(&mut self, i: usize, v: &VecOp) -> Result<()> {
+        ensure!(
+            v.out == v.in2,
+            "op {i}: Add must overwrite its in2 operand (out == in2)"
+        );
+        let (m_s, n_s) = self.strip_shape(v.kind, v.m, v.n);
+        // Stage each operand BEFORE its bank is chosen/evicted: an
+        // eviction of a bank holding the sole (unstaged) full tenant of
+        // an operand that is not needed later would drop the data (a
+        // full tenant is evicted store-free only when already staged).
+        self.ensure_a_staged(v.in2, i)?;
+        let dst = self.choose_a_bank(i)?;
+        self.evict_a(dst, i)?;
+        let src = if dst == BANK_A0 { BANK_A1 } else { BANK_A0 };
+        self.ensure_a_staged(v.in1, i)?;
+        self.evict_a(src, i)?;
+        let m_us = v.m as usize;
+        let n_us = v.n as usize;
+        for m_off in (0..m_us).step_by(m_s as usize) {
+            let m_off = m_off as u32;
+            let m_rows = (v.m - m_off).min(m_s);
+            for n_off in (0..n_us).step_by(n_s as usize) {
+                let n_off = n_off as u32;
+                let n_cols = (v.n - n_off).min(n_s);
+                self.a_load_sub(v.in2, dst, m_off, m_rows, n_off, n_cols)?;
+                self.a_load_sub(v.in1, src, m_off, m_rows, n_off, n_cols)?;
+                self.uops.push(MicroOp::vec_post(
+                    dst,
+                    src,
+                    VecKind::Add,
+                    0,
+                    m_rows as u16,
+                    n_cols as u16,
+                ));
+                self.a_store_sub(v.out, dst, m_off, m_rows, n_off, n_cols)?;
+            }
+        }
+        self.banks[dst as usize] = Some(Tenant::A {
+            t: v.out,
+            full: false,
+        });
+        self.banks[src as usize] = Some(Tenant::A {
+            t: v.in1,
+            full: false,
+        });
         self.ext_written[v.out as usize] = true;
         Ok(())
     }
@@ -1682,6 +1899,19 @@ impl<'a> Ctx<'a> {
     }
 }
 
+/// The RoPE `VEC_POST` uop over the `m x n` region of a head of dimension
+/// `d_h` (one uop per region — single-shot, see `VecKind::RoPE`): `k_t`
+/// carries the FREQ ROM class `log2(d_h/2)`, `k_off` the `rope_dim` pair
+/// bound, `ext_addr` the position offset (all three are free on
+/// VEC_POST; see the `VecKind::RoPE` doc).
+fn rope_uop(dst: u8, src: u8, m: u16, n: u16, d_h: u32, rope_dim: u32, pos: u32) -> MicroOp {
+    let mut u = MicroOp::vec_post(dst, src, VecKind::RoPE, 0, m, n);
+    u.k_t = (d_h / 2).trailing_zeros() as u16;
+    u.k_off = rope_dim as u16;
+    u.ext_addr = pos;
+    u
+}
+
 /// Per-uop busy cycles (doc §5.2 model estimate).
 fn uop_busy(u: &MicroOp, cfg: &HwConfig) -> u64 {
     match u.kind {
@@ -1700,7 +1930,10 @@ fn uop_busy(u: &MicroOp, cfg: &HwConfig) -> u64 {
                 Ok(VecKind::ScaleShift)
                 | Ok(VecKind::Silu)
                 | Ok(VecKind::SwiGLU)
-                | Ok(VecKind::Extend) => m * chunks,
+                | Ok(VecKind::Extend)
+                | Ok(VecKind::Relu2)
+                | Ok(VecKind::RoPE)
+                | Ok(VecKind::Add) => m * chunks,
                 // RmsNorm row: P1 (chunks) + divider + isqrt + P2 (chunks);
                 // the wide-strip modes split that across per-row uops (the
                 // COMPUTE uop carries the one-shot divider + isqrt).
@@ -1966,6 +2199,8 @@ mod tests {
             heads: 2,
             weight: Precision::Int8,
             act: Precision::Int8,
+            kv_heads: None,
+            rope_dim: None,
         }])
         .expect("schedules");
         s.verify(&e2e_cfg()).expect("legal");
@@ -2049,6 +2284,7 @@ mod tests {
                 in1_bits: 16,
                 in2_bits: 0,
                 out_bits: 16,
+                pos: 0,
             })
         };
         let ops = vec![
@@ -2108,6 +2344,7 @@ mod tests {
             in1_bits: 8,
             in2_bits: 0,
             out_bits: 8,
+            pos: 0,
         });
         let err = schedule(&program, &plan, &e2e_cfg()).expect_err("must bail");
         assert!(

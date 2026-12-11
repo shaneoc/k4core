@@ -79,6 +79,12 @@ pub fn build_seq(ctx: &mut Context, uop_count: u32) -> Result<()> {
     let o_vec_dst = b.output("vec_dst", 3)?;
     let o_vec_src = b.output("vec_src", 3)?;
     let o_vec_flags = b.output("vec_flags", 8)?;
+    // RoPE VEC_POST parameters (doc §4.3): the op's `k_t` (FREQ ROM class
+    // log2(d_h/2)), `k_off` (rope_dim) and `ext_addr` (pos_offset) — free
+    // fields for VEC_POST, zero for every other vec op.
+    let o_vec_kt = b.output("vec_kt", 16)?;
+    let o_vec_koff = b.output("vec_koff", 16)?;
+    let o_vec_pos = b.output("vec_pos", 32)?;
     let o_dma_go = b.output("dma_go", 1)?;
     let o_dma_op = b.output("dma_op", 1)?;
     let o_dma_bank = b.output("dma_bank", 3)?;
@@ -425,6 +431,14 @@ pub fn build_seq(ctx: &mut Context, uop_count: u32) -> Result<()> {
     let vsrc_q = b.reg_finish(h_vsrc, &d_src3)?;
     let h_vf = b.reg_new("vec_flags_q", Word::from_u64(0, 8), Some(vec_launch))?;
     let vf_q = b.reg_finish(h_vf, &d_flags)?;
+    // RoPE VEC_POST parameters (free fields, zero for other vec ops):
+    // k_t = FREQ ROM class, k_off = rope_dim, ext_addr = pos_offset.
+    let h_vkt = b.reg_new("vec_kt_q", Word::from_u64(0, 16), Some(vec_launch))?;
+    let vkt_q = b.reg_finish(h_vkt, &d_kt)?;
+    let h_vkoff = b.reg_new("vec_koff_q", Word::from_u64(0, 16), Some(vec_launch))?;
+    let vkoff_q = b.reg_finish(h_vkoff, &d_stride)?;
+    let h_vpos = b.reg_new("vec_pos_q", Word::from_u64(0, 32), Some(vec_launch))?;
+    let vpos_q = b.reg_finish(h_vpos, &d_ext)?;
 
     let h_dop = b.reg_new("dma_op_q", Word::from_u64(0, 1), Some(dma_launch))?;
     let dop_q = b.reg_finish(h_dop, &is_store)?;
@@ -486,6 +500,9 @@ pub fn build_seq(ctx: &mut Context, uop_count: u32) -> Result<()> {
     b.drive_output(o_vec_dst, &vdst_q)?;
     b.drive_output(o_vec_src, &vsrc_q)?;
     b.drive_output(o_vec_flags, &vf_q)?;
+    b.drive_output(o_vec_kt, &vkt_q)?;
+    b.drive_output(o_vec_koff, &vkoff_q)?;
+    b.drive_output(o_vec_pos, &vpos_q)?;
     b.drive_output(o_dma_go, &dma_go_q)?;
     b.drive_output(o_dma_op, &dop_q)?;
     b.drive_output(o_dma_bank, &dbank_q)?;

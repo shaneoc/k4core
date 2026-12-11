@@ -1,0 +1,82 @@
+# Fast sim/test path (AGENTS.md): one Llama-style pre-norm block at
+# m=32 tokens, d=64 embedding — GQA attention with partial RoPE and
+# residual skips around both sub-layers.
+#
+# Fit notes (doc §5.2, `ir::tiling`):
+# - FusedAttention{m=32, d=64, heads=4, kv_heads=2} needs pe_rows >= 32
+#   and pe_cols >= 32 (the P8/K^T8 A-stores are m wide, the S/P regions
+#   are m x m bank-wide C rows) and d_h = 16 <= pe_rows/pe_cols (the QKV
+#   output width and the quantized q8/k8/v8 A-slices); d is unbounded.
+#   GQA keeps K/V at kv_heads*d_h = 32 wide: the (heads - kv_heads)
+#   group followers skip their K/V matmul and re-pack chain.
+# - The inline RoPE (rope_dim = 8, Qwen-style partial) is single-shot per
+#   (m, d_h) head region in the A bank: d_h = 16 <= pe_rows and
+#   m = 32 <= a_depth (the pipe's pair index is the A-row column and its
+#   position the A-row row — no offsets, doc §4.3).
+# - SwiGLU{m=32, n=32} keeps the FFN projections at k2 = 2n = 64, which
+#   k-tiles on any array; the output projection (MatMul 32x64x32)
+#   restores the d=64 width.
+# - The residual saves (slots 0/1) pin A-bank tenants across the
+#   attention and FFN schedules; their A-stores are lazy (eviction-
+#   driven), and the residual adds run as the in-bank two-bank Add.
+# - DSE: every (pe_rows >= 32, pe_cols >= 32) grid point is feasible; the
+#   sweep still selects 64x64 (it amortizes the k-sweep) and trades SRAM
+#   size and bus width within the budget.
+
+[meta]
+description = "llama-style pre-norm block (m=32, d=64): GQA + partial RoPE + residuals + SwiGLU"
+
+[[model]]
+name = "llama_block"
+seed = 7
+
+  [[model.layers]]
+  kind = "ResidualSave"
+  slot = 0
+
+  [[model.layers]]
+  kind = "RmsNorm"
+  m = 32
+  n = 64
+
+  [[model.layers]]
+  kind = "FusedAttention"
+  m = 32
+  d = 64
+  heads = 4
+  kv_heads = 2
+  rope_dim = 8
+  weight = "Int8"
+  act = "Int8"
+
+  [[model.layers]]
+  kind = "ResidualAdd"
+  slot = 0
+
+  [[model.layers]]
+  kind = "ResidualSave"
+  slot = 1
+
+  [[model.layers]]
+  kind = "RmsNorm"
+  m = 32
+  n = 64
+
+  [[model.layers]]
+  kind = "SwiGLU"
+  m = 32
+  n = 32
+  weight = "Int8"
+  act = "Int8"
+
+  [[model.layers]]
+  kind = "MatMul"
+  m = 32
+  n = 64
+  k = 32
+  weight = "Int8"
+  act = "Int8"
+
+  [[model.layers]]
+  kind = "ResidualAdd"
+  slot = 1

@@ -51,6 +51,8 @@ fn block_model() -> ModelGraph {
                 heads: 4,
                 weight: p,
                 act: p,
+                kv_heads: None,
+                rope_dim: None,
             },
             LayerSpec::SwiGLU {
                 m: 32,

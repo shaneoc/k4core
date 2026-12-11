@@ -88,6 +88,26 @@ pub enum VecKind {
     /// Sign-extend an A-bank region (Int8) into a C-bank region (Int32).
     /// Pure data movement (no math); `src` is the A bank, `dst` the C bank.
     Extend = 6,
+    /// Squared ReLU, in place on the C bank (`src == dst`): the Int8 value
+    /// of the C word is squared, shifted (round-half-up via `shift`), and
+    /// clamped to Int8 (see `ir::fp::relu2`).
+    Relu2 = 7,
+    /// Rotary position embedding, in place on the A bank (`src == dst`):
+    /// each pair of adjacent bytes (2i, 2i+1) with 2i < `rope_dim` is
+    /// rotated by the position-dependent angle (see `ir::fp::rope_row`);
+    /// bytes at index >= `rope_dim` pass through unchanged. ONE (m, n)
+    /// strip only (no m/n strips): the pipe's pair index is the lane's
+    /// A-row column and its position the A-row row, so the region must
+    /// fit one A strip (n <= pe_rows, m <= a_depth — `vec_fit`). The op's
+    /// `k_t`/`k_off`/`ext_addr` fields carry `log2(n / 2)` (the FREQ ROM
+    /// class; n == the head dimension d_h), `rope_dim`, and `pos_offset`
+    /// respectively (all are free for VEC_POST).
+    RoPE = 8,
+    /// Element-wise Int8 add, in place on the destination A bank
+    /// (`out == in2`): `y8 = clamp8(in1 + in2)` with `in1` read from the
+    /// `src` A bank and `in2` from the `dst` A bank (two distinct banks,
+    /// the SwiGLU two-bank pattern with an A source).
+    Add = 9,
 }
 
 impl VecKind {
@@ -100,6 +120,9 @@ impl VecKind {
             4 => Ok(VecKind::Transpose),
             5 => Ok(VecKind::SwiGLU),
             6 => Ok(VecKind::Extend),
+            7 => Ok(VecKind::Relu2),
+            8 => Ok(VecKind::RoPE),
+            9 => Ok(VecKind::Add),
             other => bail!("invalid vec op {other}"),
         }
     }

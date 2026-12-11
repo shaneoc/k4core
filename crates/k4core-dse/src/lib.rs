@@ -174,10 +174,18 @@ enum Reject {
 fn evaluate(cfg: &HwConfig, model: &ModelGraph, tech: &TechSpec) -> Result<Candidate, Reject> {
     let mut rows = Vec::with_capacity(model.layers.len());
     let mut dma = 0u64;
+    // The forward running (rows, cols) shape: shape-preserving layers
+    // (residuals) report it as their `in_shape`.
+    let mut running = (0u32, 0u32);
     for (i, layer) in model.layers.iter().enumerate() {
-        let row = layer_row(i, layer, cfg, tech).map_err(|e| Reject::Fit(e.to_string()))?;
+        let row =
+            layer_row(i, layer, running, cfg, tech).map_err(|e| Reject::Fit(e.to_string()))?;
         dma += row.dma_bytes;
         rows.push(row);
+        let out = layer.output_shape();
+        if out != (0, 0) {
+            running = out;
+        }
     }
     let area = area(cfg, tech);
     if area.die > tech.max_die_area_um2() {
@@ -516,6 +524,8 @@ mod tests {
                 heads: 4,
                 weight: Precision::Int8,
                 act: Precision::Int8,
+                kv_heads: None,
+                rope_dim: None,
             }],
         };
         let err = explore(&m, &tech(16.0)).expect_err("infeasible");

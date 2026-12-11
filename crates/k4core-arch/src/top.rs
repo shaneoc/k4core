@@ -58,6 +58,7 @@ pub fn build_npu(ctx: &mut Context, cfg: &HwConfig, uop_count: u32) -> Result<()
     let o_req_addr = b.output("dma_req_addr", 32)?;
     let o_req_we = b.output("dma_req_we", 1)?;
     let o_req_data = b.output("dma_req_data", bus)?;
+    let o_req_be = b.output("dma_req_be", bus / 8)?;
     let o_halt = b.output("halt", 1)?;
     let o_arr_busy = b.output("array_busy", 1)?;
     let o_dma_busy = b.output("dma_busy", 1)?;
@@ -90,6 +91,9 @@ pub fn build_npu(ctx: &mut Context, cfg: &HwConfig, uop_count: u32) -> Result<()
         ("vec_dst", placeholder(&mut b, &mut ph, 3)?),
         ("vec_src", placeholder(&mut b, &mut ph, 3)?),
         ("vec_flags", placeholder(&mut b, &mut ph, 8)?),
+        ("vec_kt", placeholder(&mut b, &mut ph, 16)?),
+        ("vec_koff", placeholder(&mut b, &mut ph, 16)?),
+        ("vec_pos", placeholder(&mut b, &mut ph, 32)?),
         ("dma_go", placeholder(&mut b, &mut ph, 1)?),
         ("dma_op", placeholder(&mut b, &mut ph, 1)?),
         ("dma_bank", placeholder(&mut b, &mut ph, 3)?),
@@ -197,6 +201,9 @@ pub fn build_npu(ctx: &mut Context, cfg: &HwConfig, uop_count: u32) -> Result<()
         "vec_dst",
         "vec_src",
         "vec_flags",
+        "vec_kt",
+        "vec_koff",
+        "vec_pos",
         "dma_go",
         "dma_op",
         "dma_bank",
@@ -228,6 +235,7 @@ pub fn build_npu(ctx: &mut Context, cfg: &HwConfig, uop_count: u32) -> Result<()
     b.drive_output(o_req_addr, &icore.out("dma_req_addr")?)?;
     b.drive_output(o_req_we, &icore.out("dma_req_we")?)?;
     b.drive_output(o_req_data, &icore.out("dma_req_data")?)?;
+    b.drive_output(o_req_be, &icore.out("dma_req_be")?)?;
     b.drive_output(o_halt, &iseq.out("halt")?)?;
     b.drive_output(o_arr_busy, &icore.out("arr_busy")?)?;
     b.drive_output(o_dma_busy, &icore.out("dma_busy")?)?;

@@ -35,8 +35,19 @@ pub fn build_exp_lut() -> [u32; 256] {
     lut
 }
 
+/// RoPE base (the spec constant; `theta_i = base^(-2i/d_h)` per head pair
+/// `i`). Documented like the LUT scales: one base for all builds.
+pub const ROPE_THETA_BASE: f64 = 10_000.0;
+/// The SIN ROM's full-circle index space (Q10.2 angles: 1024 = 2*pi).
+pub const ROPE_ANGLES: u32 = 1024;
+/// The FREQ ROM's fixed-point scale: `F_i = round((1024/2pi) * theta_i *
+/// 2^26)`, so the angle index is `((pos * F_i) >> 26) & 1023`.
+pub const ROPE_FREQ_SCALE: u32 = 26;
+
 static SILU_LUT: OnceLock<[u16; 1024]> = OnceLock::new();
 static EXP_LUT: OnceLock<[u32; 256]> = OnceLock::new();
+static ROPE_SIN_LUT: OnceLock<[i16; 1024]> = OnceLock::new();
+static ROPE_FREQ_ROM: OnceLock<[u64; 512]> = OnceLock::new();
 
 pub fn silu_lut() -> &'static [u16; 1024] {
     SILU_LUT.get_or_init(build_silu_lut)
@@ -44,6 +55,64 @@ pub fn silu_lut() -> &'static [u16; 1024] {
 
 pub fn exp_lut() -> &'static [u32; 256] {
     EXP_LUT.get_or_init(build_exp_lut)
+}
+
+/// LUT for the RoPE angle sine, Q1.14 signed (`x` represents `x/16384`,
+/// so 1.0 = 16384 and the rotation rounding term is `+8192 = 2^13`).
+///
+/// `ROPE_SIN_LUT[a] = round(16384 * sin(2*pi*a/1024))`, a in 0..1024
+/// (values in [-16384, 16383], fitting i16). The cosine is the same ROM at
+/// `(a + 256) mod 1024` (sin(x + pi/2)).
+pub fn build_rope_sin_lut() -> [i16; 1024] {
+    let mut lut = [0i16; 1024];
+    for (a, slot) in lut.iter_mut().enumerate() {
+        let v = 16384.0 * ((2.0 * std::f64::consts::PI * a as f64 / 1024.0).sin());
+        *slot = v.round() as i16;
+    }
+    lut
+}
+
+pub fn rope_sin_lut() -> &'static [i16; 1024] {
+    ROPE_SIN_LUT.get_or_init(build_rope_sin_lut)
+}
+
+/// The RoPE frequency of intra-head pair `i` of a head of dimension
+/// `head_dim` (a power of two in 2..=128): the fixed-point value
+/// `F_i = round((1024/2*pi) * theta_base^(-2*i/head_dim) * 2^26)`. The
+/// angle index for position `pos` is `((pos * F_i) >> 26) & 1023`.
+pub fn rope_freq(i: u32, head_dim: u32) -> i64 {
+    assert!(
+        head_dim >= 2 && head_dim.is_power_of_two() && head_dim <= 128 && (2 * i) < head_dim,
+        "rope_freq: head_dim={head_dim} pair={i} out of range"
+    );
+    let theta = ROPE_THETA_BASE.powf((-2.0 * (i as f64)) / (head_dim as f64));
+    ((1024.0 / (2.0 * std::f64::consts::PI)) * theta * 2.0f64.powi(ROPE_FREQ_SCALE as i32)).round()
+        as i64
+}
+
+/// The inlined FREQ ROM of the vector pipe: `ROM[(log2(d_h/2)) << 6 | i]
+/// = rope_freq(i, d_h)` for `d_h in {2, 4, ..., 128}` (class `e =
+/// log2(d_h/2)` in 0..7) and `i in 0..64`; entries beyond a class's
+/// `d_h/2` pairs are unused zeros, and block 7 (d_h = 256, unsupported)
+/// is all zero. 34-bit values (max ~1.09e10 at pair 0).
+pub fn build_rope_freq_rom() -> [u64; 512] {
+    let mut rom = [0u64; 512];
+    for (e, slot_e) in rom.chunks_exact_mut(64).enumerate() {
+        let d_h = 1u32 << (e + 1); // e=0 -> 2, e=6 -> 128
+        if d_h > 128 {
+            continue; // reserved block (d_h = 256 unsupported)
+        }
+        for (i, slot) in slot_e.iter_mut().enumerate() {
+            if 2 * (i as u32) < d_h {
+                *slot = rope_freq(i as u32, d_h) as u64;
+            }
+        }
+    }
+    rom
+}
+
+pub fn rope_freq_rom() -> &'static [u64; 512] {
+    ROPE_FREQ_ROM.get_or_init(build_rope_freq_rom)
 }
 
 fn sigmoid(x: f64) -> f64 {
@@ -155,6 +224,92 @@ pub fn swiglu(gate16: i32, up8: i32) -> i32 {
     let g = clamp_to(gate16, 16) as i64;
     let u = clamp_to(up8, 8) as i64;
     clamp_to(((g * u + (1 << 14)) >> 15) as i32, 8)
+}
+
+/// Squared ReLU in the Int8 domain: `y = 0` for `x <= 0`, else
+/// `clamp8(((x * x) + (1 << (shift - 1))) >> shift)` (round-half-up on the
+/// truncating shift; `shift == 0` is a plain clamp of `x * x`). `x` is the
+/// Int8 value read from the C word (clamped, like `silu16` clamps to 16).
+///
+/// The RTL lane mirrors this exactly: `sq = sext(x8) * sext(x8)` (i32),
+/// `t = sq + (shift != 0) * (1 << (shift - 1))`, `y = clamp8(ashr(t,
+/// shift))`, `0` when `x8 <= 0`.
+pub fn relu2(x: i32, shift: u32) -> i32 {
+    let x8 = clamp_to(x, 8) as i64;
+    if x8 <= 0 {
+        return 0;
+    }
+    let s = shift.min(31);
+    let sq = x8 * x8;
+    if s == 0 {
+        clamp_to(sq as i32, 8)
+    } else {
+        clamp_to(((sq + (1i64 << (s - 1))) >> s) as i32, 8)
+    }
+}
+
+/// Element-wise Int8 add: `clamp8(a + b)` (the residual-skip op; `a`, `b`
+/// are Int8 values, clamped like every other Int8-domain op).
+pub fn add8(a: i32, b: i32) -> i32 {
+    clamp_to(clamp_to(a, 8) + clamp_to(b, 8), 8)
+}
+
+/// One RoPE row (doc §2.2/§4.3): rotate each adjacent pair (2i, 2i+1) of
+/// the `head_dim` Int8 values for `2i < rope_dim` by the position angle of
+/// intra-head pair `i`, leaving `rope_dim` and above unchanged.
+///
+/// `a_i = ((pos * F_i) >> 26) & 1023` with `F_i = rope_freq(i, head_dim)`,
+/// `s = SIN[a_i]`, `c = SIN[(a_i + 256) & 1023]` (Q1.14):
+/// - even 2i:    `y0 = clamp8(((x0*c - x1*s) + 8192) >> 14)`
+/// - odd  2i+1:  `y1 = clamp8(((x1*c + x0*s) + 8192) >> 14)`
+///
+/// `pos` is the 16-bit position (row + pos_offset mod 2^16, the pipe's
+/// `pos` field). `rope_dim` is even and <= `head_dim` (full RoPE at
+/// `rope_dim == head_dim`; Qwen-style partial RoPE below it).
+pub fn rope_row(row: &[i32], pos: u32, head_dim: u32, rope_dim: u32) -> Vec<i32> {
+    assert_eq!(
+        row.len() as u32,
+        head_dim,
+        "rope_row: row width {len} != head_dim",
+        len = row.len()
+    );
+    let sin = rope_sin_lut();
+    let mut out = vec![0i32; row.len()];
+    let pos = (pos & 0xFFFF) as i64;
+    for (j, &xj) in row.iter().enumerate() {
+        if (j as u32) >= rope_dim {
+            out[j] = xj; // partial RoPE: pass-through
+            continue;
+        }
+        let i = (j / 2) as u32;
+        let f = rope_freq(i, head_dim);
+        let a = (((pos * f) >> ROPE_FREQ_SCALE) & (ROPE_ANGLES as i64 - 1)) as usize;
+        let s = sin[a] as i64;
+        let c = sin[((a + 256) & (ROPE_ANGLES as usize - 1)) as usize] as i64;
+        let x0 = if j % 2 == 0 { xj } else { row[j - 1] } as i64;
+        let x1 = if j % 2 == 0 { row[j + 1] } else { xj } as i64;
+        // The lane computes xj*c ± partner*s: even lanes subtract the
+        // (j+1) partner, odd lanes add the (j-1) partner.
+        let partner = if j % 2 == 0 { x1 } else { x0 };
+        let t = if j % 2 == 0 {
+            (x0 * c - x1 * s) + 8192
+        } else {
+            (x1 * c + x0 * s) + 8192
+        };
+        debug_assert_eq!(
+            t,
+            (xj as i64) * c
+                + if j % 2 == 0 {
+                    -partner * s
+                } else {
+                    partner * s
+                }
+                + 8192,
+            "rope_row lane-form mismatch at {j}"
+        );
+        out[j] = clamp_to((t >> 14) as i32, 8);
+    }
+    out
 }
 
 /// Integer square root (restoring, bit-by-bit).
@@ -310,6 +465,117 @@ mod tests {
         );
         assert_eq!(swiglu(0, 127), 0);
         assert_eq!(swiglu(-32768, 127), -127);
+    }
+
+    #[test]
+    fn relu2_values() {
+        // x <= 0: zero
+        assert_eq!(relu2(0, 3), 0);
+        assert_eq!(relu2(-128, 3), 0);
+        assert_eq!(relu2(-1, 0), 0);
+        // shift 0: clamp(x^2) — 11^2 = 121, 12^2 = 144 clamps to 127
+        assert_eq!(relu2(1, 0), 1);
+        assert_eq!(relu2(11, 0), 121);
+        assert_eq!(relu2(12, 0), 127);
+        assert_eq!(relu2(127, 0), 127);
+        // round-half-up: x=3, shift=2: 9 + 2 = 11, 11 >> 2 = 2
+        assert_eq!(relu2(3, 2), 2);
+        // x=7, shift=3: 49 + 4 = 53, 53 >> 3 = 6
+        assert_eq!(relu2(7, 3), 6);
+        // x=2, shift=1: 4 + 1 = 5, 5 >> 1 = 2
+        assert_eq!(relu2(2, 1), 2);
+        // x=1, shift=5: 1 + 16 = 17, 17 >> 5 = 0 (rounds down, stays 0)
+        assert_eq!(relu2(1, 5), 0);
+        // the Int8 clamp of the input: out-of-domain words read as Int8
+        assert_eq!(relu2(300, 2), relu2(clamp_to(300, 8), 2));
+        // monotone non-decreasing on [0, 127]
+        let mut prev = -1i32;
+        for x in 0..=127i32 {
+            let y = relu2(x, 3);
+            assert!(y >= prev, "relu2({x}) = {y} < {prev}");
+            prev = y;
+        }
+    }
+
+    #[test]
+    fn add8_values() {
+        assert_eq!(add8(1, 2), 3);
+        assert_eq!(add8(-128, 127), -1);
+        assert_eq!(add8(100, 100), 127, "clamps high");
+        assert_eq!(add8(-100, -100), -128, "clamps low");
+        assert_eq!(add8(300, 1), add8(127, 1), "inputs clamp to Int8");
+    }
+
+    #[test]
+    fn rope_lut_properties() {
+        let sin = build_rope_sin_lut();
+        // quarter-turn marks (Q1.14: 1.0 = 16384)
+        assert_eq!(sin[0], 0);
+        assert_eq!(sin[256], 16384, "sin(pi/2) = +1");
+        assert_eq!(sin[512], 0);
+        assert_eq!(sin[768], -16384, "sin(3pi/2) = -1");
+        // cos via the +256 rotation: cos(0) = 1, cos(pi/2) = 0
+        assert_eq!(sin[256], 16384);
+        assert_eq!(sin[512], 0);
+        // monotone on [0, 256]
+        assert!(sin[..257].windows(2).all(|w| w[0] <= w[1]));
+
+        let rom = build_rope_freq_rom();
+        // pair 0 of every class is the max (theta_0 = 1)
+        for e in 0..7 {
+            let d_h = 1u32 << (e + 1);
+            let f0 = rom[e * 64] as i64;
+            assert_eq!(f0, rope_freq(0, d_h));
+            assert!(f0 < 1i64 << 34, "F_0 fits 34 bits");
+            // frequencies decrease with the pair index (valid prefix)
+            let class = &rom[e * 64..e * 64 + (d_h / 2) as usize];
+            assert!(class.windows(2).all(|w| w[0] >= w[1]));
+            // unused tail is zero
+            assert!(rom[e * 64 + (d_h / 2) as usize..e * 64 + 64]
+                .iter()
+                .all(|&f| f == 0));
+        }
+        // block 7 (d_h = 256, unsupported) is reserved zero
+        assert!(rom[7 * 64..].iter().all(|&f| f == 0));
+        // d_h = 4 (e = 1): F_0 = round((1024/2pi) * 2^26),
+        // F_1 = F_0/100 (theta_1 = 10000^(-2/4) = 10000^(-1/2) = 0.01)
+        assert_eq!(rom[64], rope_freq(0, 4) as u64);
+        assert_eq!(rom[65], rope_freq(1, 4) as u64);
+        assert!(rom[64] > rom[65]);
+    }
+
+    #[test]
+    fn rope_row_values() {
+        // d_h = 4, full RoPE, pos = 0: every angle is 0 (s = 0, c = 16384),
+        // so the rotation is the identity: y = clamp8(x * 16384 >> 14) = x.
+        let row = [3i32, -5, 127, -128];
+        let y = rope_row(&row, 0, 4, 4);
+        assert_eq!(y, row);
+        // pos = 512 angles: a_i = (512 * F_i) >> 26 & 1023; for the pair-0
+        // frequency F_0 ~ 2^34/(2pi) * 512 / 2^26 = 512 * 1024/(2pi) / 2^... —
+        // check the rotate-by-90 deg case numerically instead: pick the pos
+        // that makes a_0 = 256 (sin = 1, cos = 0): a_0 = pos*F_0 >> 26 = 256.
+        let f0 = rope_freq(0, 4);
+        let pos = ((256i64 << ROPE_FREQ_SCALE) + f0 / 2) / f0; // round div
+        let row = [1i32, 2, 7, -3];
+        let y = rope_row(&row, pos as u32, 4, 4);
+        // pair 0 rotated 90 deg: y0 = -x1 = -2, y1 = x0 = 1
+        let a0 = (((pos * f0) >> ROPE_FREQ_SCALE) & 1023) as usize;
+        let sin = rope_sin_lut();
+        // (the division above lands on a_0 in {255, 256, 257}: use the LUT
+        // directly to assert the formula instead of the exact angle)
+        let s0 = sin[a0] as i64;
+        let c0 = sin[(a0 + 256) & 1023] as i64;
+        assert_eq!(y[0], clamp_to((((c0 - 2 * s0) + 8192) >> 14) as i32, 8));
+        assert_eq!(y[1], clamp_to((((2 * c0 + s0) + 8192) >> 14) as i32, 8));
+        // partial RoPE: rope_dim = 2 leaves dims 2, 3 untouched, and
+        // rotates pair 0 exactly like the full-RoPE result
+        let y2 = rope_row(&row, pos as u32, 4, 2);
+        assert_eq!(y2[2], 7);
+        assert_eq!(y2[3], -3);
+        assert_eq!(&y2[..2], &y[..2]);
+        // positions wrap at 2^16
+        assert_eq!(rope_row(&row, 1, 4, 4), rope_row(&row, 1 + 0x1_0000, 4, 4));
     }
 
     #[test]

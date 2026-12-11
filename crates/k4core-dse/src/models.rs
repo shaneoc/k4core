@@ -27,8 +27,13 @@ pub fn model_precision(model: &ModelGraph) -> Precision {
         let p = match layer {
             LayerSpec::MatMul { weight, .. }
             | LayerSpec::FusedAttention { weight, .. }
-            | LayerSpec::SwiGLU { weight, .. } => *weight,
-            LayerSpec::RmsNorm { .. } | LayerSpec::Softmax { .. } => continue,
+            | LayerSpec::SwiGLU { weight, .. }
+            | LayerSpec::Relu2FFN { weight, .. } => *weight,
+            LayerSpec::RmsNorm { .. }
+            | LayerSpec::Softmax { .. }
+            | LayerSpec::RoPE { .. }
+            | LayerSpec::ResidualSave { .. }
+            | LayerSpec::ResidualAdd { .. } => continue,
         };
         if rank(p) > rank(best) {
             best = p;
@@ -165,11 +170,14 @@ fn dma_cycles(bytes: u64, cfg: &HwConfig, tech: &TechSpec) -> u64 {
     bytes.div_ceil(bus_bytes).max(bw)
 }
 
-/// Fit + score one layer for a candidate (doc §6). The `Err` is the tile-fit
-/// rejection reason (the candidate is infeasible).
+/// Fit + score one layer for a candidate (doc §6). `in_shape` is the
+/// layer's running input shape (rows, cols) — shape-preserving layers
+/// (residuals) carry no shape of their own and report it here. The `Err`
+/// is the tile-fit rejection reason (the candidate is infeasible).
 pub fn layer_row(
     index: usize,
     layer: &LayerSpec,
+    in_shape: (u32, u32),
     cfg: &HwConfig,
     tech: &TechSpec,
 ) -> Result<LayerRow> {
@@ -248,9 +256,22 @@ pub fn layer_row(
             let compute = u64::from(*m) * softmax_row_cycles(*n, cfg, lanes);
             Ok(row("Softmax", format!("{}x{}", m, n), compute, 0, 2))
         }
-        LayerSpec::FusedAttention { m, d, heads, .. } => {
+        LayerSpec::FusedAttention {
+            m,
+            d,
+            heads,
+            kv_heads,
+            rope_dim,
+            ..
+        } => {
             attention_fit(*m, *d, *heads, cfg)?;
+            if rope_dim.is_some() {
+                // Inline RoPE rotates each (m, d_h) head region in the A
+                // bank (Q per head, K per KV group).
+                vec_fit(VecKind::RoPE, *m, *d / *heads, cfg)?;
+            }
             let d_h = *d / heads;
+            let kv_heads = kv_heads.unwrap_or(*heads);
             // The four matmul families (QKV, S, O, Y) each 3D-tile their own
             // shape (QKV k-tiles at k=d, O k-tiles at k=m).
             let tq = matmul_tiles(*m, d_h, *d, cfg)?; // QKV
@@ -267,21 +288,43 @@ pub fn layer_row(
                 + sum_tiles(*m, *m, &to, cfg) // O (k=m)
                 + u64::from(*m) * chunks(d_h, lanes) // SS o8
                 + sum_tiles(*m, d_h, &ty, cfg); // Y (k=d_h)
-            let compute = u64::from(*heads) * per_head + u64::from(*m) * chunks(*d, lanes); // final SS y8
-                                                                                            // Wide Y (d > pe_cols) stages its (m,n) strips in a CSlot
-                                                                                            // region: head 0 C-stores them and each later head C-loads the
-                                                                                            // running sum before accumulating (one C DMA uop per strip each
-                                                                                            // way) — (2·heads−1)·4·m·d extra bytes. A narrow Y accumulates
-                                                                                            // in the C bank (no C traffic).
+                                                // GQA: K/V are projected once per KV group (kv_heads of them),
+                                                // so the (heads - kv_heads) group followers skip the K/V
+                                                // matmuls, the K^T re-pack chain, and the K/V quantization.
+                                                // With kv_heads == heads the delta vanishes (the legacy form).
+            let kv_delta_compute = 2 * sum_tiles(*m, *d, &tq, cfg) // K + V (k=d)
+                + 3 * u64::from(*m) * chunks(d_h, lanes) // SS k8, SS v8, Extend
+                + u64::from(*m) * u64::from(d_h) // Transpose
+                + u64::from(d_h) * chunks(*m, lanes); // SS(0) (d_h,m)
+                                                      // K+V unit cost in the nops model: the K/V sub-tile uops plus
+                                                      // the re-pack/quant ops (SS k8, SS v8, Extend, Transpose,
+                                                      // SS ktr, the ktr8/v8 A-stores + W-loads).
+            let kvu = 2 * (tq.m_tiles * tq.n_tiles * tq.k_tiles) + 8;
+            let mut compute = u64::from(*heads) * per_head
+                - u64::from(heads - kv_heads) * kv_delta_compute
+                + u64::from(*m) * chunks(*d, lanes); // final SS y8
+                                                     // Inline RoPE: one (m, d_h) pipe pass per Q head and per K
+                                                     // group (in place on the A bank: no off-chip traffic).
+            let mut nops_extra = 0u32;
+            if rope_dim.is_some() {
+                compute += u64::from(heads + kv_heads) * u64::from(*m) * chunks(d_h, lanes);
+                nops_extra = heads + kv_heads;
+            }
+            // Wide Y (d > pe_cols) stages its (m,n) strips in a CSlot
+            // region: head 0 C-stores them and each later head C-loads the
+            // running sum before accumulating (one C DMA uop per strip each
+            // way) — (2·heads−1)·4·m·d extra bytes. A narrow Y accumulates
+            // in the C bank (no C traffic).
             let wide_y = *d > cfg.pe_cols;
             let y_c_bytes = if wide_y {
                 (2 * u64::from(*heads) - 1) * u64::from(*m) * u64::from(*d) * 4
             } else {
                 0
             };
+            let kv_d = u64::from(kv_heads * d_h);
             let bytes = u64::from(*m) * u64::from(*d)
-                + 4 * u64::from(*d) * u64::from(*d)
-                + 4 * u64::from(*m) * u64::from(*d)
+                + 2 * u64::from(*d) * (u64::from(*d) + kv_d) // Wq/Wo full, Wk/Wv grouped
+                + 2 * u64::from(*m) * (u64::from(*d) + kv_d) // Q/Y per head, K/V per group
                 + y_c_bytes;
             // nops: the four matmul families (A/W/compute per sub-tile)
             // plus the vector ops and A->W re-pack DMAs, per head.
@@ -296,10 +339,70 @@ pub fn layer_row(
             };
             Ok(row(
                 "FusedAttention",
-                format!("m={} d={} h={}", m, d, heads),
+                format!("m={} d={} h={} kv={}", m, d, heads, kv_heads),
                 compute,
                 bytes,
-                *heads * (3 * subs + 11) + 3 + y_c_nops,
+                *heads * (3 * subs + 11) + 3 + y_c_nops + nops_extra - (heads - kv_heads) * kvu,
+            ))
+        }
+        LayerSpec::Relu2FFN { m, n, k, .. } => {
+            let tu = matmul_tiles(*m, *n, *k, cfg)?; // H = X·W_up (m,n,k)
+            let td = matmul_tiles(*m, *k, *n, cfg)?; // Y = H·W_down (m,k,n)
+            vec_fit(VecKind::Relu2, *m, *n, cfg)?;
+            let sub_u = tu.m_tiles * tu.n_tiles * tu.k_tiles;
+            let sub_d = td.m_tiles * td.n_tiles * td.k_tiles;
+            let compute = sum_tiles(*m, *k, &tu, cfg)
+                + sum_tiles(*m, *n, &td, cfg)
+                + u64::from(*m) * chunks(*n, lanes); // Relu2 pass (SS/Extend ride along)
+            let bytes = u64::from(*m) * u64::from(*k)
+                + 2 * u64::from(*n) * u64::from(*k) // W_up (k×n) + W_down (n×k)
+                + u64::from(*m) * u64::from(*k); // Y output
+            Ok(row(
+                "Relu2FFN",
+                format!("{}x{}x{}", m, n, k),
+                compute,
+                bytes,
+                3 * sub_u + 3 * sub_d + 5,
+            ))
+        }
+        LayerSpec::RoPE { m, d, heads, .. } => {
+            let d_h = *d / heads;
+            vec_fit(VecKind::RoPE, *m, d_h, cfg)?;
+            // One (m, d_h) A-bank pipe pass per head (in place: no
+            // off-chip traffic).
+            let compute = u64::from(*m) * chunks(*d, lanes);
+            Ok(row(
+                "RoPE",
+                format!("{}x{} h={}", m, d, heads),
+                compute,
+                0,
+                3 * heads,
+            ))
+        }
+        LayerSpec::ResidualSave { slot } => {
+            // Liveness is the scheduler's (lazy A-stores); the save
+            // itself is free (at most a domain move).
+            Ok(row(
+                "ResidualSave",
+                format!("{}x{} slot={}", in_shape.0, in_shape.1, slot),
+                0,
+                0,
+                0,
+            ))
+        }
+        LayerSpec::ResidualAdd { slot } => {
+            let (m, n) = in_shape;
+            vec_fit(VecKind::Add, m, n, cfg)?;
+            // One two-bank A pipe pass (A-load both operands, add,
+            // A-store the result); the operand traffic is the
+            // approximation's usual blind spot (documented, as RmsNorm).
+            let compute = u64::from(m) * chunks(n, lanes);
+            Ok(row(
+                "ResidualAdd",
+                format!("{}x{} slot={}", m, n, slot),
+                compute,
+                0,
+                3,
             ))
         }
     }
@@ -393,6 +496,7 @@ mod tests {
                 weight: Precision::Int8,
                 act: Precision::Int8,
             },
+            (8, 8),
             &c,
             &t,
         )
@@ -413,6 +517,7 @@ mod tests {
         let ok = layer_row(
             0,
             &LayerSpec::RmsNorm { m: 32, n: 8 },
+            (32, 8),
             &cfg(8, 8, 16, 16, 16, 128),
             &t,
         );
@@ -421,6 +526,7 @@ mod tests {
         let bad = layer_row(
             0,
             &LayerSpec::RmsNorm { m: 600, n: 8 },
+            (600, 8),
             &cfg(8, 8, 16, 16, 16, 128),
             &t,
         );
@@ -439,7 +545,10 @@ mod tests {
                 heads: 4,
                 weight: Precision::Int8,
                 act: Precision::Int8,
+                kv_heads: None,
+                rope_dim: None,
             },
+            (32, 64),
             &cfg(8, 8, 64, 64, 64, 512),
             &t,
         );
@@ -452,7 +561,10 @@ mod tests {
                 heads: 4,
                 weight: Precision::Int8,
                 act: Precision::Int8,
+                kv_heads: None,
+                rope_dim: None,
             },
+            (32, 64),
             &cfg(64, 64, 64, 64, 64, 512),
             &t,
         );
@@ -481,7 +593,10 @@ mod tests {
                 heads: 2,
                 weight: Precision::Int8,
                 act: Precision::Int8,
+                kv_heads: None,
+                rope_dim: None,
             },
+            (8, 8),
             &cfg(8, 8, 64, 64, 64, 512),
             &t,
         );
@@ -497,7 +612,10 @@ mod tests {
                 heads: 2,
                 weight: Precision::Int8,
                 act: Precision::Int8,
+                kv_heads: None,
+                rope_dim: None,
             },
+            (8, 16),
             &cfg(8, 8, 64, 64, 64, 512),
             &t,
         )
@@ -519,6 +637,124 @@ mod tests {
         // dma = max(3200/64, ceil(3200/5)) = max(50, 640) = 640.
         assert_eq!(wide.dma_cycles, 640);
         assert_eq!(wide.cycles, 2 * 720 + 16 + 2 * 67);
+    }
+
+    #[test]
+    fn gqa_row_shares_kv_groups() {
+        let t = tech();
+        // m=32, d=64, heads=4, kv_heads=2 on the single-tile 64x64 config:
+        // the two group followers skip the K/V projections (2·199), the K^T
+        // re-pack chain (512 + 16) and the K/V quantization (96).
+        let r = layer_row(
+            0,
+            &LayerSpec::FusedAttention {
+                m: 32,
+                d: 64,
+                heads: 4,
+                weight: Precision::Int8,
+                act: Precision::Int8,
+                kv_heads: Some(2),
+                rope_dim: None,
+            },
+            (32, 64),
+            &cfg(64, 64, 64, 64, 64, 512),
+            &t,
+        )
+        .expect("fits");
+        // compute = 4·2906 [per head] − 2·1022 [KV delta] + 32 [final SS].
+        assert_eq!(r.compute, 4 * 2906 - 2 * 1022 + 32);
+        // Wk/Wv (64x32 each) and K/V (32x32 each) shrink with kv_d = 32:
+        // bytes = 32·64 + 2·64·96 + 2·32·96 = 20480.
+        assert_eq!(r.dma_bytes, 20480);
+        // nops = heads·(3·subs+11) + 3 − (heads−kv_heads)·(2·sub_tq+8)
+        //      = 4·23 + 3 − 2·10 = 75.
+        assert_eq!(r.nops, 75);
+        // dma = max(20480/64, ceil(20480/5)) = max(320, 4096) = 4096.
+        assert_eq!(r.dma_cycles, 4096);
+        assert_eq!(r.cycles, r.compute.max(r.dma_cycles) + 2 * 75);
+    }
+
+    #[test]
+    fn relu2ffn_row_hand_computed() {
+        let t = tech();
+        // Relu2FFN { m=8, n=16, k=8 } on 8x8: H = X·W_up (8,16,8) n-tiles 2
+        // (n=16 > pe_cols=8); Y = H·W_down (8,8,16) single-tiles.
+        let r = layer_row(
+            0,
+            &LayerSpec::Relu2FFN {
+                m: 8,
+                n: 16,
+                k: 8,
+                weight: Precision::Ternary,
+                act: Precision::Int8,
+            },
+            (8, 8),
+            &cfg(8, 8, 16, 16, 16, 128),
+            &t,
+        )
+        .expect("fits");
+        // compute = 32·2 [up, 1 m-k tile x2 n-tiles] + 32·2 [down, 2 k-tiles]
+        //          + 16 [Relu2: 8 rows x 2 chunks] = 144.
+        assert_eq!(r.compute, 144);
+        // bytes = A 8·8 + W_up 8·16 + W_down 16·8 + Y 8·8 = 384.
+        assert_eq!(r.dma_bytes, 384);
+        // nops = 3·2 [up] + 3·2 [down] + 5 [SS/Extend/Relu2/SS] = 17.
+        assert_eq!(r.nops, 17);
+        // dma = max(384/16, ceil(384/5)) = max(24, 77) = 77.
+        assert_eq!(r.dma_cycles, 77);
+        assert_eq!(r.cycles, 144 + 2 * 17);
+    }
+
+    #[test]
+    fn rope_and_residual_rows() {
+        let t = tech();
+        // Standalone RoPE (m=8, d=8, heads=2, partial rope_dim=4) on 8x8.
+        let rope = layer_row(
+            0,
+            &LayerSpec::RoPE {
+                m: 8,
+                d: 8,
+                heads: 2,
+                rope_dim: 4,
+                pos_offset: 3,
+            },
+            (8, 8),
+            &cfg(8, 8, 16, 16, 16, 128),
+            &t,
+        )
+        .expect("fits");
+        // One (m, d_h) A-bank pipe pass per head (in place: no off-chip
+        // traffic); the row cost is the full d width (both heads).
+        assert_eq!(rope.compute, 8);
+        assert_eq!(rope.dma_bytes, 0);
+        assert_eq!(rope.nops, 3 * 2);
+        assert_eq!(rope.cycles, 8 + 2 * 6);
+        // ResidualAdd over the running (8, 8) shape: one two-bank A pass.
+        let add = layer_row(
+            1,
+            &LayerSpec::ResidualAdd { slot: 0 },
+            (8, 8),
+            &cfg(8, 8, 16, 16, 16, 128),
+            &t,
+        )
+        .expect("fits");
+        assert_eq!(add.compute, 8);
+        assert_eq!(add.dma_bytes, 0);
+        assert_eq!(add.nops, 3);
+        assert_eq!(add.cycles, 8 + 6);
+        // ResidualSave is free (liveness is the scheduler's).
+        let save = layer_row(
+            0,
+            &LayerSpec::ResidualSave { slot: 0 },
+            (8, 8),
+            &cfg(8, 8, 16, 16, 16, 128),
+            &t,
+        )
+        .expect("fits");
+        assert_eq!(
+            (save.compute, save.dma_bytes, save.nops, save.cycles),
+            (0, 0, 0, 0)
+        );
     }
 
     #[test]

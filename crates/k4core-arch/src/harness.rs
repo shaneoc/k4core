@@ -9,8 +9,10 @@
 //! Request protocol (mirrors the core's registered request outputs):
 //! before each edge the harness feeds `dma_rdata` for the read that was
 //! issued on the previous cycle; after the edge it samples the
-//! registered `dma_req_*` — writes commit to `ext` immediately, reads
-//! arm the 1-cycle pending feed.
+//! registered `dma_req_*` — writes commit to `ext` immediately, gated by
+//! `dma_req_be` (store beats are zero-padded past the row's data bytes
+//! and a strided sub-store's beat may overrun the sub-row, so only the
+//! enabled bytes land), reads arm the 1-cycle pending feed.
 
 use anyhow::{anyhow, ensure, Result};
 use k4core_hdl::sim::CycleSim;
@@ -123,8 +125,20 @@ impl Harness {
                     .sim
                     .output("dma_req_data")
                     .ok_or_else(|| anyhow!("npu_top has no output `dma_req_data`"))?;
+                let be = self
+                    .sim
+                    .output("dma_req_be")
+                    .ok_or_else(|| anyhow!("npu_top has no output `dma_req_be`"))?;
                 let nb = (bus / 8) as usize;
                 for i in 0..nb {
+                    // Byte enables gate the commit: the store beat is
+                    // zero-padded past the row's data bytes and a strided
+                    // sub-store's beat may overrun the sub-row — only
+                    // enabled bytes land off-chip.
+                    let bit = (be.chunks[i / 64] >> (i % 64)) & 1;
+                    if bit == 0 {
+                        continue;
+                    }
                     let pos = 8 * i;
                     let chunk = pos / 64;
                     let shift = pos % 64;

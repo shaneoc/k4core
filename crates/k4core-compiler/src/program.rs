@@ -74,8 +74,16 @@ pub struct MatMul {
 
 /// One vector-post op (doc §4.3/§5.1). `in1`/`in2` are sub-viewed by
 /// `off1`/`off2` (row 0, column offset); the result lands in `out` at
-/// `off_out`. `shift` parameterizes `ScaleShift`/`Softmax`. `in2` is
-/// `0xFFFF..` (unset) for single-input ops.
+/// `off_out`. `shift` parameterizes `ScaleShift`/`Softmax` (and the
+/// round-half-up of `Relu2`). `in2` is `NO_TENSOR` for single-input ops.
+///
+/// Field reuse for `RoPE` (all other values carry the generic meaning):
+/// the region is one head's `d_h` columns at `off1` (`off2` carries
+/// `rope_dim`, the even pair bound — there is no in2 sub-view; `off_out`
+/// is the output sub-view, equal to `off1` for in-place RoPE), and `pos`
+/// is the position offset (the pipe computes
+/// `pos = (row + pos) mod 2^16`). The uop carries
+/// `k_t = log2(d_h/2)`, `k_off = rope_dim`, `ext_addr = pos`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VecOp {
     pub kind: VecKind,
@@ -91,6 +99,8 @@ pub struct VecOp {
     pub in1_bits: u32,
     pub in2_bits: u32,
     pub out_bits: u32,
+    /// RoPE position offset (0 for every other op kind).
+    pub pos: u32,
 }
 
 /// A primitive program op.
