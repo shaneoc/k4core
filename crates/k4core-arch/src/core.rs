@@ -286,7 +286,9 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     //             single-shot (m,n) region; the RoPE parameters ride in
     //             vec_kt/vec_koff/vec_pos, doc §2.2/§4.3),
     //         9 = Add (A->A: y8 = clamp8(in1 + in2), in1 from the src A
-    //             bank via the vrowa2 latch, in2 from the dst A bank).
+    //             bank via the vrowa2 latch, in2 from the dst A bank),
+    //         10 = L2Norm (C->C in place: the RmsNorm structure with the
+    //             constant 2^40 COMPUTE dividend and ss floor 1, doc §2.2).
     //
     // Row latches: v_rowc (cols x 32, C row), v_rowa (rows x 8, A row,
     // SwiGLU/RoPE/Add-dst), v_rowa2 (rows x 8, the OTHER A bank's row,
@@ -298,18 +300,19 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     // isqrt (fixed 32 steps, mirroring `ir::fp::isqrt` cycle-for-cycle) run
     // between the row phases.
     //
-    // Wide-strip mode (vec_flags, RmsNorm/Softmax regions wider than a bank
-    // row): one uop per row phase, the scalar row state held in the v_ss /
-    // v_mx / v_se and divider registers across strip uops —
+    // Wide-strip mode (vec_flags, RmsNorm/L2Norm/Softmax regions wider than
+    // a bank row): one uop per row phase, the scalar row state held in the
+    // v_ss / v_mx / v_se and divider registers across strip uops —
     //   0      legacy single-shot (all m rows in one uop, n <= bank row);
     //   RESET  clear the row accumulators (dataless launch);
-    //   ACCUM  pass 1: ss += Σx² (Rms) or mx = max(mx, x) (Smax);
+    //   ACCUM  pass 1: ss += Σx² (Rms/L2) or mx = max(mx, x) (Smax);
     //   ACCUM_SE pass 2: se += Σexp (Smax only);
-    //   COMPUTE enter DIV (then ISQ for Rms) once per row; the Rms divisor
-    //            is max(ss, n) (the golden's clamp, bit-identical);
-    //   APPLY  Rms: P2 scale+store; Smax: P3 normalize+store (P3 reads the
-    //            exp from the recomputed lane datapath, a pure function of
-    //            the held mx / the freshly loaded strip / the shift).
+    //   COMPUTE enter DIV (then ISQ for Rms/L2) once per row; the Rms/L2
+    //            divisor is max(ss, n) / max(ss, 1) (the golden's clamp,
+    //            bit-identical) with dividends n*2^40 / 2^40;
+    //   APPLY  Rms/L2: P2 scale+store; Smax: P3 normalize+store (P3 reads
+    //            the exp from the recomputed lane datapath, a pure function
+    //            of the held mx / the freshly loaded strip / the shift).
     // Softmax no longer runs the dead isqrt after its division.
     const V_IDLE: u32 = 0;
     const V_CHUNK: u32 = 1;
@@ -330,6 +333,7 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     const OP_RELU2: u32 = 7;
     const OP_ROPE: u32 = 8;
     const OP_ADD: u32 = 9;
+    const OP_L2N: u32 = 10;
 
     let log2l = u64::from(fp::floor_log2(u64::from(lanes)));
     let ab_rows = addr_bits(rows);
@@ -388,7 +392,7 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let h_vrow = b.reg_new("v_row", Word::from_u64(0, 16), None)?;
     let h_vch = b.reg_new("v_ch", Word::from_u64(0, 16), None)?;
     let h_vte = b.reg_new("v_te", Word::from_u64(0, 16), None)?;
-    let h_vss = b.reg_new("v_ss", Word::from_u64(0, 32), None)?; // RmsNorm sum of squares
+    let h_vss = b.reg_new("v_ss", Word::from_u64(0, 32), None)?; // RmsNorm/L2Norm sum of squares
     let h_vmx = b.reg_new("v_mx", Word::from_u64(0, 32), None)?; // Softmax row max
     let h_vse = b.reg_new("v_se", Word::from_u64(0, 32), None)?; // Softmax sum of exps
     let v_row = h_vrow.out();
@@ -431,8 +435,8 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let vout_words: Vec<Src> = h_vout.iter().map(|h| h.out()).collect();
 
     // Shared divider + isqrt (register state; steps below). 54-bit
-    // dividend/divisor: the RmsNorm dividend n*2^40 (n < 2^14) and the
-    // Softmax dividend (2^32 + se/2)*2^21 both fit 54 bits.
+    // dividend/divisor: the RmsNorm dividend n*2^40 (n < 2^14), the L2Norm
+    // dividend 2^40 and the Softmax dividend (2^32 + se/2)*2^21 all fit.
     let h_dn = b.reg_new("v_dn", Word::from_u64(0, 54), None)?;
     let h_dd = b.reg_new("v_dd", Word::from_u64(0, 54), None)?;
     let h_dwq = b.reg_new("v_dwq", Word::from_u64(0, 6), None)?;
@@ -473,10 +477,17 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let op_ss_q = onehot(&mut b, "vopsq", &v_op, OP_SS)?;
     let op_silu_q = onehot(&mut b, "voslq", &v_op, OP_SILU)?;
     let op_rms_q = onehot(&mut b, "vornq", &v_op, OP_RMS)?;
+    let op_l2n_q = onehot(&mut b, "vorlq", &v_op, OP_L2N)?;
     let op_smx_q = onehot(&mut b, "vosmq", &v_op, OP_SMX)?;
     let op_swi_q = onehot(&mut b, "voswq", &v_op, OP_SWI)?;
     let op_ext_q = onehot(&mut b, "voexq", &v_op, OP_EXT)?;
     let op_rms_now = onehot(&mut b, "vorsn", &op_now, OP_RMS)?;
+    let op_l2n_now = onehot(&mut b, "vorln", &op_now, OP_L2N)?;
+    // RmsNorm + L2Norm share the row-reduction path (sum-of-squares P1, the
+    // divider + isqrt, the P2 scale): only the COMPUTE dividend (n*2^40 vs
+    // the constant 2^40) and the ss floor (n vs 1) differ.
+    let op_rmsl_q = b.or_("v_rmslq", &op_rms_q, &op_l2n_q)?;
+    let op_rmsl_now = b.or_("v_rmsln", &op_rms_now, &op_l2n_now)?;
     let op_relu2_now = onehot(&mut b, "vor2n", &op_now, OP_RELU2)?;
     let op_rope_now = onehot(&mut b, "vorpn", &op_now, OP_ROPE)?;
     let op_add_now = onehot(&mut b, "voaddn", &op_now, OP_ADD)?;
@@ -546,7 +557,7 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let t267f = b.or_("v_fin_a1f", &t267d, &t267e)?;
     let t248 = b.or_("v_fin_a1", &op_ss_q, &t267f)?;
     let fin_a = b.and_("v_fin_a", &st_chunk, &t248)?;
-    let fin_rms = b.and_("v_fin_rms", &st_p2, &op_rms_q)?;
+    let fin_rms = b.and_("v_fin_rms", &st_p2, &op_rmsl_q)?;
     let fin_smx = b.and_("v_fin_smx", &st_p3, &op_smx_q)?;
     let t247 = b.or_("v_cf2", &fin_rms, &fin_smx)?;
     let chunk_fin = b.or_("v_chunkfin", &fin_a, &t247)?;
@@ -573,25 +584,32 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let c32768_33 = b.const_("v_c232", Word::from_u64(1u64 << 32, 33))?;
     let t238 = b.zero_ext("v_ne54", &v_n, 54)?;
     let n54_rms = b.shl("v_n54r", &t238, &c40_8)?;
+    // L2Norm dividend: the constant 2^40 (no n factor, the 1/||x|| scale).
+    let n54_l2n = b.const_("v_c40_54", Word::from_u64(1u64 << 40, 54))?;
     let t237 = slc(&mut b, "v_se1", &v_se, 1, 32)?;
     let se1e = b.zero_ext("v_se1e", &t237, 33)?;
     let n33 = b.add_u("v_n33", &c32768_33, &se1e)?; // 2^32 + se/2
     let t236 = b.zero_ext("v_n33e", &n33, 54)?;
     let n54_smx = b.shl("v_n54s", &t236, &c21_8)?;
-    let div_n_c = b.mux("v_divnc", &op_rms_q, &n54_rms, &n54_smx)?;
-    // Rms divisor: the golden's max(ss, n) clamp. Legacy mode clamps in the
-    // accumulator at row end (v_ss >= n already); the wide COMPUTE clamp
+    let t235n = b.mux("v_divn1", &op_rms_q, &n54_rms, &n54_smx)?;
+    let div_n_c = b.mux("v_divnc", &op_l2n_q, &n54_l2n, &t235n)?;
+    // Rms/L2 divisor: the golden's max(ss, floor) clamp, floor = n (RmsNorm)
+    // or 1 (L2Norm — a zero row keeps r = 2^20). Legacy mode clamps in the
+    // accumulator at row end (v_ss >= floor already); the wide COMPUTE clamp
     // applies to the raw strip-accumulated sum here (bit-identical).
     let n32 = b.zero_ext("v_n32", &v_n, 32)?;
-    let t193d = b.lt_u("v_ssgtd", &n32, &v_ss)?;
-    let ss_clamped = b.mux("v_ssclm", &t193d, &v_ss, &n32)?;
+    let c1_32 = b.const_("v_c1_32", Word::from_u64(1, 32))?;
+    let ss_floor = b.mux("v_ssflr", &op_l2n_q, &c1_32, &n32)?;
+    let t193d = b.lt_u("v_ssgtd", &ss_floor, &v_ss)?;
+    let ss_clamped = b.mux("v_ssclm", &t193d, &v_ss, &ss_floor)?;
     let d_rms_c = b.mux("v_drms", &m_comp_q, &ss_clamped, &v_ss)?;
     let t234 = b.zero_ext("v_see54", &v_se, 54)?;
     let t235 = b.zero_ext("v_sse54", &d_rms_c, 54)?;
-    let div_d_c = b.mux("v_divdc", &op_rms_q, &t235, &t234)?;
+    let t233d = b.mux("v_divdc1", &op_rms_q, &t235, &t234)?;
+    let div_d_c = b.mux("v_divdc", &op_l2n_q, &t235, &t233d)?;
     let c54_6 = b.const_("v_c54", Word::from_u64(54, 6))?;
     let c33_6 = b.const_("v_c33", Word::from_u64(33, 6))?;
-    let wq_c = b.mux("v_wqc", &op_rms_q, &c54_6, &c33_6)?;
+    let wq_c = b.mux("v_wqc", &op_rmsl_q, &c54_6, &c33_6)?;
 
     let one6 = b.const_("v_one6", Word::from_u64(1, 6))?;
     let c53_6 = b.const_("v_c53", Word::from_u64(53, 6))?;
@@ -629,14 +647,14 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     b.reg_finish(h_dd, &t224)?;
     let t223 = b.mux("v_divwl", &div_start, &wq_c, &div_wq)?;
     b.reg_finish(h_dwq, &t223)?;
-    // DIV is entered from P1 (legacy RmsNorm), P2 (legacy Softmax) at the
+    // DIV is entered from P1 (legacy RmsNorm/L2Norm), P2 (legacy Softmax) at the
     // final chunk, or directly at a wide-mode COMPUTE launch. The whole
     // divider state (q, rem, cnt) must be cleared on every entry: q and rem
     // accumulate with OR/shift, so row 2+ would otherwise build on the
     // previous row's leftover quotient and remainder (row 1 only worked
     // because power-on values are zero).
     let t_de1 = b.and_("v_de1", &st_p1, &ch_last)?;
-    let t_de2 = b.and_("v_de2", &t_de1, &op_rms_q)?;
+    let t_de2 = b.and_("v_de2", &t_de1, &op_rmsl_q)?;
     let t_de3 = b.and_("v_de3", &st_p2, &ch_last)?;
     let t_de4 = b.and_("v_de4", &t_de3, &op_smx_q)?;
     let t_de5 = b.and_("v_de5", &vec_launch, &m_comp_now)?;
@@ -869,13 +887,13 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
         let rp_in = b.lt_u(&format!("v_rpine{l}"), &j, &v_koff)?;
         y_rope.push(b.mux(&format!("v_rpy{l}"), &rp_in, &rp_rcl, &rp_xq)?);
 
-        // RmsNorm P1: sq = x8^2 (masked lane x = -2^31 -> 0)
+        // RmsNorm/L2Norm P1: sq = x8^2 (masked lane x = -2^31 -> 0)
         let x8 = slc(&mut b, &format!("v_x8{l}"), &xm, 0, 8)?;
         let xq = b.sign_ext(&format!("v_xq{l}"), &x8, 32)?;
         let t200 = b.mul(&format!("v_sq{l}"), &xq, &xq)?;
         sq_l.push(t200);
 
-        // RmsNorm P2: y8 = clamp8(ashr(x8 * r, 20))
+        // RmsNorm/L2Norm P2: y8 = clamp8(ashr(x8 * r, 20))
         let rmp = b.mul(&format!("v_rmp{l}"), &xq, &isres32)?;
         let rmsy = b.ashr(&format!("v_rmsh{l}"), &rmp, &c20)?;
         let t263 = clamp_signed(&mut b, &format!("v_rmcy{l}"), &rmsy, 8)?;
@@ -919,15 +937,16 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let mx_chunk = max_s_tree(&mut b, "v_mxc", &xm_l)?;
     let se_chunk = sum_tree(&mut b, "v_sec", &e_l)?;
 
-    let ss_upd = b.and_("v_ssud", &st_p1, &op_rms_q)?;
+    let ss_upd = b.and_("v_ssud", &st_p1, &op_rmsl_q)?;
     let ss_n1 = b.add_u("v_ssadd", &v_ss, &ss_chunk)?;
-    // The max(ss, n) clamp at the row end is legacy-only: the wide mode
-    // accumulates the raw sum across strips and clamps in the COMPUTE
-    // divisor instead (the golden clamps the full-row sum, not per strip).
+    // The max(ss, floor) clamp at the row end (floor = n for RmsNorm, 1 for
+    // L2Norm) is legacy-only: the wide mode accumulates the raw sum across
+    // strips and clamps in the COMPUTE divisor instead (the golden clamps
+    // the full-row sum, not per strip).
     let t_ssa1 = b.and_("v_ssaend1", &ss_upd, &ch_last)?;
     let ss_at_end = b.and_("v_ssaend2", &t_ssa1, &m0_q)?;
-    let t193 = b.lt_u("v_ssgt", &n32, &ss_n1)?;
-    let ss_n2 = b.mux("v_ssmax", &t193, &ss_n1, &n32)?; // max(ss, n) at the row end
+    let t193 = b.lt_u("v_ssgt", &ss_floor, &ss_n1)?;
+    let ss_n2 = b.mux("v_ssmax", &t193, &ss_n1, &ss_floor)?; // max(ss, floor) at the row end
     let t191 = b.mux("v_ss_n2", &ss_at_end, &ss_n2, &ss_n1)?;
     let t192 = b.mux("v_ss_n", &ss_upd, &t191, &v_ss)?;
     let t185r = b.mux("v_ss_nr", &v_vreset, &z32, &t192)?;
@@ -956,7 +975,7 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let c_te = b.const_("v_cte", Word::from_u64(u64::from(V_TE), 4))?;
 
     // Launch state: elementwise-ish ops (incl. SiLU and Extend) into CHUNK,
-    // Transpose into TL, legacy RmsNorm/Softmax into P1; the wide-mode
+    // Transpose into TL, legacy RmsNorm/L2Norm/Softmax into P1; the wide-mode
     // flags select their entry instead (RESET stays idle, ACCUM/ACCUM_SE
     // enter pass 1/2, COMPUTE enters DIV, APPLY enters the scale/normalize
     // phase).
@@ -968,7 +987,7 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let to_chunk = b.or_("v_toc", &t269c, &t269b)?;
     let t184 = b.mux("v_nx1c", &to_chunk, &c_chunk, &c_p1)?;
     let t185 = b.mux("v_nx1b", &op_tr_now, &c_tl, &t184)?;
-    let apply_entry = b.mux("v_nx1d", &op_rms_now, &c_p2, &c_p3)?;
+    let apply_entry = b.mux("v_nx1d", &op_rmsl_now, &c_p2, &c_p3)?;
     let e1 = b.mux("v_nx1e", &m_rst_now, &c_idle, &t185)?;
     let e2 = b.mux("v_nx1f", &m_apply_now, &apply_entry, &e1)?;
     let e3 = b.mux("v_nx1g", &m_accse_now, &c_p2, &e2)?;
@@ -977,27 +996,27 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let nxt_idle = b.mux("v_nx1", &vec_launch, &entry, &c_idle)?;
     let t183 = b.mux("v_nx2b", &row_last, &c_idle, &c_chunk)?;
     let nxt_chunk = b.mux("v_nx2", &ch_last, &t183, &c_chunk)?;
-    // P1: legacy continues into DIV (Rms) / P2 (Smax) at the final chunk; a
-    // wide ACCUM pass is done there (the next strip uop follows).
-    let t182 = b.mux("v_nx3b", &op_rms_q, &c_div, &c_p2)?;
+    // P1: legacy continues into DIV (Rms/L2) / P2 (Smax) at the final chunk;
+    // a wide ACCUM pass is done there (the next strip uop follows).
+    let t182 = b.mux("v_nx3b", &op_rmsl_q, &c_div, &c_p2)?;
     let p1_done = b.mux("v_nx3c", &m0_q, &t182, &c_idle)?;
     let nxt_p1 = b.mux("v_nx3", &ch_last, &p1_done, &c_p1)?;
     // P2: legacy Rms applies (row advance or done), legacy Smax to DIV; a
     // wide APPLY (Rms scale) / ACCUM_SE (Smax exp-sum) is done at the
     // final chunk.
     let t181 = b.mux("v_nx4b", &row_last, &c_idle, &c_p1)?;
-    let t181x = b.mux("v_nx4c", &op_rms_q, &t181, &c_div)?;
+    let t181x = b.mux("v_nx4c", &op_rmsl_q, &t181, &c_div)?;
     let p2_done = b.mux("v_nx4d", &m0_q, &t181x, &c_idle)?;
     let nxt_p2 = b.mux("v_nx5", &ch_last, &p2_done, &c_p2)?;
-    // DIV: RmsNorm then isqrt. Softmax: legacy straight to P3 (normalize +
-    // store — the dead isqrt pass is gone); the wide COMPUTE mode is done
-    // here (its APPLY uop runs P3 separately).
+    // DIV: RmsNorm/L2Norm then isqrt. Softmax: legacy straight to P3
+    // (normalize + store — the dead isqrt pass is gone); the wide COMPUTE
+    // mode is done here (its APPLY uop runs P3 separately).
     let smx_div_next = b.mux("v_nx7c", &m0_q, &c_p3, &c_idle)?;
     let t180d = b.mux("v_nx7b", &op_smx_q, &smx_div_next, &c_isq)?;
     let nxt_div = b.mux("v_nx7", &div_done, &t180d, &c_div)?;
-    // After ISQ the legacy RmsNorm row applies (P2) — only RmsNorm reaches
-    // ISQ; the wide COMPUTE mode is done here (its APPLY uops run P2
-    // separately, using the held isqrt result).
+    // After ISQ the legacy RmsNorm/L2Norm row applies (P2) — only
+    // RmsNorm/L2Norm reach ISQ; the wide COMPUTE mode is done here (its
+    // APPLY uops run P2 separately, using the held isqrt result).
     let isq_next = b.mux("v_nx8b", &m0_q, &c_p2, &c_idle)?;
     let nxt_isq = b.mux("v_nx8", &isq_done, &isq_next, &c_isq)?;
     let t179 = b.mux("v_nx9b", &row_last, &c_idle, &c_p1)?;
@@ -1078,7 +1097,7 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let t163 = b.or_("v_aw1", &t162, &t160)?;
     let v_awrite = b.and_("v_awrite", &t163, &t159)?;
     let t155 = b.and_("v_cw3", &ch_last, &dst_is_c)?;
-    let t156 = b.and_("v_cw2", &st_p2, &op_rms_q)?;
+    let t156 = b.and_("v_cw2", &st_p2, &op_rmsl_q)?;
     let t157 = b.and_("v_cw1b", &st_chunk, &op_silu_q)?;
     let t157b = b.and_("v_cw1c", &st_chunk, &op_ext_q)?;
     // Relu2 writes its C dst in place at the final chunk, like SiLU/Extend.
@@ -1109,7 +1128,12 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
         let y1_r = b.mux(&format!("v_o1r{s}"), &op_relu2_q, &y_relu2[lane_s], &y1_s)?;
         let y1_ad = b.mux(&format!("v_o1ad{s}"), &op_add_q, &y_add[lane_s], &y1_r)?;
         let y1_rp = b.mux(&format!("v_o1rp{s}"), &op_rope_q, &y_rope[lane_s], &y1_ad)?;
-        let y2_s = b.mux(&format!("v_o2{s}"), &op_rms_q, &y_rms[lane_s], &e_l[lane_s])?;
+        let y2_s = b.mux(
+            &format!("v_o2{s}"),
+            &op_rmsl_q,
+            &y_rms[lane_s],
+            &e_l[lane_s],
+        )?;
         let t153 = b.mux(
             &format!("v_o1s{s}"),
             &sel_s,
@@ -2094,7 +2118,7 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
             // Drain RMW: wdata = zero ? fifo : (C_rdata + fifo), where C_rdata
             // is this SRAM's own 1-cycle registered read (issued at a_d = R,
             // consumed at a_d = R+1). The write only fires for assigned,
-            // in-tile logical columns. The vec pipe (SiLU/RmsNorm) and the
+            // in-tile logical columns. The vec pipe (SiLU/RmsNorm/L2Norm) and the
             // transpose write (slice v_row, row v_te) use the same port as
             // direct writes (sel high -> wdata = add).
             let fifo_w = c_fifo.out_data_slice(32 * s, 32 * (s + 1));
@@ -3060,6 +3084,31 @@ mod tests {
         }
     }
 
+    /// L2Norm single-shot (op 10), C0 -> C1, 8 rows x 8 cols: the RmsNorm
+    /// two-pass path with the constant 2^40 COMPUTE dividend; bit-exact vs
+    /// `fp::l2norm_row`.
+    #[test]
+    fn core_vec_l2norm() {
+        let cfg = test_cfg();
+        let bus = cfg.dma_bus_bits;
+        let mut ctx = Context::new();
+        build_core(&mut ctx, &cfg).expect("build");
+        ctx.check().expect("check");
+        let mut sim = CycleSim::new(&ctx, CORE).expect("sim");
+        let mut ext = Ext::new(384);
+        let c = golden_c();
+        v_setup_c(&mut sim, &mut ext, bus, &cfg);
+        v_run_vec(&mut sim, &mut ext, bus, 10, 0, 8, 8, 5, 4);
+        for i in 0..8u32 {
+            let row = v_c_row(&mut sim, &mut ext, bus, 1, i as u64);
+            let rowin: Vec<i32> = (0..8).map(|j| c[i as usize][j as usize]).collect();
+            let want = fp::l2norm_row(&rowin);
+            for j in 0..8u32 {
+                assert_eq!(row[j as usize], want[j as usize], "l2 C[{i}][{j}]");
+            }
+        }
+    }
+
     /// Hold reset low for two cycles, then release (the core is in reset
     /// while `rst_n` is low; registers latch nothing in the meantime).
     fn v_reset(sim: &mut CycleSim, ext: &mut Ext, bus: u32) {
@@ -3163,6 +3212,66 @@ mod tests {
             assert_eq!(ya[j as usize], want[j as usize], "rms wide A[{j}]");
             assert_eq!(yb[j as usize], want[(8 + j) as usize], "rms wide B[{j}]");
         }
+    }
+
+    /// Wide-strip L2Norm (n = 16 on the 8-lane pipe, 2 strips) driven by
+    /// the per-row flag protocol; bit-exact vs `fp::l2norm_row`. The row
+    /// scalar (ss, then r) must be held in pipe registers across strip
+    /// uops; the COMPUTE dividend is the constant 2^40 (the full row width
+    /// n = 16 is carried by the uop but unused by the pipe).
+    #[test]
+    fn core_vec_l2norm_wide() {
+        let cfg = test_cfg();
+        let bus = cfg.dma_bus_bits;
+        let mut ctx = Context::new();
+        build_core(&mut ctx, &cfg).expect("build");
+        ctx.check().expect("check");
+        let mut sim = CycleSim::new(&ctx, CORE).expect("sim");
+        let mut ext = Ext::new(64);
+        v_reset(&mut sim, &mut ext, bus);
+        // A 64 spike (a zero floor case would not exercise the divider)
+        // plus mixed-sign tail elements: the unit-vector image is 0 for the
+        // positive fractions, -1 for the negative ones.
+        let x: Vec<i32> = [64, 0, 0, 0, 0, 0, 0, 0, -32, 3, -3, 5, -5, 1, -1, 2].to_vec();
+        let strip_a: [i32; 8] = x[0..8].try_into().expect("strip");
+        let strip_b: [i32; 8] = x[8..16].try_into().expect("strip");
+        // Dirty the accumulator, then RESET (the protocol's row start).
+        v_c_write_row(&mut sim, &mut ext, bus, 0, 0, &strip_a);
+        v_run_vec_mode(&mut sim, &mut ext, bus, 10, VEC_FLAG_ACCUM, 0, 1, 8, 5, 4);
+        v_run_vec_mode(&mut sim, &mut ext, bus, 10, VEC_FLAG_RESET, 0, 1, 8, 5, 4);
+        // Pass 1: accumulate ss over both strips.
+        v_c_write_row(&mut sim, &mut ext, bus, 0, 0, &strip_a);
+        v_run_vec_mode(&mut sim, &mut ext, bus, 10, VEC_FLAG_ACCUM, 0, 1, 8, 5, 4);
+        v_c_write_row(&mut sim, &mut ext, bus, 0, 0, &strip_b);
+        v_run_vec_mode(&mut sim, &mut ext, bus, 10, VEC_FLAG_ACCUM, 0, 1, 8, 5, 4);
+        // One division + isqrt per row; the dividend is the constant 2^40.
+        v_run_vec_mode(
+            &mut sim,
+            &mut ext,
+            bus,
+            10,
+            VEC_FLAG_COMPUTE,
+            0,
+            1,
+            16,
+            5,
+            4,
+        );
+        // Pass 2: scale + store each strip (output to C1).
+        v_c_write_row(&mut sim, &mut ext, bus, 0, 0, &strip_a);
+        v_run_vec_mode(&mut sim, &mut ext, bus, 10, VEC_FLAG_APPLY, 0, 1, 8, 5, 4);
+        let ya = v_c_row(&mut sim, &mut ext, bus, 1, 0);
+        v_c_write_row(&mut sim, &mut ext, bus, 0, 0, &strip_b);
+        v_run_vec_mode(&mut sim, &mut ext, bus, 10, VEC_FLAG_APPLY, 0, 1, 8, 5, 4);
+        let yb = v_c_row(&mut sim, &mut ext, bus, 1, 0);
+        let want = fp::l2norm_row(&x);
+        for j in 0..8u32 {
+            assert_eq!(ya[j as usize], want[j as usize], "l2 wide A[{j}]");
+            assert_eq!(yb[j as usize], want[(8 + j) as usize], "l2 wide B[{j}]");
+        }
+        // Sanity: the mix is genuinely 0/-1 (the unit-vector image), so the
+        // lane path ran on both signs, not a stuck value.
+        assert!(want.iter().any(|&v| v == -1) && want.iter().all(|&v| v == -1 || v == 0));
     }
 
     /// Wide-strip Softmax (n = 16 on the 8-lane pipe, 2 strips) through the

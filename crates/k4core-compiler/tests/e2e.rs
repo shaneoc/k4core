@@ -141,6 +141,34 @@ fn e2e_matmul_rmsnorm_bit_exact() -> Result<()> {
     check_output(&h, &p, &cfg(), &golden)
 }
 
+/// L2Norm on 8x8 (doc §2.2/§4.3): the RmsNorm two-pass structure with the
+/// constant 2^40 COMPUTE dividend and the ss floor 1; in place on the C
+/// bank, bit-exact vs the golden.
+#[test]
+fn e2e_matmul_l2norm_bit_exact() -> Result<()> {
+    let (h, p, _s) = run_model(vec![mm(8, 8, 8), LayerSpec::L2Norm { m: 8, n: 8 }])?;
+    let golden = golden_run(&p)?;
+    check_output(&h, &p, &cfg(), &golden)
+}
+
+/// Wide L2Norm on 8x8 (doc §4.3/§5.2): the 8x32 C output (n = 32 >
+/// pe_cols = 8) is staged in a CSlot region and each row runs the same
+/// multi-strip protocol as the wide RmsNorm (RESET, 4 x C-load+ACCUM,
+/// COMPUTE, 4 x C-load+APPLY+C-store); the body rolls into one hardware
+/// loop over the 8 rows — bit-exact vs the golden.
+#[test]
+fn e2e_wide_l2norm_bit_exact() -> Result<()> {
+    let (h, p, s) = run_model(vec![mm(8, 32, 8), LayerSpec::L2Norm { m: 8, n: 32 }])?;
+    assert!(
+        s.uops
+            .iter()
+            .any(|u| u.kind == UopKind::LoopBegin && u.len == 8),
+        "the wide L2Norm per-row body should roll into one 8-trip loop"
+    );
+    let golden = golden_run(&p)?;
+    check_output(&h, &p, &cfg(), &golden)
+}
+
 /// Wide RmsNorm on 8x8 (doc §4.3/§5.2): the 8x32 C output (n = 32 >
 /// pe_cols = 8) is staged in a CSlot region and each row runs the
 /// multi-strip protocol (RESET, 2 x C-load+ACCUM, COMPUTE, 2 x

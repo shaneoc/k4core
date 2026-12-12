@@ -72,6 +72,10 @@ pub enum LayerSpec {
     },
     /// Row-wise RMS normalization (input = output = m×n, Int8 domain).
     RmsNorm { m: u32, n: u32 },
+    /// Row-wise L2 normalization (input = output = m×n, Int8 domain):
+    /// each row is scaled to unit L2 length in the `ir::fp::l2norm_row`
+    /// fixed point (the coarse Int8 image of `x / ||x||`).
+    L2Norm { m: u32, n: u32 },
     /// SwiGLU feed-forward: input m×2n, output m×n.
     SwiGLU {
         m: u32,
@@ -120,7 +124,7 @@ impl LayerSpec {
         match self {
             LayerSpec::MatMul { m, k, .. } => (*m, *k),
             LayerSpec::FusedAttention { m, d, .. } => (*m, *d),
-            LayerSpec::RmsNorm { m, n } => (*m, *n),
+            LayerSpec::RmsNorm { m, n } | LayerSpec::L2Norm { m, n } => (*m, *n),
             LayerSpec::SwiGLU { m, n, .. } => (*m, 2 * n),
             LayerSpec::Softmax { m, n } => (*m, *n),
             LayerSpec::Relu2FFN { m, k, .. } => (*m, *k),
@@ -135,7 +139,7 @@ impl LayerSpec {
         match self {
             LayerSpec::MatMul { m, n, .. } => (*m, *n),
             LayerSpec::FusedAttention { m, d, .. } => (*m, *d),
-            LayerSpec::RmsNorm { m, n } => (*m, *n),
+            LayerSpec::RmsNorm { m, n } | LayerSpec::L2Norm { m, n } => (*m, *n),
             LayerSpec::SwiGLU { m, n, .. } => (*m, *n),
             LayerSpec::Softmax { m, n } => (*m, *n),
             LayerSpec::Relu2FFN { m, k, .. } => (*m, *k),
@@ -231,7 +235,9 @@ impl LayerSpec {
                 check_act(*act)?;
                 Ok(())
             }
-            LayerSpec::RmsNorm { m, n } | LayerSpec::Softmax { m, n } => {
+            LayerSpec::RmsNorm { m, n }
+            | LayerSpec::L2Norm { m, n }
+            | LayerSpec::Softmax { m, n } => {
                 check("m", *m)?;
                 check("n", *n)?;
                 Ok(())
@@ -282,6 +288,7 @@ impl LayerSpec {
             LayerSpec::MatMul { .. } => "MatMul",
             LayerSpec::FusedAttention { .. } => "FusedAttention",
             LayerSpec::RmsNorm { .. } => "RmsNorm",
+            LayerSpec::L2Norm { .. } => "L2Norm",
             LayerSpec::SwiGLU { .. } => "SwiGLU",
             LayerSpec::Softmax { .. } => "Softmax",
             LayerSpec::Relu2FFN { .. } => "Relu2FFN",

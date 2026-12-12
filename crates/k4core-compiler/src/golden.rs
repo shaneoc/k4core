@@ -139,6 +139,15 @@ pub fn run_all(program: &Program) -> Result<Vec<Option<Vec<i32>>>> {
                                 o[r as usize * v.n as usize + j as usize] = y[j as usize];
                             }
                         }
+                        VecKind::L2Norm => {
+                            let row: Vec<i32> = (0..v.n)
+                                .map(|j| in1[r as usize * v.n as usize + j as usize])
+                                .collect();
+                            let y = fp::l2norm_row(&row);
+                            for j in 0..v.n {
+                                o[r as usize * v.n as usize + j as usize] = y[j as usize];
+                            }
+                        }
                         VecKind::Softmax => {
                             let row: Vec<i32> = (0..v.n)
                                 .map(|j| in1[r as usize * v.n as usize + j as usize])
@@ -381,6 +390,24 @@ mod tests {
         for r in 0..8u32 {
             let row: Vec<i32> = c8[r as usize * 8..(r + 1) as usize * 8].to_vec();
             let y = fp::rmsnorm_row(&row);
+            want[r as usize * 8..(r + 1) as usize * 8].copy_from_slice(&y);
+        }
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn matmul_l2norm_matches_naive() {
+        let p = lower(&graph(vec![mm(8, 8, 8), LayerSpec::L2Norm { m: 8, n: 8 }])).expect("lowers");
+        let got = run(&p).expect("runs");
+        let x = input_draws(&p, 8, 8);
+        let c1 = naive_mm(&x, 8, &weight_draw(&p, 0, 8, 8, Precision::Int8), 8, 8, 8);
+        // L2Norm reads the Int8-in-C values: quantize, then sign-extend.
+        let q = fp::shift_to_bits(8, 8);
+        let c8: Vec<i32> = c1.iter().map(|v| fp::scale_shift(*v, q, 0, 8)).collect();
+        let mut want = vec![0i32; 64];
+        for r in 0..8u32 {
+            let row: Vec<i32> = c8[r as usize * 8..(r + 1) as usize * 8].to_vec();
+            let y = fp::l2norm_row(&row);
             want[r as usize * 8..(r + 1) as usize * 8].copy_from_slice(&y);
         }
         assert_eq!(got, want);

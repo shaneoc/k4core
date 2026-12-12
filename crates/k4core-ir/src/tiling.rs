@@ -127,14 +127,16 @@ pub fn a_slot_reloadable(cfg: &HwConfig, into_w: bool) -> bool {
 /// from its off-chip region. They therefore fit any region width — the strip
 /// only needs a non-degenerate bank geometry.
 ///
-/// The row-reduction ops (RmsNorm, Softmax) fit any region width except one
-/// Softmax case: when `n` exceeds the C bank row (`pe_cols`) the scheduler
-/// runs the per-row multi-strip protocol (doc §4.3) — each row is a
-/// `m = 1` sequence of flag-mode uops that C-loads the n-strips (strip width
-/// `pe_cols` for RmsNorm, `min(pe_cols, pe_rows)` for Softmax), accumulates
-/// the row scalar across them, runs the shared divider once, and
-/// scales/stores the strips. Their other bounds are the 54-bit dividend
-/// (RmsNorm: `n < 2^14`) and non-degenerate bank geometry. Softmax rejects
+/// The row-reduction ops (RmsNorm, L2Norm, Softmax) fit any region width
+/// except one Softmax case: when `n` exceeds the C bank row (`pe_cols`) the
+/// scheduler runs the per-row multi-strip protocol (doc §4.3) — each row is
+/// a `m = 1` sequence of flag-mode uops that C-loads the n-strips (strip
+/// width `pe_cols` for RmsNorm/L2Norm, `min(pe_cols, pe_rows)` for Softmax),
+/// accumulates the row scalar across them, runs the shared divider once,
+/// and scales/stores the strips. Their other bounds are the 54-bit dividend
+/// (RmsNorm: `n < 2^14`; L2Norm mirrors the bound — its COMPUTE uop carries
+/// the full row width and the 32-bit sum-of-squares accumulator holds
+/// `n·127²`) and non-degenerate bank geometry. Softmax rejects
 /// `pe_rows < n <= pe_cols`: the C input stays bank-only (no region to
 /// strip-load) and the pipe's A write has no column offset. Transpose reads
 /// or writes whole bank rows and keeps the bank-width bounds.
@@ -224,6 +226,23 @@ pub fn vec_fit(kind: VecKind, m: u32, n: u32, cfg: &HwConfig) -> Result<()> {
                 bail!(
                     "RmsNorm: n={n} must be < 2^14 (the row-sum dividend n*2^40 \
                      is 54 bits)"
+                );
+            }
+            if n <= cfg.pe_cols {
+                c_read(m, n)?;
+            } else {
+                strip(false)?;
+            }
+        }
+        // C read (Int8) -> C write (Int8 word), two passes (SS + scale), the
+        // RmsNorm structure with the constant 2^40 COMPUTE dividend and the
+        // ss-floor 1. Same width bound as RmsNorm (the COMPUTE uop carries
+        // the full row width; the 32-bit ss accumulator holds n*127^2).
+        VecKind::L2Norm => {
+            if n >= 1 << 14 {
+                bail!(
+                    "L2Norm: n={n} must be < 2^14 (the wide-strip COMPUTE uop \
+                     carries the full row width, as RmsNorm)"
                 );
             }
             if n <= cfg.pe_cols {
@@ -486,6 +505,12 @@ mod tests {
             vec_fit(VecKind::RmsNorm, 8, 16384, &c).is_err(),
             "n >= 2^14"
         );
+        // L2Norm mirrors the RmsNorm bounds (single-shot, wide strips,
+        // n < 2^14).
+        assert!(vec_fit(VecKind::L2Norm, 8, 8, &c).is_ok());
+        assert!(vec_fit(VecKind::L2Norm, 8, 32, &c).is_ok(), "wide strips");
+        assert!(vec_fit(VecKind::L2Norm, 8, 8192, &c).is_ok(), "n = 2^13");
+        assert!(vec_fit(VecKind::L2Norm, 8, 16384, &c).is_err(), "n >= 2^14");
         assert!(
             vec_fit(VecKind::Transpose, 16, 8, &c).is_err(),
             "out width m=16 > 8"
@@ -517,6 +542,7 @@ mod tests {
         w.pe_rows = 2048;
         assert!(vec_fit(VecKind::RmsNorm, 8, 1024, &w).is_ok());
         assert!(vec_fit(VecKind::RmsNorm, 8, 512, &w).is_ok());
+        assert!(vec_fit(VecKind::L2Norm, 8, 1024, &w).is_ok());
     }
 
     #[test]

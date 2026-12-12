@@ -190,6 +190,35 @@ pub fn rmsnorm_row(x: &[i32]) -> Vec<i32> {
         .collect()
 }
 
+/// Row-wise L2 norm, Int8 in / Int8 out.
+///
+/// `ss = max(Σ x², 1)` (64-bit), `r = isqrt(2^40 / ss)` (≤ 2^20),
+/// `y_i = clamp8((x_i * r) >> 20)`.
+///
+/// The scale is `1/||x||` (no `÷n` average, unlike [`rmsnorm_row`]), so a
+/// row is mapped to unit L2 length in the exact math. In this 20-bit-
+/// fractional fixed point `x_i/||x||` lies in (-1, 1) for every element of
+/// a row with more than one nonzero element, and the arithmetic (toward
+/// -∞) shift maps the negative fractions to -1 and the positive ones to 0 —
+/// the output is the coarse Int8 image of the unit vector (0/-1 per sign,
+/// ±1 only for a row dominated by a single power-of-two spike). `ss` is
+/// floored at 1 (not `n`): a zero row keeps `r = 2^20` and normalizes to the
+/// zero row.
+pub fn l2norm_row(x: &[i32]) -> Vec<i32> {
+    let ss = x
+        .iter()
+        .map(|&v| {
+            let v = v as i64;
+            v * v
+        })
+        .sum::<i64>()
+        .max(1);
+    let r = isqrt((1i64 << 40) / ss);
+    x.iter()
+        .map(|&v| clamp_to((((v as i64) * r) >> 20) as i32, 8))
+        .collect()
+}
+
 /// Row-wise softmax, Int32 in / Int8 out, with the documented temperature
 /// parameter `shift` (index = `(max - x) >> shift`).
 ///
@@ -441,6 +470,48 @@ mod tests {
         }
         // |y| <= |x| (norming can only shrink): ss/n = 9 > 1 here so it shrinks.
         assert!(y.iter().all(|&v| v.abs() < 3));
+    }
+
+    #[test]
+    fn l2norm_unit_row() {
+        // Lone power-of-two spikes: x = a·e_i with a | 2^20 gives r = 2^20/a
+        // exactly and y_i = a·r >> 20 = 1 (sign preserved).
+        for a in [1i32, 2, 4, 8, 16, 32, 64, -1, -2, -4, -8, -16, -32, -64] {
+            let mut x = [0i32; 8];
+            x[3] = a;
+            let y = l2norm_row(&x);
+            assert_eq!(y[3], a.signum(), "a = {a}");
+            assert!(
+                y.iter().enumerate().all(|(j, &v)| j == 3 || v == 0),
+                "a = {a}"
+            );
+        }
+        // A lone 127 spike: 2^20 is not divisible by 127, so r = floor(2^20/127)
+        // and the product lands 64 below 2^20 — the floor of the isqrt scale
+        // truncates to 0 (documented coarse behavior).
+        let mut x = [0i32; 8];
+        x[0] = 127;
+        let y = l2norm_row(&x);
+        assert!(y.iter().all(|&v| v == 0), "127 spike: {y:?}");
+        // Zero row: ss floors to 1, r = 2^20, stays zero.
+        assert!(l2norm_row(&[0i32; 8]).iter().all(|&v| v == 0));
+        // Mixed row: |x_i/||x||| < 1 everywhere; the arithmetic shift maps
+        // the negative fractions to -1 and the positive ones to 0.
+        let y = l2norm_row(&[3, -3, 3, -3, 0, 0, 5, -5]);
+        assert_eq!(y, [0, -1, 0, -1, 0, 0, 0, -1], "mixed: {y:?}");
+        // Consistency with the hand-unrolled contract: y = clamp8(x*r >> 20)
+        // with r = isqrt(2^40 / max(Σx², 1)).
+        let x = [30i32, -20, 10, -5, 4, -3, 2, -1];
+        let ss: i64 = x
+            .iter()
+            .map(|&v| (v as i64) * (v as i64))
+            .sum::<i64>()
+            .max(1);
+        let r = isqrt((1i64 << 40) / ss);
+        let y = l2norm_row(&x);
+        for (xi, yi) in x.iter().zip(&y) {
+            assert_eq!(*yi, clamp_to(((*xi as i64 * r) >> 20) as i32, 8));
+        }
     }
 
     #[test]

@@ -15,10 +15,10 @@
 //! - **SwiGLU has no Int16 matmul output**: the gate is quantized to Int8
 //!   (`ScaleShift`), sign-extended into a C word (`Extend`), and SiLU runs
 //!   in the Q10.2 Int16 domain on it, in place (`silu16(clamp16(cword))`);
-//! - **RmsNorm reads the Int8 value of the C word** (low byte, sign
-//!   extended), so its input is an Int8-in-C region: an `Extend` of the
-//!   A8 tensor, or `ScaleShift` + `Extend` after a matmul. The op is
-//!   in-place safe (row latched before the write) and lowers that way;
+//! - **RmsNorm/L2Norm read the Int8 value of the C word** (low byte, sign
+//!   extended), so their input is an Int8-in-C region: an `Extend` of the
+//!   A8 tensor, or `ScaleShift` + `Extend` after a matmul. The ops are
+//!   in-place safe (row latched before the write) and lower that way;
 //! - **Softmax reads the full Int32 C row and writes Int8 bytes to the A
 //!   bank** (no pre-scale: softmax is shift-invariant); the standalone
 //!   layer uses `shift = 14`, attention uses `shift_to_bits(d_h, 8)`;
@@ -110,6 +110,22 @@ pub fn lower(graph: &ModelGraph) -> Result<Program> {
                 // the same C region (the pipe latches the row first).
                 ops.push(PrimOp::Vec(vec_op(VecOpSpec {
                     kind: VecKind::RmsNorm,
+                    in1,
+                    out: in1,
+                    m: *m,
+                    n: *n,
+                    shift: 0,
+                    in1_bits: 8,
+                    out_bits: 8,
+                })));
+                (in1, None)
+            }
+            LayerSpec::L2Norm { m, n } => {
+                let in1 = ensure_int8_c(&mut tensors, &mut ops, cur, cur_k, &format!("l2in{li}"))?;
+                // In place: the normalized row overwrites the input row in
+                // the same C region (the pipe latches the row first).
+                ops.push(PrimOp::Vec(vec_op(VecOpSpec {
+                    kind: VecKind::L2Norm,
                     in1,
                     out: in1,
                     m: *m,
@@ -526,8 +542,8 @@ fn ensure_a8(
     }
 }
 
-/// `cur` must be an Int8-in-C region (RmsNorm reads the Int8 value of the
-/// C word). Insert `Extend` (A8 producers) or `ScaleShift` + `Extend`
+/// `cur` must be an Int8-in-C region (RmsNorm/L2Norm read the Int8 value of
+/// the C word). Insert `Extend` (A8 producers) or `ScaleShift` + `Extend`
 /// (Int32 C producers); Int8-in-C passes through.
 fn ensure_int8_c(
     tensors: &mut Vec<Tensor>,
@@ -581,7 +597,9 @@ fn ensure_int8_c(
         }
         (Domain::W, _) => bail!("tensor `{tag}`: weight tensors cannot feed a compute op"),
         (Domain::C, b) => {
-            bail!("tensor `{tag}`: RmsNorm needs an Int8-in-C region, got a {b}-bit C region")
+            bail!(
+                "tensor `{tag}`: RmsNorm/L2Norm needs an Int8-in-C region, got a {b}-bit C region"
+            )
         }
     }
 }
@@ -1046,6 +1064,38 @@ mod tests {
     fn rmsnorm_on_input_extends_directly() {
         let p = lower(&graph(vec![LayerSpec::RmsNorm { m: 8, n: 8 }])).expect("lowers");
         // Extend(input -> C), RmsNorm(in place)
+        assert_eq!(p.ops.len(), 2);
+        assert_eq!(vec_kind(&p, 0), VecKind::Extend);
+        match &p.ops[0] {
+            PrimOp::Vec(v) => assert_eq!(v.in1, 0, "input is the Extend source"),
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn l2norm_after_matmul_inserts_extend() {
+        let p = lower(&graph(vec![
+            int8_mm(8, 8, 8),
+            LayerSpec::L2Norm { m: 8, n: 8 },
+        ]))
+        .expect("lowers");
+        // mm, SS(quantize), Extend, L2Norm
+        assert_eq!(p.ops.len(), 4);
+        assert_eq!(vec_kind(&p, 2), VecKind::Extend);
+        match &p.ops[3] {
+            PrimOp::Vec(v) => {
+                assert_eq!(v.kind, VecKind::L2Norm);
+                assert_eq!(v.in1, v.out, "L2Norm is in place");
+            }
+            _ => panic!(),
+        }
+        assert_eq!(p.output, p.tensors.len() as u32 - 1);
+    }
+
+    #[test]
+    fn l2norm_on_input_extends_directly() {
+        let p = lower(&graph(vec![LayerSpec::L2Norm { m: 8, n: 8 }])).expect("lowers");
+        // Extend(input -> C), L2Norm(in place)
         assert_eq!(p.ops.len(), 2);
         assert_eq!(vec_kind(&p, 0), VecKind::Extend);
         match &p.ops[0] {

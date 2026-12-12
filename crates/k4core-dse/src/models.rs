@@ -30,6 +30,7 @@ pub fn model_precision(model: &ModelGraph) -> Precision {
             | LayerSpec::SwiGLU { weight, .. }
             | LayerSpec::Relu2FFN { weight, .. } => *weight,
             LayerSpec::RmsNorm { .. }
+            | LayerSpec::L2Norm { .. }
             | LayerSpec::Softmax { .. }
             | LayerSpec::RoPE { .. }
             | LayerSpec::ResidualSave { .. }
@@ -246,6 +247,18 @@ pub fn layer_row(
             let compute =
                 u64::from(*m) * (2 * chunks(*n, lanes) + u64::from(VEC_DIV_STEPS + VEC_ISQ_STEPS));
             Ok(row("RmsNorm", format!("{}x{}", m, n), compute, 0, 2))
+        }
+        LayerSpec::L2Norm { m, n } => {
+            vec_fit(VecKind::L2Norm, *m, *n, cfg)?;
+            // Identical cycle structure to RmsNorm (two chunk passes plus
+            // the 54-bit division and the 32-step integer square root —
+            // the L2Norm dividend 2^40 still takes the 54-bit divider); a
+            // wide region (n > pe_cols) runs the same per-row multi-strip
+            // protocol. Off-chip C traffic is not counted here (documented
+            // approximation, as RmsNorm).
+            let compute =
+                u64::from(*m) * (2 * chunks(*n, lanes) + u64::from(VEC_DIV_STEPS + VEC_ISQ_STEPS));
+            Ok(row("L2Norm", format!("{}x{}", m, n), compute, 0, 2))
         }
         LayerSpec::Softmax { m, n } => {
             vec_fit(VecKind::Softmax, *m, *n, cfg)?;
@@ -526,6 +539,39 @@ mod tests {
         let bad = layer_row(
             0,
             &LayerSpec::RmsNorm { m: 600, n: 8 },
+            (600, 8),
+            &cfg(8, 8, 16, 16, 16, 128),
+            &t,
+        );
+        assert!(bad.is_err());
+    }
+
+    #[test]
+    fn l2norm_row_costs_like_rmsnorm() {
+        let t = tech();
+        // Same cycle structure as the RmsNorm row (two chunk passes +
+        // 54-bit division + 32-step isqrt, per row) and the same C-depth
+        // bound.
+        let l2 = layer_row(
+            0,
+            &LayerSpec::L2Norm { m: 32, n: 8 },
+            (32, 8),
+            &cfg(8, 8, 16, 16, 16, 128),
+            &t,
+        )
+        .expect("fits");
+        let rms = layer_row(
+            0,
+            &LayerSpec::RmsNorm { m: 32, n: 8 },
+            (32, 8),
+            &cfg(8, 8, 16, 16, 16, 128),
+            &t,
+        )
+        .expect("fits");
+        assert_eq!(l2.cycles, rms.cycles);
+        let bad = layer_row(
+            0,
+            &LayerSpec::L2Norm { m: 600, n: 8 },
             (600, 8),
             &cfg(8, 8, 16, 16, 16, 128),
             &t,

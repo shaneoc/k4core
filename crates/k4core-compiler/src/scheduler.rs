@@ -190,7 +190,7 @@ impl Schedule {
                                 u.vec_kind()?
                             );
                         }
-                        VecKind::Silu | VecKind::RmsNorm => {
+                        VecKind::Silu | VecKind::RmsNorm | VecKind::L2Norm => {
                             ensure!(
                                 is_c(u.src) && is_c(u.dst),
                                 "uop {i}: {:?} is a C-bank operation",
@@ -287,7 +287,7 @@ fn verify_loop_structure(uops: &[MicroOp]) -> Result<()> {
 
 /// Validate a `VEC_POST` uop's wide-strip mode flag: it must be `0` (legacy)
 /// or exactly one of the `VEC_FLAG_*` modes, and a non-zero mode is only
-/// legal on `RmsNorm`/`Softmax`.
+/// legal on `RmsNorm`/`L2Norm`/`Softmax`.
 fn check_vec_mode(i: usize, u: &MicroOp) -> Result<()> {
     if u.flags == 0 {
         return Ok(());
@@ -297,10 +297,13 @@ fn check_vec_mode(i: usize, u: &MicroOp) -> Result<()> {
         VEC_FLAG_RESET | VEC_FLAG_ACCUM | VEC_FLAG_ACCUM_SE | VEC_FLAG_COMPUTE | VEC_FLAG_APPLY
     );
     ensure!(valid, "uop {i}: invalid VEC_POST mode flag {:#x}", u.flags);
-    let is_row_op = matches!(u.vec_kind()?, VecKind::RmsNorm | VecKind::Softmax);
+    let is_row_op = matches!(
+        u.vec_kind()?,
+        VecKind::RmsNorm | VecKind::L2Norm | VecKind::Softmax
+    );
     ensure!(
         is_row_op,
-        "uop {i}: VEC_POST mode {:#x} is only legal on RmsNorm/Softmax",
+        "uop {i}: VEC_POST mode {:#x} is only legal on RmsNorm/L2Norm/Softmax",
         u.flags
     );
     Ok(())
@@ -1270,7 +1273,7 @@ impl<'a> Ctx<'a> {
                 }
             }
             // C read -> C write (in place when out == in1).
-            VecKind::Silu | VecKind::RmsNorm | VecKind::Relu2 => {
+            VecKind::Silu | VecKind::RmsNorm | VecKind::L2Norm | VecKind::Relu2 => {
                 ensure!(
                     in1_t.domain == Domain::C,
                     "op {i}: {:?} input must be C-domain",
@@ -1278,9 +1281,11 @@ impl<'a> Ctx<'a> {
                 );
                 if matches!(v.kind, VecKind::Silu | VecKind::Relu2) && v.n > self.cfg.pe_cols {
                     self.vec_strip_silu(i, v)?;
-                } else if v.kind == VecKind::RmsNorm && v.n > self.cfg.pe_cols {
+                } else if matches!(v.kind, VecKind::RmsNorm | VecKind::L2Norm)
+                    && v.n > self.cfg.pe_cols
+                {
                     // Wide staged C, in place: per-row multi-strip protocol.
-                    self.vec_strip_rmsnorm(i, v)?;
+                    self.vec_strip_row_norm(i, v)?;
                 } else {
                     let src = self.bank_of_c(v.in1).ok_or_else(|| {
                         anyhow!("op {i}: in1 C tensor {} is not in a C bank", v.in1)
@@ -1533,18 +1538,21 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    /// Wide-strip in-place `RmsNorm` over a staged (CSlot) C region (doc
-    /// §4.3/§5.2): per row, `RESET` the row scalar, C-load + `ACCUM` each
-    /// n-strip (pass 1, `ss += Σx²`), run the divider once (`COMPUTE`,
-    /// carrying the full row width `n`), then C-load + `APPLY` + C-store
-    /// each n-strip (pass 2, `y = clamp8(x·r >> 20)`). The scalar row state
-    /// is held in pipe registers across the strip uops. The per-row body is
-    /// rolled into one hardware loop — every DMA in it steps by the region
-    /// stride per row — so an `m`-row region costs one body of uops.
-    fn vec_strip_rmsnorm(&mut self, i: usize, v: &VecOp) -> Result<()> {
+    /// Wide-strip in-place row normalization (`RmsNorm`/`L2Norm`) over a
+    /// staged (CSlot) C region (doc §4.3/§5.2): per row, `RESET` the row
+    /// scalar, C-load + `ACCUM` each n-strip (pass 1, `ss += Σx²`), run the
+    /// divider once (`COMPUTE`, carrying the full row width `n` — the RmsNorm
+    /// dividend `n·2^40` uses it, the L2Norm dividend `2^40` does not), then
+    /// C-load + `APPLY` + C-store each n-strip (pass 2,
+    /// `y = clamp8(x·r >> 20)`). The scalar row state is held in pipe
+    /// registers across the strip uops. The per-row body is rolled into one
+    /// hardware loop — every DMA in it steps by the region stride per row —
+    /// so an `m`-row region costs one body of uops.
+    fn vec_strip_row_norm(&mut self, i: usize, v: &VecOp) -> Result<()> {
         ensure!(
             v.out == v.in1,
-            "op {i}: wide RmsNorm must be in place (out == in1)"
+            "op {i}: wide {:?} must be in place (out == in1)",
+            v.kind
         );
         let region = self
             .plan
@@ -1553,7 +1561,8 @@ impl<'a> Ctx<'a> {
             .clone();
         ensure!(
             matches!(region.layout, RegionLayout::CSlot),
-            "op {i}: wide RmsNorm needs a CSlot region"
+            "op {i}: wide {:?} needs a CSlot region",
+            v.kind
         );
         let cfg = self.cfg;
         let n_s = cfg.pe_cols; // strip width (C-side: words per bank row)
@@ -1568,7 +1577,7 @@ impl<'a> Ctx<'a> {
             b.vec(MicroOp::vec_post_mode(
                 c_bank,
                 c_bank,
-                VecKind::RmsNorm,
+                v.kind,
                 VEC_FLAG_RESET,
                 0,
                 1,
@@ -1586,7 +1595,7 @@ impl<'a> Ctx<'a> {
                 b.vec(MicroOp::vec_post_mode(
                     c_bank,
                     c_bank,
-                    VecKind::RmsNorm,
+                    v.kind,
                     VEC_FLAG_ACCUM,
                     0,
                     1,
@@ -1597,7 +1606,7 @@ impl<'a> Ctx<'a> {
             b.vec(MicroOp::vec_post_mode(
                 c_bank,
                 c_bank,
-                VecKind::RmsNorm,
+                v.kind,
                 VEC_FLAG_COMPUTE,
                 0,
                 1,
@@ -1615,7 +1624,7 @@ impl<'a> Ctx<'a> {
                 b.vec(MicroOp::vec_post_mode(
                     c_bank,
                     c_bank,
-                    VecKind::RmsNorm,
+                    v.kind,
                     VEC_FLAG_APPLY,
                     0,
                     1,
@@ -2318,10 +2327,12 @@ fn uop_busy(u: &MicroOp, cfg: &HwConfig) -> u64 {
                 | Ok(VecKind::Relu2)
                 | Ok(VecKind::RoPE)
                 | Ok(VecKind::Add) => m * chunks,
-                // RmsNorm row: P1 (chunks) + divider + isqrt + P2 (chunks);
-                // the wide-strip modes split that across per-row uops (the
-                // COMPUTE uop carries the one-shot divider + isqrt).
-                Ok(VecKind::RmsNorm) => match u.flags {
+                // RmsNorm/L2Norm row: P1 (chunks) + divider + isqrt + P2
+                // (chunks); the wide-strip modes split that across per-row
+                // uops (the COMPUTE uop carries the one-shot divider +
+                // isqrt). Identical cycle structure for both (the L2Norm
+                // dividend 2^40 still takes the 54-bit divider).
+                Ok(VecKind::RmsNorm) | Ok(VecKind::L2Norm) => match u.flags {
                     VEC_FLAG_RESET => 0,
                     VEC_FLAG_ACCUM => chunks,
                     VEC_FLAG_COMPUTE => div + isq,
@@ -2572,6 +2583,62 @@ mod tests {
         // The in-place RmsNorm reads and writes the same C bank.
         let rn = &s.uops[7];
         assert_eq!(rn.src, rn.dst, "RmsNorm is in place");
+        let _ = p;
+    }
+
+    #[test]
+    fn matmul_l2norm_schedule() {
+        let (p, _plan, s) =
+            schedule_model(vec![mm(8, 8, 8), LayerSpec::L2Norm { m: 8, n: 8 }]).expect("schedules");
+        let kinds: Vec<(UopKind, Option<VecKind>)> = s
+            .uops
+            .iter()
+            .map(|u| {
+                (
+                    u.kind,
+                    (u.kind == UopKind::VecPost)
+                        .then(|| u.vec_kind().ok())
+                        .flatten(),
+                )
+            })
+            .collect();
+        // SELF_TEST, HARVEST, A-load, W-load, compute, SS (quantize),
+        // Extend (A->C), L2Norm (C->C in place), C-store, HALT.
+        assert_eq!(kinds[0], (UopKind::SelfTest, None));
+        assert_eq!(kinds[5], (UopKind::VecPost, Some(VecKind::ScaleShift)));
+        assert_eq!(kinds[6], (UopKind::VecPost, Some(VecKind::Extend)));
+        assert_eq!(kinds[7], (UopKind::VecPost, Some(VecKind::L2Norm)));
+        assert_eq!(kinds[8].0, UopKind::DmaStore);
+        assert_eq!(kinds[kinds.len() - 1], (UopKind::Halt, None));
+        // The in-place L2Norm reads and writes the same C bank.
+        let l2 = &s.uops[7];
+        assert_eq!(l2.src, l2.dst, "L2Norm is in place");
+        let _ = p;
+    }
+
+    #[test]
+    fn wide_l2norm_strips_and_rolls() {
+        // n = 32 > pe_cols = 8: 4 C strips per row; the per-row body rolls
+        // into one 8-trip loop (every DMA steps by the region stride).
+        let (p, _plan, s) = schedule_model(vec![mm(8, 32, 8), LayerSpec::L2Norm { m: 8, n: 32 }])
+            .expect("schedules");
+        s.verify(&e2e_cfg()).expect("legal");
+        assert_eq!(
+            count(&s.uops, |u| u.kind == UopKind::LoopBegin),
+            1,
+            "the wide L2Norm per-row body should roll into one 8-trip loop"
+        );
+        let l2: Vec<&MicroOp> = s
+            .uops
+            .iter()
+            .filter(|u| u.kind == UopKind::VecPost && u.vec_op == VecKind::L2Norm as u8)
+            .collect();
+        // One body: RESET + 4 ACCUM + COMPUTE + 4 APPLY = 10.
+        assert_eq!(l2.len(), 10, "one per-row body of flag-mode uops");
+        assert!(
+            l2.iter().all(|u| u.m_off == 1 && u.src == u.dst),
+            "per-row in place (m = 1, C->C)"
+        );
         let _ = p;
     }
 

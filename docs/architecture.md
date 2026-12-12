@@ -4,7 +4,7 @@ k4core is a workload-and-PDK-driven AI-accelerator ASIC generator and
 cycle-accurate simulator. Inputs:
 
 1. **Model Topology Graph** — `model.toml` (JSON-compatible IR): layers
-   (`MatMul`, `FusedAttention`, `RmsNorm`, `SwiGLU`, `Softmax`) with exact
+   (`MatMul`, `FusedAttention`, `RmsNorm`, `L2Norm`, `SwiGLU`, `Softmax`) with exact
    `(M, N, K)` shapes and `Int8` / `Int4` / `Ternary {-1,0,+1}` precisions.
 2. **Silicon & PDK Constraints** — `tech.toml`: `max_die_area_mm2`,
    `target_freq_mhz`, `offchip_bw_gbps`, and cell/SRAM area & energy parameters
@@ -81,6 +81,9 @@ pub enum LayerSpec {
         kv_heads: Option<u32>, rope_dim: Option<u32>,
     },
     RmsNorm { m: u32, n: u32 },
+    // Row-wise L2 normalization (in: m x n, out: m x n, Int8 domain):
+    // each row scaled to unit L2 length (the coarse Int8 image of x / ||x||).
+    L2Norm { m: u32, n: u32 },
     SwiGLU { m: u32, n: u32, weight: Precision, act: Precision }, // in: m x 2n, out: m x n
     Softmax { m: u32, n: u32 },
     // Squared-ReLU FFN (BitNet-style): H = relu2(X·W_up) (k x n weights),
@@ -196,6 +199,18 @@ Rust and the vector pipe implements the same algorithms in RTL):
   `ss = max(Σ x_i², n)`  (64-bit)
   `r  = isqrt(n * 2^40 / ss)`  (≤ 2^20)
   `y_i = clamp8((x_i * r) >> 20)`
+- **L2Norm** (in: Int8, out: Int8, in place on C), per row of `n`:
+  `ss = max(Σ x_i², 1)`  (64-bit)
+  `r  = isqrt(2^40 / ss)`  (≤ 2^20)
+  `y_i = clamp8((x_i * r) >> 20)`
+
+  The scale is `1/||x||` (no `n` average, unlike RmsNorm): the row maps to
+  unit L2 length in exact math, so `x_i/||x||` lies in (-1, 1) for every
+  element of a row with more than one nonzero element and the arithmetic
+  (toward -∞) shift gives the coarse Int8 unit-vector image — 0 for the
+  positive fractions, -1 for the negative ones (±1 only for a row dominated
+  by a single power-of-two spike, where `a · floor(2^20/a) == 2^20`). The
+  `ss` floor is 1 (not `n`): a zero row keeps `r = 2^20` and stays zero.
 - **Softmax** (in: Int32, out: Int8), per row of `n`, parameter `shift`:
   `mx  = max x_i`
   `e_i = EXP_LUT[ min((mx - x_i) >> shift, 255) ]`   (u32)
@@ -244,8 +259,9 @@ return x
 `recip32(num, den) = (num + den/2) / den` with `num = 2^32` (rounding); its
 RTL counterpart is the Softmax's 33-bit restoring division
 (`VEC_SMX_DIV_STEPS = 33` cycles, quotient `q ≤ 2^32`). RmsNorm's larger
-dividend `n·2^40 / max(ss, n)` uses the wider 54-bit divider
-(`VEC_DIV_STEPS = 54`, doc §4.3) followed by the 32-step `isqrt`.
+dividend `n·2^40 / max(ss, n)` and L2Norm's `2^40 / max(ss, 1)` use the
+wider 54-bit divider (`VEC_DIV_STEPS = 54`, doc §4.3) followed by the
+32-step `isqrt`.
 
 ### 2.3 Microcode encoding — `ir::microcode`
 
@@ -302,14 +318,17 @@ Bank ids are in the **microcode space and unified across every unit** (DMA,
 `COMPUTE_TILE`, and the vector pipe's `dst`/`src`): 0=W0, 1=W1, 2=A0, 3=A1,
 4=C0, 5=C1 (double-buffered pairs).
 `vec_op` (4 bits): 0=ScaleShift(out8), 1=SiLU, 2=RmsNorm, 3=Softmax,
-4=Transpose, 5=SwiGLU, 6=Extend, 7=Relu2, 8=RoPE, 9=Add; `shift`
+4=Transpose, 5=SwiGLU, 6=Extend, 7=Relu2, 8=RoPE, 9=Add, 10=L2Norm; `shift`
 (5 bits, 0..=31) parameterizes ScaleShift/Softmax/Relu2.
 For `VEC_POST`, `m_off`/`n_off` carry the region shape (m, n).
 SwiGLU reads the `src` C bank (silued gate, Int16-in-C domain) and the
 `dst` A bank (up, Int8 domain); the result overwrites the `dst` A bank.
 Extend reads the `src` bank (Int8 domain) and writes the `dst` C bank
 (sign-extended words). Relu2 is in place on C (`src == dst`), the Int8
-value of the C word is the input. Add reads the `src` A bank (in1) and the
+value of the C word is the input. RmsNorm/L2Norm/SiLU are C-bank ops: they
+read the Int8 value of the C word from the `src` C bank and write the
+resulting Int8 word to the `dst` C bank (in place when `src == dst`).
+Add reads the `src` A bank (in1) and the
 `dst` A bank (in2) and overwrites the `dst` A bank. RoPE is in place on A
 (`src == dst`) and reuses three otherwise-free VEC_POST fields for its
 parameters: `k_t` = `log2(d_h / 2)` (the FREQ ROM class; n == d_h, the
@@ -341,20 +360,22 @@ offset`. The offsets are kind-aliased slots (table above):
 
 `VEC_POST` `flags` (8 bits) select the wide-strip mode. `0` is the legacy
 single-shot mode (the whole region processed by one uop, `n <= pe_cols`).
-The one-hot wide modes are legal only on `RmsNorm`/`Softmax` regions wider
-than `pe_cols`, and process the region per-row (`m = 1` uops) with the row
-scalar state held in pipe registers across strip uops: `RESET` (1, clear the
-row accumulators), `ACCUM` (2, pass 1: `ss += Σx²` for RmsNorm /
-`mx = max(mx, x)` for Softmax), `ACCUM_SE` (4, pass 2: `se += Σexp(mx − x)`,
-Softmax), `COMPUTE` (8, run the divider once for the row scale `r`/`q`), and
+The one-hot wide modes are legal only on `RmsNorm`/`L2Norm`/`Softmax`
+regions wider than `pe_cols`, and process the region per-row (`m = 1` uops)
+with the row scalar state held in pipe registers across strip uops:
+`RESET` (1, clear the row accumulators), `ACCUM` (2, pass 1: `ss += Σx²`
+for RmsNorm/L2Norm / `mx = max(mx, x)` for Softmax), `ACCUM_SE` (4, pass 2:
+`se += Σexp(mx − x)`, Softmax), `COMPUTE` (8, run the divider once for the
+row scale `r`/`q`), and
 `APPLY` (16, scale and store the strip using the held scalar). The per-row
 order is `RESET → [C-load + ACCUM]×strips → COMPUTE →
 [C-load + (ACCUM_SE)]* → [C-load + APPLY + store]×strips` (§4.3).
 
 The vector pipe's restoring divider runs a fixed `VEC_DIV_STEPS = 54` steps
-(RmsNorm dividend `n·2^40`, which needs all 54 bits for `n < 2^14`), the
-integer square root a fixed `VEC_ISQ_STEPS = 32`, and the Softmax-only
-divider a fixed `VEC_SMX_DIV_STEPS = 33` (`q = ⌊(2^32 + se/2)/se⌋ ≤ 2^32`).
+(RmsNorm dividend `n·2^40`, which needs all 54 bits for `n < 2^14`; the
+L2Norm dividend `2^40` fits with room to spare), the integer square root a
+fixed `VEC_ISQ_STEPS = 32`, and the Softmax-only divider a fixed
+`VEC_SMX_DIV_STEPS = 33` (`q = ⌊(2^32 + se/2)/se⌋ ≤ 2^32`).
 
 The compiler emits uops; `k4core-arch`'s uop sequencer consumes the same words.
 
@@ -635,8 +656,8 @@ in:  dma_rdata[dma_bus_bits-1:0]      # 1-cycle read latency
 
 `vector_lanes` lanes of 32-bit data, fed from C-bank slice reads (one region
 row = `n` values per cycle, chunked by `lanes`). Ops per `ir::fp` semantics,
-one op per uop (`ScaleShift`/`SiLU`/`RmsNorm`/`Softmax`/`Transpose`/`SwiGLU`/
-`Extend`/`Relu2`/`RoPE`/`Add`):
+one op per uop (`ScaleShift`/`SiLU`/`RmsNorm`/`L2Norm`/`Softmax`/
+`Transpose`/`SwiGLU`/`Extend`/`Relu2`/`RoPE`/`Add`):
 
 - **LUTs**: a 12-bit **EXP ROM** (natural-exponential table for `Softmax`,
   indexed by the reduced exponent/mantissa), a 16-bit **SILU ROM**, a
@@ -647,12 +668,14 @@ one op per uop (`ScaleShift`/`SiLU`/`RmsNorm`/`Softmax`/`Transpose`/`SwiGLU`/
 - **Per-row restoring division and integer `isqrt`** run as their own pipe
   states (`DIV`, `ISQ`); the golden mirrors them exactly. The divider is a
   fixed **54-bit** restoring divider (`VEC_DIV_STEPS = 54` steps) wide enough
-  for the RmsNorm dividend `n·2^40` at `n < 2^14`; the `isqrt` runs a fixed
-  `VEC_ISQ_STEPS = 32`. `Softmax` skips the `isqrt` entirely (its row scale is
+  for the RmsNorm dividend `n·2^40` at `n < 2^14` and the L2Norm dividend
+  `2^40`; the `isqrt` runs a fixed `VEC_ISQ_STEPS = 32`. `Softmax` skips
+  the `isqrt` entirely (its row scale is
   the reciprocal `q = ⌊(2^32 + se/2)/se⌋`, a `VEC_SMX_DIV_STEPS = 33`-step
   division — the legacy dead `isqrt` pass was removed).
-- `RmsNorm` (2 passes: SS-accumulate → scale) and `Softmax` (3 passes: max →
-  exp/sum → normalize) read the **32-bit** C region. A **wide** region
+- `RmsNorm`/`L2Norm` (2 passes: SS-accumulate → scale) and `Softmax`
+  (3 passes: max → exp/sum → normalize) read the **32-bit** C region. A
+  **wide** region
   (`n > pe_cols`) runs the per-row multi-strip protocol below instead of the
   single-shot passes. `Transpose` (m×n → n×m, one output write per cycle),
   `SwiGLU` (reads gate + up bank, one pass), and `Extend` (reads the `src`
@@ -685,7 +708,7 @@ one op per uop (`ScaleShift`/`SiLU`/`RmsNorm`/`Softmax`/`Transpose`/`SwiGLU`/
 
 **Wide multi-strip row reduction (doc §2.3 flags).** When `n > pe_cols` a row
 does not fit one C-bank row, so the pipe processes it per row (`m = 1` uops),
-C-loading each `n_s`-wide strip (strip width `pe_cols` for `RmsNorm`,
+C-loading each `n_s`-wide strip (strip width `pe_cols` for `RmsNorm`/`L2Norm`,
 `min(pe_cols, pe_rows)` for `Softmax` — the A write has no column offset), with
 the row scalar state (sum of squares / row max / exp sum) held in pipe
 registers across the strip uops:
@@ -694,6 +717,8 @@ registers across the strip uops:
   [C-load + APPLY + C-store]×strips`. `ACCUM` folds `ss += Σx²` across strips;
   `COMPUTE` runs the 54-step division + 32-step `isqrt` once for the row scale
   `r = isqrt(n·2^40 / max(ss, n))`; `APPLY` scales and stores each strip.
+- `L2Norm`: the same protocol with the constant COMPUTE dividend `2^40`
+  (row scale `r = isqrt(2^40 / max(ss, 1))`, §2.2).
 - `Softmax`: `RESET → [C-load + ACCUM]×strips → [C-load + ACCUM_SE]×strips →
   COMPUTE → [C-load + APPLY + A-store]×strips`. `ACCUM` folds the row max,
   `ACCUM_SE` folds `se += Σexp(mx − x)`, `COMPUTE` runs the 33-step division
@@ -710,10 +735,11 @@ ops (`ScaleShift`, `SiLU`, `SwiGLU`, `Extend`) **strip-schedule** — the
 scheduler splits the region into `(m_s, n_s)` strips at bank (0,0) with
 `n_s = min(n, pe_cols, pe_rows for the A side)` and C-loads (or A-loads)
 each strip, so they fit **any** region width. The row-reduction ops
-(`RmsNorm`, `Softmax`) likewise fit **any** region width: `n <= pe_cols` runs
-the single-shot passes above, and `n > pe_cols` runs the wide multi-strip
-protocol — their only extra bounds are the 54-bit dividend (`RmsNorm`:
-`n < 2^14`) and non-degenerate bank geometry. `Softmax` rejects the one
+(`RmsNorm`, `L2Norm`, `Softmax`) likewise fit **any** region width: `n <=
+pe_cols` runs the single-shot passes above, and `n > pe_cols` runs the wide
+multi-strip protocol — their only extra bounds are the 54-bit dividend
+(`RmsNorm`: `n < 2^14`; `L2Norm` mirrors the bound) and non-degenerate bank
+geometry. `Softmax` rejects the one
 unexpressible case `pe_rows < n <= pe_cols` (the C input stays bank-only with
 no region to strip-load, and the A write has no column offset). `Transpose`
 reads/writes whole bank rows and keeps the bank-width bounds. `n <= lanes`
@@ -723,7 +749,7 @@ chunks the elementwise ops. `RoPE` is single-shot (no strips): the whole
 
 **Cycle counts (DSE + sim agree):** `ScaleShift/SiLU/SwiGLU/Extend/Relu2/Add:
 ceil(n/lanes) * m`; `RoPE: ceil(n/lanes) * m` (one pass, the lane math is
-per-cycle); `RmsNorm: 2*ceil(n/lanes)*m + m*(54+32)` (two chunk
+per-cycle); `RmsNorm`/`L2Norm: 2*ceil(n/lanes)*m + m*(54+32)` (two chunk
 passes + the 54-step division + the 32-step `isqrt`; a wide region uses
 `ceil(n/pe_cols)` strips per pass); `Softmax: 3*ceil(n/lanes)*m + m*33`
 (three chunk passes + the 33-step division; a wide region uses
@@ -890,10 +916,10 @@ evictions). In-place ops use `out == in1`. Lowerings:
   (k' = the producer matmul's depth), an Int8-in-C region gets
   `ScaleShift(shift=0)` (the Int8 clamp — the identity for in-range
   values).
-- `RmsNorm{m,n}` -> **in-place** `Vec RmsNorm` on an Int8-in-C region
-  (`ensure_int8_c` inserts an `Extend` for an A8 producer, `ScaleShift` +
-  `Extend` for an Int32 producer); the pipe latches each row before
-  overwriting it.
+- `RmsNorm{m,n}` / `L2Norm{m,n}` -> **in-place** `Vec RmsNorm` / `Vec
+  L2Norm` on an Int8-in-C region (`ensure_int8_c` inserts an `Extend` for an
+  A8 producer, `ScaleShift` + `Extend` for an Int32 producer); the pipe
+  latches each row before overwriting it.
 - `Softmax{m,n}` -> `Vec Softmax(shift=14)` reading the **Int32 C row
   directly** (no pre-scale op) and writing Int8 bytes straight into the
   A bank.
@@ -994,11 +1020,12 @@ matches the `shift_to_bits` clamp, so the quantization shift always fits.
 `vec_fit` checks the vec ops the same way: the elementwise ops
 (ScaleShift/SiLU/SwiGLU/Extend) **strip-schedule** and fit any region
 width (the strip is at most `pe_cols`/`pe_rows` wide, C-/A-loaded from the
-region). The row-reduction ops (RmsNorm, Softmax) **also** fit any region
-width: `n <= pe_cols` keeps the single-shot bank bounds (RmsNorm C-read fit;
-Softmax C-read + A-write fit), and `n > pe_cols` runs the wide multi-strip
-protocol (doc §4.3) — bounded only by the 54-bit dividend (RmsNorm:
-`n < 2^14`) and non-degenerate bank geometry. Softmax rejects the one
+region). The row-reduction ops (RmsNorm, L2Norm, Softmax) **also** fit
+any region width: `n <= pe_cols` keeps the single-shot bank bounds (RmsNorm/
+L2Norm C-read fit; Softmax C-read + A-write fit), and `n > pe_cols` runs the
+wide multi-strip protocol (doc §4.3) — bounded only by the 54-bit dividend
+(RmsNorm: `n < 2^14`; L2Norm mirrors the bound) and non-degenerate bank
+geometry. Softmax rejects the one
 unexpressible case `pe_rows < n <= pe_cols` (bank-only C input, no A column
 offset). Transpose reads/writes whole bank rows and keeps the bank-width
 bounds (the (n,m) output fits). `attention_fit` is the
@@ -1065,17 +1092,18 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
   §2.3); a new A dst tenant is placed by the tiers below. The strip
   paths always work at bank row 0 (their loads/stores are pinned there).
   Transpose is always bank-wide.
-  The row-reduction ops (RmsNorm, Softmax) **also** fit any width:
-  `n <= pe_cols` runs the single-shot bank-wide op, and `n > pe_cols`
+  The row-reduction ops (RmsNorm, L2Norm, Softmax) **also** fit any
+  width: `n <= pe_cols` runs the single-shot bank-wide op, and `n > pe_cols`
   runs the **wide multi-strip protocol** (doc §4.3) — a per-row (`m = 1`)
   sequence of flag-mode uops, `RESET`, then `C-load + ACCUM` per strip
-  (RmsNorm strip width `pe_cols`; Softmax `min(pe_cols, pe_rows)`),
-  `COMPUTE` once, then `C-load + (ACCUM_SE) + (APPLY) + store` per strip.
-  The per-row body is rolled into one hardware loop
-  (`LOOP_BEGIN`/`LOOP_END`, doc §4.4) only when every DMA in the body
-  shares the same byte `delta` (RmsNorm: always — one C stride; Softmax:
-  only when the C and A regions share a row stride) and `m >= 2`;
-  otherwise it is emitted per row, unrolled.
+  (RmsNorm/L2Norm strip width `pe_cols`; Softmax
+  `min(pe_cols, pe_rows)`), `COMPUTE` once (L2Norm with the constant `2^40`
+  dividend), then `C-load + (ACCUM_SE) + (APPLY) + store` per strip. The
+  per-row body is rolled into one hardware loop (`LOOP_BEGIN`/`LOOP_END`,
+  doc §4.4) only when every DMA in the body shares the same byte `delta`
+  (RmsNorm/L2Norm: always — one C stride; Softmax: only when the C and A
+  regions share a row stride) and `m >= 2`; otherwise it is emitted per
+  row, unrolled.
   `Relu2` is in place on C and follows the in-place SiLU shape (bank-wide
   when `n <= pe_cols`, strip C-load/in-place C-store otherwise). `Add`
   (two distinct A banks, in place on the `dst` bank) runs bank-wide when
@@ -1144,12 +1172,12 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
   byte-disabled, so a sub-row store never clobbers the row's live bytes
   — column-offset A-stores never exist), C-domain via the per-strip
   C-stores above. A C-domain output that a *producing* op already staged
-  off-chip per strip — a matmul (per `(m,n)` tile) or a **wide** RmsNorm
-  (per row strip) — is marked stored and the finalize full-region
+  off-chip per strip — a matmul (per `(m,n)` tile) or a **wide** RmsNorm/
+  L2Norm (per row strip) — is marked stored and the finalize full-region
   C-store is **skipped**: the C bank holds one `pe_cols`-word row at a
   time, so a store wider than `pe_cols` would read zeros past the bank
-  row. A narrow in-place RmsNorm output (the C bank still holds the whole
-  row) is stored width-limited from the bank, `cols = region cols`.
+  row. A narrow in-place RmsNorm/L2Norm output (the C bank still holds the
+  whole row) is stored width-limited from the bank, `cols = region cols`.
   Then `HALT` (sticky).
 
 Output: `Schedule { uops: Vec<MicroOp>, plan: TensorPlan, est_cycles: u64 }`.
@@ -1158,11 +1186,13 @@ next to the DSE prediction and the measured run; the DSE itself uses its own
 per-layer roofline, doc §6 — it must not depend on this crate): per
 uop, the 2-cycle FETCH+WAIT plus the busy cycles — compute
 `k_t + 2·m_t + pcols − 1` (§4.1 full-width stream);
-ScaleShift/SiLU/SwiGLU/Extend/Relu2/Add/RoPE `m·ceil(n/lanes)`; RmsNorm (legacy) `m·(2·ceil(n/lanes)+54+32)`
-(two chunk passes + the 54-step division + the 32-step `isqrt`); Softmax
-(legacy) `m·(3·ceil(n/lanes)+33)` (three chunk passes + the 33-step
-division); the wide-strip modes bill per uop — `RESET` 0, `ACCUM`/`ACCUM_SE`/
-`APPLY` `ceil(n/lanes)`, `COMPUTE` `54+32` (RmsNorm) or `33` (Softmax) — so a
+ScaleShift/SiLU/SwiGLU/Extend/Relu2/Add/RoPE `m·ceil(n/lanes)`;
+RmsNorm/L2Norm (legacy) `m·(2·ceil(n/lanes)+54+32)` (two chunk passes + the
+54-step division + the 32-step `isqrt` — the L2Norm dividend `2^40` still
+takes the 54-bit divider); Softmax (legacy) `m·(3·ceil(n/lanes)+33)` (three
+chunk passes + the 33-step division); the wide-strip modes bill per uop —
+`RESET` 0, `ACCUM`/`ACCUM_SE`/`APPLY` `ceil(n/lanes)`, `COMPUTE` `54+32`
+(RmsNorm/L2Norm) or `33` (Softmax) — so a
 rolled wide row sums to the same per-row cost; Transpose `m·n`; A-load
 `rows·cols + rows·(1 + ceil(cols·8/bus)) + 8`; A/C-store
 `rows·ceil(cols·row_bits_elem/bus) + rows + 8` (width-limited by the uop
@@ -1226,7 +1256,7 @@ dma_bytes: MatMul n_tiles·m·k + m_tiles·k·n + 4·m·n
                # (head 0 C-stores, later heads C-load the running sum;
                # §5.1 pass B);
            Relu2FFN m·k + 2·n·k + m·k;   # X, W_up + W_down, Y
-           RmsNorm/Softmax 0  (in-chip re-pack traffic is not counted)
+           RmsNorm/L2Norm/Softmax 0  (in-chip re-pack traffic is not counted)
            RoPE/Residual* 0  (in-bank passes)
 dma      = max(⌈dma_bytes/(bus/8)⌉, ⌈dma_bytes/offchip_bytes_per_cycle⌉)
 layer    = max(compute, dma) + 2·nops
@@ -1234,7 +1264,7 @@ layer    = max(compute, dma) + 2·nops
 
 with `sub = m_tiles·n_tiles·k_tiles` and `nops` = the standard 3D
 lowering's uop count (MatMul: `3·sub + (1 if output) + 3`; SwiGLU:
-`6·sub + 3`; RmsNorm/Softmax: `2`; FusedAttention: `heads·(3·Σsub + 11)
+`6·sub + 3`; RmsNorm/L2Norm/Softmax: `2`; FusedAttention: `heads·(3·Σsub + 11)
 + 3`, plus `(2·heads−1)·ty_subtiles` for a wide Y (d > pe_cols: one C
 DMA uop per (m,n) strip, per head — C-store, and C-load of the running
 sum for heads after the first), plus inline RoPE `heads + kv_heads`

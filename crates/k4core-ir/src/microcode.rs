@@ -130,6 +130,13 @@ pub enum VecKind {
     /// `src` A bank and `in2` from the `dst` A bank (two distinct banks,
     /// the SwiGLU two-bank pattern with an A source).
     Add = 9,
+    /// Row-wise L2 norm, in place on the C bank (`src == dst`), Int8 in /
+    /// Int8 out (see `ir::fp::l2norm_row`): `ss = max(Σx², 1)`,
+    /// `r = isqrt(2^40 / ss)`, `y = clamp8(x·r >> 20)`. Same two-pass
+    /// (sum-of-squares, then scale) structure and wide-strip flag protocol
+    /// as `RmsNorm`, but the COMPUTE dividend is the constant `2^40` (no
+    /// `n` factor) and the `ss` floor is 1 (not `n`).
+    L2Norm = 10,
 }
 
 impl VecKind {
@@ -145,6 +152,7 @@ impl VecKind {
             7 => Ok(VecKind::Relu2),
             8 => Ok(VecKind::RoPE),
             9 => Ok(VecKind::Add),
+            10 => Ok(VecKind::L2Norm),
             other => bail!("invalid vec op {other}"),
         }
     }
@@ -154,16 +162,17 @@ impl VecKind {
 pub const FLAG_ZERO_ACC: u8 = 1 << 0;
 
 /// `VEC_POST` wide-strip mode flags (one-hot; only legal on `RmsNorm` /
-/// `Softmax` regions wider than `pe_cols`). `0` is the legacy single-shot
-/// mode (the whole region processed by one uop, `n <= pe_cols`).
+/// `L2Norm` / `Softmax` regions wider than `pe_cols`). `0` is the legacy
+/// single-shot mode (the whole region processed by one uop, `n <= pe_cols`).
 ///
 /// A wide row is processed per-row (`m = 1` uops) with the scalar row state
 /// held in pipe registers across strip uops:
 /// - `RESET`: clear the row accumulators (no data read);
-/// - `ACCUM`: pass 1 — `ss += Σx²` (RmsNorm) or `mx = max(mx, x)` (Softmax);
+/// - `ACCUM`: pass 1 — `ss += Σx²` (RmsNorm/L2Norm) or `mx = max(mx, x)`
+///   (Softmax);
 /// - `ACCUM_SE`: pass 2 — `se += Σexp(mx − x)` (Softmax);
-/// - `COMPUTE`: run the shared divider (plus isqrt for RmsNorm) once,
-///   producing the row scale `r` (RmsNorm) or `q` (Softmax);
+/// - `COMPUTE`: run the shared divider (plus isqrt for RmsNorm/L2Norm)
+///   once, producing the row scale `r` (RmsNorm/L2Norm) or `q` (Softmax);
 /// - `APPLY`: scale and store the strip using the held scalar.
 ///
 /// The per-row order is `RESET → [C-load + ACCUM]×strips → COMPUTE →
@@ -175,8 +184,9 @@ pub const VEC_FLAG_COMPUTE: u8 = 1 << 3;
 pub const VEC_FLAG_APPLY: u8 = 1 << 4;
 
 /// Restoring-division steps of the vector pipe's 54-bit divider (the
-/// RmsNorm dividend `n·2^40` and the Softmax dividend `(2^32 + se/2)·2^21`
-/// both fit 54 bits for `n < 2^14` / `se < 2^33`).
+/// RmsNorm dividend `n·2^40`, the L2Norm dividend `2^40` and the Softmax
+/// dividend `(2^32 + se/2)·2^21` all fit 54 bits for `n < 2^14` /
+/// `se < 2^33`).
 pub const VEC_DIV_STEPS: u32 = 54;
 /// Integer-sqrt steps of the vector pipe (32-bit result, seeded from 2^62).
 pub const VEC_ISQ_STEPS: u32 = 32;
@@ -833,7 +843,7 @@ mod tests {
         assert!(bad.vec_kind().is_err());
         // corrupt the vec_op field to an invalid selector
         let mut w = op.to_words();
-        w[3] = (w[3] & 0xffff) | (0xa << 16);
+        w[3] = (w[3] & 0xffff) | (0xb << 16);
         let bad = MicroOp::from_words(w).expect("decodes (kind is valid)");
         assert!(bad.vec_kind().is_err());
     }
