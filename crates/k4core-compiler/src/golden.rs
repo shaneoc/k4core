@@ -26,6 +26,27 @@ use crate::program::{Domain, PrimOp, Program};
 
 /// Run the program and return the output tensor's values (row-major i32).
 pub fn run(program: &Program) -> Result<Vec<i32>> {
+    let mut data = run_all(program)?;
+    let out_t = program.tensor(program.output)?;
+    let vals = data
+        .get_mut(program.output as usize)
+        .and_then(std::option::Option::take)
+        .ok_or_else(|| anyhow::anyhow!("output tensor not produced"))?;
+    Ok(vals
+        .into_iter()
+        .take((out_t.rows * out_t.cols) as usize)
+        .collect())
+}
+
+/// Run the program and return every produced tensor's final values,
+/// indexed by tensor id (row-major i32). Weight tensors are never
+/// produced (they are only read off-chip) and stay `None`.
+///
+/// The staged off-chip regions of a run hold exactly these values at
+/// halt: a region's final content is the last value stored into it, and
+/// every tile/store of a region lands the corresponding slice of the
+/// tensor's final data.
+pub fn run_all(program: &Program) -> Result<Vec<Option<Vec<i32>>>> {
     let mut data: Vec<Option<Vec<i32>>> = vec![None; program.tensors.len()];
 
     // Model input: seeded Int8 draws, row-major.
@@ -201,14 +222,7 @@ pub fn run(program: &Program) -> Result<Vec<i32>> {
         }
     }
 
-    let out_t = program.tensor(program.output)?;
-    let vals = data[program.output as usize]
-        .take()
-        .ok_or_else(|| anyhow::anyhow!("output tensor not produced"))?;
-    Ok(vals
-        .into_iter()
-        .take((out_t.rows * out_t.cols) as usize)
-        .collect())
+    Ok(data)
 }
 
 /// Draw the B block of matmul op `i`: `k * n` values, row-major, from the

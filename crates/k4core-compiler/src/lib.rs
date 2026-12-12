@@ -22,7 +22,7 @@ pub mod plan;
 pub mod program;
 pub mod scheduler;
 
-pub use golden::{fill_ext, run as golden_run, weight_draw};
+pub use golden::{fill_ext, run as golden_run, run_all as golden_run_all, weight_draw};
 pub use lowering::lower;
 pub use plan::{build_plan, Region, RegionLayout, TensorPlan};
 pub use program::{Domain, MatMul, PrimOp, Program, Tensor, VecOp, NO_TENSOR};

@@ -753,7 +753,13 @@ fn expr_for_op(ctx: &Context, m: &Module, op: &Op, out_width: u32, inputs: &[Src
         }
         Op::Shl => format!("({}) << ({})", a(0), a(1)),
         Op::Shr => format!("({}) >> ({})", a(0), a(1)),
-        Op::Ashr => format!("({}) >>> ({})", a(0), a(1)),
+        // The DAG evaluates `ashr` as a sign-fill shift (sim::shift_arith).
+        // In SystemVerilog the fill of `>>>` follows the SIGNEDNESS OF THE
+        // LEFT OPERAND, not the operator: a bare `logic` net is unsigned, so
+        // `x >>> n` would zero-fill and corrupt every negative value.
+        // `$signed(...)` makes the shift arithmetic, bit-identical to the
+        // DAG. Result width is unchanged (the cast keeps the operand width).
+        Op::Ashr => format!("($signed({}) >>> ({a}))", a(0), a = a(1)),
         Op::SignExt { from } => {
             let (base, _full, lo) = base_of(ctx, m, &inputs[0]);
             let pad = out_width - from;

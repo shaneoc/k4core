@@ -405,8 +405,13 @@ One `.sv` file per module, written to an output dir (or string). Conventions:
 
 - `module <name> ( input logic clk, input logic rst_n, ... );` with
   `localparam` bit widths (`DW`, `AW`, ...).
-- Combinational nodes: `assign <name> = <expr>;` — signed buses are declared
-  `logic signed` and the op is the same token (`+ - * == <`).
+- Combinational nodes: `assign <name> = <expr>;` — all nets are plain
+  `logic` (two's-complement); signed ops emit a `$signed()` cast on the
+  operands: `$signed(a) * $signed(b)`, `$signed(a) < $signed(b)`, and
+  `$signed(a) >>> b`. The cast is what makes `Op::Ashr` correct: in
+  SystemVerilog the fill of a shift follows the *signedness of the left
+  operand*, so a bare `logic` net shifted with `>>>` zero-fills and
+  corrupts every negative value (the DAG's `shift_arith` sign-fills).
 - `Reg`: `always_ff @(posedge clk or negedge rst_n) begin if (!rst_n) q <= RST;
   else if (EN) q <= D; end`.
 - `Sram1Rw` / `StreamFifo` emit as *behavioral* parameterized modules
@@ -1196,8 +1201,9 @@ first diverging offset.
 - **Registered module boundaries**: all top/child output ports are flops
   (or `sram rdata` / fifo outputs). No combinational port-to-port paths across
   instances.
-- All buses carry explicit widths via `localparam`; signed arithmetic on
-  `logic signed`.
+- All buses carry explicit widths via `localparam`; signed arithmetic uses
+  `$signed()` casts on plain `logic` nets (§3.3), arithmetic shifts included
+  (`$signed(x) >>> n` — SV shift fill follows left-operand signedness).
 - SRAMs and FIFOs are the behavioral primitives of 3.1 (MBIST hooks on every
   SRAM; FIFOs are binary-pointer with reset).
 - Spare-column routing is `always_comb` muxes keyed on the harvested `colinv`
@@ -1236,10 +1242,28 @@ first diverging offset.
    covering GQA attention, Ternary Relu2FFN, standalone full + partial
    RoPE, residual add, and a full pre-norm block (RmsNorm + GQA/RoPE +
    residual, RmsNorm + SwiGLU + projection + residual).
-5. **`k4core-dse`**: hand-computed roofline for a tiny model/tech (assert exact
+5. **Full-`npu_top` co-simulation** (`k4core-compiler/tests/cosim_npu.rs`):
+   the emitted RTL is compiled to C++ (`verilator --cc --exe --build -O2`)
+   and driven by the closed-loop `tb_npu.cpp` (boot-loads the 192-bit uop ROM
+   word-wise, models off-chip memory with 1-cycle read latency, runs the
+   program to `halt`, compares the final off-chip state). Two gates: the 8x8
+   pre-norm block (the e2e model through the emitted RTL, ~15 s wall) and
+   the 32x64 llama block on a 32x32 config (a 1024-PE array the Rust
+   CycleSim covers only impractically, ~3 min wall, dominated by the
+   `-O2` co-sim build). The expected state is the golden run's final values
+   for every region the schedule stores (`golden_run_all` + the schedule's
+   `DmaStore` uops); every other byte — input/weight staging, never-stored
+   regions, everything outside the regions — must remain exactly as filled,
+   and the beat-padded tails of narrow stored rows are masked out (they hold
+   on-chip residue, not architectural state). The harness is strict: a
+   missing Verilator / C++ compiler / `make` fails with install/opt-out
+   instructions unless `K4CORE_ALLOW_NO_VERILATOR` is set to a non-empty
+   value other than `0` (skip with a notice); the `k4core gen` binary stays
+   lenient.
+6. **`k4core-dse`**: hand-computed roofline for a tiny model/tech (assert exact
    cycle count of the selected candidate); area enforcement (impossible budget
    -> `Err`; tight budget -> selected area ≤ budget); determinism.
-6. **`k4core-cli` e2e**: Int8 and Ternary transformer-block matmul + fused
+7. **`k4core-cli` e2e**: Int8 and Ternary transformer-block matmul + fused
    vector post verified bit-exact vs golden; **defective-column harvest**
    (inject a faulted PE column -> SELF_TEST flags it -> HARVEST remaps ->
    matmul still bit-exact); verilator lint over the full emitted NPU RTL.
