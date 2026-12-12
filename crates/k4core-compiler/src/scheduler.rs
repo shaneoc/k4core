@@ -94,10 +94,34 @@ impl Schedule {
                         );
                     }
                     ensure!(u.m_off >= 1, "uop {i}: zero-row DMA transfer");
+                    // Tenant co-location: the transfer lands at bank rows
+                    // [row_off, row_off + rows) (doc §5.2).
+                    let (off, depth) = if is_a(u.dst) {
+                        (u32::from(u.row_off_a), cfg.a_slice_depth())
+                    } else if is_c(u.dst) {
+                        (u32::from(u.row_off_c), cfg.c_slice_depth())
+                    } else {
+                        (u32::from(u.row_off_w), cfg.w_slice_depth())
+                    };
+                    ensure!(
+                        off + u32::from(u.m_off) <= depth,
+                        "uop {i}: DMA row range [{off}, {}) exceeds the bank depth {depth}",
+                        off + u32::from(u.m_off)
+                    );
                 }
                 UopKind::DmaStore => {
                     ensure!(is_a(u.src) || is_c(u.src), "uop {i}: only A/C stores exist");
                     ensure!(u.m_off >= 1, "uop {i}: zero-row DMA transfer");
+                    let (off, depth) = if is_a(u.src) {
+                        (u32::from(u.row_off_a), cfg.a_slice_depth())
+                    } else {
+                        (u32::from(u.row_off_c), cfg.c_slice_depth())
+                    };
+                    ensure!(
+                        off + u32::from(u.m_off) <= depth,
+                        "uop {i}: DMA row range [{off}, {}) exceeds the bank depth {depth}",
+                        off + u32::from(u.m_off)
+                    );
                 }
                 UopKind::ComputeTile => {
                     ensure!(is_c(u.dst), "uop {i}: compute dst must be a C bank");
@@ -110,9 +134,54 @@ impl Schedule {
                         u.n_t,
                         u.k_t
                     );
+                    // The C drain reads/writes rows [row_off_c, row_off_c + m_t).
+                    let c_off = u32::from(u.row_off_c);
+                    ensure!(
+                        c_off + u32::from(u.m_t) <= cfg.c_slice_depth(),
+                        "uop {i}: C drain row range [{c_off}, {}) exceeds the C depth {}",
+                        c_off + u32::from(u.m_t),
+                        cfg.c_slice_depth()
+                    );
                 }
                 UopKind::VecPost => {
                     check_vec_mode(i, u)?;
+                    // Tenant co-location: the pipe sweeps rows [row_off,
+                    // row_off + m) in each bank it touches (doc §5.2). RoPE
+                    // forces its row offsets to 0 at decode.
+                    let m = u32::from(u.m_off);
+                    if is_a(u.dst) {
+                        let a_off = u32::from(u.row_off_a);
+                        ensure!(
+                            a_off + m <= cfg.a_slice_depth(),
+                            "uop {i}: A dst row range [{a_off}, {}) exceeds the A depth {}",
+                            a_off + m,
+                            cfg.a_slice_depth()
+                        );
+                    }
+                    if matches!(u.vec_kind()?, VecKind::Add | VecKind::Extend) && is_a(u.src) {
+                        let a_off = u32::from(u.row_off_asrc);
+                        ensure!(
+                            a_off + m <= cfg.a_slice_depth(),
+                            "uop {i}: A src row range [{a_off}, {}) exceeds the A depth {}",
+                            a_off + m,
+                            cfg.a_slice_depth()
+                        );
+                    }
+                    if is_c(u.dst) || is_c(u.src) {
+                        // A Transpose writes `n` rows to the dst C bank.
+                        let m = if matches!(u.vec_kind()?, VecKind::Transpose) {
+                            m.max(u32::from(u.n_off))
+                        } else {
+                            m
+                        };
+                        let c_off = u32::from(u.row_off_c);
+                        ensure!(
+                            c_off + m <= cfg.c_slice_depth(),
+                            "uop {i}: C row range [{c_off}, {}) exceeds the C depth {}",
+                            c_off + m,
+                            cfg.c_slice_depth()
+                        );
+                    }
                     match u.vec_kind()? {
                         VecKind::ScaleShift | VecKind::Softmax => {
                             ensure!(
@@ -237,19 +306,56 @@ fn check_vec_mode(i: usize, u: &MicroOp) -> Result<()> {
     Ok(())
 }
 
-/// Bank-occupancy state: one tenant per bank, typed by the bank family.
+/// Bank-occupancy state: a bank holds a list of tenants in disjoint row
+/// ranges (doc §5.2 co-location). A banks may hold several live A tenants
+/// (e.g. a residual slot co-located above a matmul A-operand); C and W banks
+/// hold a single tenant at row 0 by construction (a live C region is
+/// single-tile; W blocks are re-loaded per matmul).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tenant {
     /// An A8 tensor region in an A bank. `full` = the whole region
     /// (rows 0..m-1) is resident; false = one sub-tile at bank (0,0) of a
-    /// multi-tile load.
-    A { t: u32, full: bool },
+    /// multi-tile load. `row_off`/`rows` = the tenant's bank row range
+    /// (`row_off` is 0 for a matmul A-operand, which the array reads at
+    /// bank row 0).
+    A {
+        t: u32,
+        full: bool,
+        row_off: u32,
+        rows: u32,
+    },
     /// A C tensor region in a C bank (always the whole region: a live C
-    /// region is single-tile by construction).
-    C { t: u32 },
+    /// region is single-tile by construction). `row_off` is the drain's C
+    /// row base (0 for a plain matmul output); `rows` = the M rows the
+    /// drain sweeps (the verify bound).
+    C { t: u32, row_off: u32, rows: u32 },
     /// A W block in a W bank: `t` a W tensor (or an A8 tensor for the
-    /// A->W re-pack), `off` the head-block offset (W tensors only).
-    W { t: u32, off: u32 },
+    /// A->W re-pack), `off` the head-block offset (W tensors only),
+    /// `row_off` the W bank row base (0 for a plain weight load); `rows` =
+    /// the K rows of the loaded block (the verify bound).
+    W {
+        t: u32,
+        off: u32,
+        row_off: u32,
+        rows: u32,
+    },
+}
+
+impl Tenant {
+    /// The bank rows the tenant occupies (its row-range extent).
+    fn extent(&self) -> u32 {
+        match self {
+            Tenant::A { rows, .. } | Tenant::C { rows, .. } | Tenant::W { rows, .. } => *rows,
+        }
+    }
+    /// The tenant's bank row base.
+    fn row_off(&self) -> u32 {
+        match self {
+            Tenant::A { row_off, .. } | Tenant::C { row_off, .. } | Tenant::W { row_off, .. } => {
+                *row_off
+            }
+        }
+    }
 }
 
 /// A rectangular sub-tile of an off-chip region: rows `row..row+rows` ×
@@ -307,7 +413,9 @@ struct Ctx<'a> {
     plan: &'a TensorPlan,
     cfg: &'a HwConfig,
     uops: Vec<MicroOp>,
-    banks: [Option<Tenant>; 6],
+    /// Per bank: the live tenants in disjoint row ranges (co-location). A
+    /// banks may hold several; C/W banks hold one (row 0) by construction.
+    banks: [Vec<Tenant>; 6],
     /// Per tensor: its off-chip region is staged (input/weight regions are
     /// staged by `golden::fill_ext` before the run; A/CSlot regions are
     /// staged by the scheduler's stores).
@@ -374,11 +482,70 @@ impl<'a> Ctx<'a> {
             plan,
             cfg,
             uops: Vec::new(),
-            banks: [None; 6],
+            banks: Default::default(),
             ext_written,
             last_use,
             output_c_stored: false,
         }
+    }
+
+    // ---- bank row-range tenancy (co-location; doc §5.2) ----
+
+    /// The bank's row depth (A: a_slice_depth, C: c_slice_depth, W:
+    /// w_slice_depth).
+    fn bank_depth(&self, bank: u8) -> u32 {
+        match bank {
+            BANK_A0 | BANK_A1 => self.cfg.a_slice_depth(),
+            BANK_C0 | BANK_C1 => self.cfg.c_slice_depth(),
+            _ => self.cfg.w_slice_depth(),
+        }
+    }
+
+    /// The tenant of tensor `t` in `bank`, if resident.
+    fn tenant_in(&self, bank: u8, t: u32) -> Option<Tenant> {
+        self.banks[bank as usize]
+            .iter()
+            .find(|x| match x {
+                Tenant::A { t: x, .. } | Tenant::C { t: x, .. } | Tenant::W { t: x, .. } => *x == t,
+            })
+            .copied()
+    }
+
+    /// Remove the tenant of tensor `t` from `bank` (no A-store: the caller
+    /// has already staged it or it is dead/partial).
+    fn drop_tenant(&mut self, bank: u8, t: u32) {
+        self.banks[bank as usize].retain(|x| !matches!(x, Tenant::A { t: x, .. } | Tenant::C { t: x, .. } | Tenant::W { t: x, .. } if *x == t));
+    }
+
+    /// The free row ranges of an A bank (the gaps between tenant ranges),
+    /// ascending. A bank with no tenants is one free range (0, depth).
+    fn a_free_ranges(&self, bank: u8) -> Vec<(u32, u32)> {
+        let depth = self.bank_depth(bank);
+        let mut occ: Vec<(u32, u32)> = self.banks[bank as usize]
+            .iter()
+            .map(|t| (t.row_off(), t.extent()))
+            .collect();
+        occ.sort_unstable();
+        let mut free = Vec::new();
+        let mut cur = 0u32;
+        for (off, rows) in occ {
+            if off > cur {
+                free.push((cur, off - cur));
+            }
+            cur = cur.max(off + rows);
+        }
+        if cur < depth {
+            free.push((cur, depth - cur));
+        }
+        free
+    }
+
+    /// First-fit a `rows`-row A tenant into `bank`; the row base, or None.
+    fn a_first_fit(&self, bank: u8, rows: u32) -> Option<u32> {
+        self.a_free_ranges(bank)
+            .into_iter()
+            .find(|(_, len)| *len >= rows)
+            .map(|(off, _)| off)
     }
 
     /// Whether tensor `t` is referenced by a Program op after index `i`.
@@ -396,22 +563,30 @@ impl<'a> Ctx<'a> {
     }
 
     fn bank_of_c(&self, t: u32) -> Option<u8> {
-        [BANK_C0, BANK_C1]
-            .into_iter()
-            .find(|&b| matches!(self.banks[b as usize], Some(Tenant::C { t: x }) if x == t))
+        [BANK_C0, BANK_C1].into_iter().find(|&b| {
+            self.tenant_in(b, t)
+                .is_some_and(|x| matches!(x, Tenant::C { .. }))
+        })
     }
 
     /// The A bank holding tensor `t` (a full region preferred), if any.
-    fn bank_of_a(&self, t: u32) -> Option<(u8, bool)> {
-        let mut partial: Option<(u8, bool)> = None;
+    /// Returns (bank, full, row_off).
+    fn bank_of_a(&self, t: u32) -> Option<(u8, bool, u32)> {
+        let mut partial: Option<(u8, bool, u32)> = None;
         for b in [BANK_A0, BANK_A1] {
-            if let Some(Tenant::A { t: x, full }) = self.banks[b as usize] {
+            if let Some(Tenant::A {
+                t: x,
+                full,
+                row_off,
+                ..
+            }) = self.tenant_in(b, t)
+            {
                 if x == t {
                     if full {
-                        return Some((b, true));
+                        return Some((b, true, row_off));
                     }
                     if partial.is_none() {
-                        partial = Some((b, false));
+                        partial = Some((b, false, row_off));
                     }
                 }
             }
@@ -419,57 +594,90 @@ impl<'a> Ctx<'a> {
         partial
     }
 
-    /// Clear an A bank, A-storing a live *full* tenant whose region is not
-    /// staged yet (lazy A-store, doc §5.2). `needed_from` (not `alive`)
+    /// Clear an A bank, A-storing every live *full* tenant whose region is
+    /// not staged yet (lazy A-store, doc §5.2). `needed_from` (not `alive`)
     /// because the current op's remaining operands may still read the tenant
     /// (B re-pack, non-direct A-load) after this eviction. A partial tenant's
     /// data is in the ext region by construction (tile A-loads only fire for
     /// staged regions), so it clears store-free.
     fn evict_a(&mut self, bank: u8, i: usize) -> Result<()> {
-        match self.banks[bank as usize] {
-            Some(Tenant::A { t, full })
-                if self.needed_from(t, i) && full && !self.ext_written[t as usize] =>
-            {
-                self.a_store(t, bank)?;
+        let tens: Vec<Tenant> = self.banks[bank as usize].to_vec();
+        for ten in tens {
+            match ten {
+                Tenant::A {
+                    t, full, row_off, ..
+                } if self.needed_from(t, i) && full && !self.ext_written[t as usize] => {
+                    self.a_store(t, bank, row_off)?;
+                }
+                Tenant::A { .. } => {}
+                other => bail!("bank {bank} holds {other:?} during an A eviction"),
             }
-            Some(Tenant::A { .. }) | None => {}
-            other => bail!("bank {bank} holds {other:?} during an A eviction"),
         }
-        self.banks[bank as usize] = None;
+        self.banks[bank as usize].clear();
+        Ok(())
+    }
+
+    /// Evict only the A tenants of `bank` whose row range overlaps
+    /// `[off, off+rows)` (the matmul A-operand window at bank row 0),
+    /// A-storing the live full ones. Co-located tenants above the window
+    /// (e.g. a residual slot) stay resident.
+    fn evict_a_range(&mut self, bank: u8, i: usize, off: u32, rows: u32) -> Result<()> {
+        let hi = off + rows;
+        let tens: Vec<Tenant> = self.banks[bank as usize].to_vec();
+        for ten in tens {
+            if let Tenant::A {
+                t,
+                full,
+                row_off,
+                rows: trows,
+            } = ten
+            {
+                if row_off < hi && row_off + trows > off {
+                    if self.needed_from(t, i) && full && !self.ext_written[t as usize] {
+                        self.a_store(t, bank, row_off)?;
+                    }
+                    self.drop_tenant(bank, t);
+                }
+            }
+        }
         Ok(())
     }
 
     /// Clear a C bank. A *live* C tenant cannot be evicted: there is no C
     /// load to stage it off-chip.
     fn evict_c(&mut self, bank: u8, i: usize) -> Result<()> {
-        match self.banks[bank as usize] {
-            Some(Tenant::C { t }) if self.alive(t, i) => {
-                bail!(
-                    "C tensor `{}` (id {t}) is needed by later ops but its C bank is \
-                     required — a live C region cannot be evicted (there is no C load)",
-                    self.program.tensor(t)?.name
-                )
+        for ten in self.banks[bank as usize].iter().copied() {
+            match ten {
+                Tenant::C { t, .. } if self.alive(t, i) => {
+                    bail!(
+                        "C tensor `{}` (id {t}) is needed by later ops but its C bank is \
+                         required — a live C region cannot be evicted (there is no C load)",
+                        self.program.tensor(t)?.name
+                    )
+                }
+                Tenant::C { .. } => {}
+                other => bail!("bank {bank} holds {other:?} during a C eviction"),
             }
-            Some(Tenant::C { .. }) | None => {}
-            other => bail!("bank {bank} holds {other:?} during a C eviction"),
         }
-        self.banks[bank as usize] = None;
+        self.banks[bank as usize].clear();
         Ok(())
     }
 
     fn evict_w(&mut self, bank: u8) -> Result<()> {
-        match self.banks[bank as usize] {
-            Some(Tenant::W { .. }) | None => {}
-            other => bail!("bank {bank} holds {other:?} during a W eviction"),
+        for ten in self.banks[bank as usize].iter().copied() {
+            if !matches!(ten, Tenant::W { .. }) {
+                bail!("bank {bank} holds {ten:?} during a W eviction");
+            }
         }
-        self.banks[bank as usize] = None;
+        self.banks[bank as usize].clear();
         Ok(())
     }
 
-    /// Emit an A-store of tensor `t`'s region from `bank`. The store is
+    /// Emit an A-store of tensor `t`'s region from `bank`, reading the
+    /// tenant's bank row range (`row_off`, `region.rows` rows). The store is
     /// width-limited to `region.cols` bytes per row (zero padding to the
     /// beat) with the region's beat-padded row pitch.
-    fn a_store(&mut self, t: u32, bank: u8) -> Result<()> {
+    fn a_store(&mut self, t: u32, bank: u8, row_off: u32) -> Result<()> {
         let region = self
             .plan
             .region(t)
@@ -481,13 +689,22 @@ impl<'a> Ctx<'a> {
             region.cols,
             self.cfg.pe_rows
         );
-        self.uops.push(MicroOp::dma_store_shape(
-            bank,
-            region.ext_addr,
-            region.rows as u16,
-            region.cols as u16,
-            region.stride as u16,
-        ));
+        ensure!(
+            row_off + region.rows <= self.cfg.a_slice_depth(),
+            "tensor {t}: A-store row range [{row_off}, {}) exceeds the A slice depth {}",
+            row_off + region.rows,
+            self.cfg.a_slice_depth()
+        );
+        self.uops.push(
+            MicroOp::dma_store_shape(
+                bank,
+                region.ext_addr,
+                region.rows as u16,
+                region.cols as u16,
+                region.stride as u16,
+            )
+            .with_row_off_a(row_off as u16),
+        );
         self.ext_written[t as usize] = true;
         Ok(())
     }
@@ -502,8 +719,8 @@ impl<'a> Ctx<'a> {
             .ok_or_else(|| anyhow!("A tensor {t} has no off-chip region"))?;
         if matches!(region.layout, RegionLayout::ASlot) && !self.ext_written[t as usize] {
             match self.bank_of_a(t) {
-                Some((b, true)) => self.a_store(t, b)?,
-                Some((b, false)) => bail!(
+                Some((b, true, row_off)) => self.a_store(t, b, row_off)?,
+                Some((b, false, _)) => bail!(
                     "op {i}: A8 tensor {t} has only a partial region in bank {b}; \
                      cannot A-store the full region"
                 ),
@@ -518,7 +735,7 @@ impl<'a> Ctx<'a> {
     /// (data + slot padding): the extra padding bytes land in bank slices
     /// the consumer never reads (its k/width is the data width, and A/W
     /// writes beyond the slice count are dropped).
-    fn a_load_full(&mut self, t: u32, bank: u8, rows: u32) -> Result<()> {
+    fn a_load_full(&mut self, t: u32, bank: u8, row_off: u32, rows: u32) -> Result<()> {
         let region = self
             .plan
             .region(t)
@@ -529,47 +746,141 @@ impl<'a> Ctx<'a> {
             region.tensor
         );
         ensure!(
-            rows <= self.cfg.a_slice_depth(),
-            "A tensor {t}: full-region A-load of {rows} rows exceeds the A slice depth {}",
+            row_off + rows <= self.cfg.a_slice_depth(),
+            "A tensor {t}: full-region A-load of {rows} rows at row {row_off} exceeds the \
+             A slice depth {}",
             self.cfg.a_slice_depth()
         );
-        self.uops.push(MicroOp::dma_load_shape(
-            bank,
-            region.ext_addr,
-            rows as u16,
-            region.stride as u16,
-            region.stride as u16,
-        ));
+        self.uops.push(
+            MicroOp::dma_load_shape(
+                bank,
+                region.ext_addr,
+                rows as u16,
+                region.stride as u16,
+                region.stride as u16,
+            )
+            .with_row_off_a(row_off as u16),
+        );
         Ok(())
     }
 
-    /// Choose an A bank for a new A tenant: a free bank first, else the
-    /// cheaper eviction (dead > staged/partial > live-unstaged).
+    /// Whether `bank` holds any live C tenant.
+    fn c_bank_live(&self, bank: u8, i: usize) -> bool {
+        self.banks[bank as usize]
+            .iter()
+            .any(|x| matches!(x, Tenant::C { t, .. } if self.alive(*t, i)))
+    }
+
+    /// Choose an A bank for a new row-0 A tenant: a completely free bank
+    /// first, else the cheaper eviction (dead > staged/partial >
+    /// live-unstaged, the worst tenant per bank). Row-0 by construction —
+    /// the strip paths and the matmul A window cannot use an offset.
     fn choose_a_bank(&self, i: usize) -> Result<u8> {
         for b in [BANK_A0, BANK_A1] {
-            if self.banks[b as usize].is_none() {
+            if self.banks[b as usize].is_empty() {
                 return Ok(b);
             }
         }
         let score = |b: u8| -> u8 {
-            match self.banks[b as usize] {
-                Some(Tenant::A { t, full }) => {
-                    if !self.alive(t, i) {
-                        0
-                    } else if !full || self.ext_written[t as usize] {
-                        1
-                    } else {
-                        2
+            self.banks[b as usize]
+                .iter()
+                .map(|x| match x {
+                    Tenant::A { t, full, .. } => {
+                        if !self.alive(*t, i) {
+                            0
+                        } else if !*full || self.ext_written[*t as usize] {
+                            1
+                        } else {
+                            2
+                        }
                     }
-                }
-                _ => 0,
-            }
+                    _ => 0,
+                })
+                .max()
+                .unwrap_or(0)
         };
         Ok(if score(BANK_A0) <= score(BANK_A1) {
             BANK_A0
         } else {
             BANK_A1
         })
+    }
+
+    /// Place a new `rows`-row A tenant (co-location; doc §5.2). The tiers
+    /// mirror the legacy `choose_a_bank` eviction preference exactly — so
+    /// every pre-existing schedule is byte-identical — before the new
+    /// co-location kicks in: (1) a completely free bank at row 0; (2) a
+    /// bank whose tenants are ALL dead (the legacy score-0 class) — it
+    /// must beat a merely staged bank, which is what keeps a live-staged
+    /// tenant (e.g. the input) resident when a dead tenant can be dropped
+    /// for free; (3) a store-free bank (every tenant already staged or
+    /// partial — the legacy score-1 class), cleared at row 0; (4) first-fit
+    /// in a free row range of an occupied bank (A0 before A1) — the new
+    /// co-location; (5) evict the cheaper bank (the live-unstaged-full
+    /// case, which costs an A-store) at row 0.
+    fn place_a(&mut self, i: usize, rows: u32) -> Result<(u8, u32)> {
+        for b in [BANK_A0, BANK_A1] {
+            if self.banks[b as usize].is_empty() {
+                return Ok((b, 0));
+            }
+        }
+        for b in [BANK_A0, BANK_A1] {
+            if self.banks[b as usize]
+                .iter()
+                .all(|x| matches!(x, Tenant::A { t, .. } if !self.alive(*t, i)))
+            {
+                self.evict_a(b, i)?;
+                return Ok((b, 0));
+            }
+        }
+        // A bank is store-free when `evict_a` would A-store nothing in it.
+        let store_free = |b: u8| {
+            self.banks[b as usize].iter().all(|x| {
+                !matches!(
+                    x,
+                    Tenant::A { t, full: true, .. }
+                        if self.needed_from(*t, i) && !self.ext_written[*t as usize]
+                )
+            })
+        };
+        for b in [BANK_A0, BANK_A1] {
+            if store_free(b) {
+                self.evict_a(b, i)?;
+                return Ok((b, 0));
+            }
+        }
+        for b in [BANK_A0, BANK_A1] {
+            if let Some(off) = self.a_first_fit(b, rows) {
+                return Ok((b, off));
+            }
+        }
+        let b = self.choose_a_bank(i)?;
+        self.evict_a(b, i)?;
+        Ok((b, 0))
+    }
+
+    /// Place a new A tenant and record it in the bank.
+    fn place_a_tenant(&mut self, t: u32, i: usize, full: bool, rows: u32) -> Result<(u8, u32)> {
+        let (b, off) = self.place_a(i, rows)?;
+        self.banks[b as usize].push(Tenant::A {
+            t,
+            full,
+            row_off: off,
+            rows,
+        });
+        Ok((b, off))
+    }
+
+    /// Replace (or insert) the tenant of tensor `t` in `bank` at
+    /// (`row_off`, `rows`).
+    fn upsert_a_tenant(&mut self, bank: u8, t: u32, full: bool, row_off: u32, rows: u32) {
+        self.drop_tenant(bank, t);
+        self.banks[bank as usize].push(Tenant::A {
+            t,
+            full,
+            row_off,
+            rows,
+        });
     }
 
     /// Choose a C bank for a new C tenant, avoiding `avoid` (Transpose
@@ -579,7 +890,7 @@ impl<'a> Ctx<'a> {
             if Some(b) == avoid {
                 continue;
             }
-            if !matches!(self.banks[b as usize], Some(Tenant::C { t }) if self.alive(t, i)) {
+            if !self.c_bank_live(b, i) {
                 return Ok(b);
             }
         }
@@ -603,13 +914,19 @@ impl<'a> Ctx<'a> {
             BANK_C1 => (BANK_A1, BANK_W1, BANK_C1),
             _ => (BANK_A0, BANK_W0, BANK_C0),
         };
-        let occupied =
-            |b: u8| matches!(self.banks[b as usize], Some(Tenant::C { t }) if self.alive(t, i));
-        // A direct-use resident A region must be a single m-tile AND a
-        // single k-tile: the tile reads the A bank at (0,0) slices 0..k_t-1.
+        let occupied = |b: u8| self.c_bank_live(b, i);
+        // A direct-use resident A region must sit at bank row 0 (the array
+        // reads the A bank at row 0), be a single m-tile AND a single
+        // k-tile: the tile reads the A bank at (0,0) slices 0..k_t-1.
         let direct_in = |ab: u8| {
-            matches!(self.banks[ab as usize], Some(Tenant::A { t, full: true }) if t == a)
-                && m <= m_t
+            matches!(
+                self.tenant_in(ab, a),
+                Some(Tenant::A {
+                    full: true,
+                    row_off: 0,
+                    ..
+                })
+            ) && m <= m_t
                 && k_tiles == 1
         };
         if let Some(b) = self.bank_of_c(c) {
@@ -683,13 +1000,26 @@ impl<'a> Ctx<'a> {
         // a_direct: the full A region is resident at bank (0,0) and there is a
         // single k-tile (the A bank holds all k rows); the A is then shared
         // across every n-tile with no reloads.
-        let a_direct = matches!(
-            self.banks[a_bank as usize],
-            Some(Tenant::A { t, full: true }) if t == mm.a
-        ) && mm.m <= t.m_t
+        // a_direct: the full A region is resident at bank row 0 (the array
+        // reads rows 0..k_t-1) and there is a single k-tile (the A bank
+        // holds all k rows); the A is then shared across every n-tile with
+        // no reloads.
+        let a_direct = self.tenant_in(a_bank, mm.a).is_some_and(|x| {
+            matches!(
+                x,
+                Tenant::A {
+                    full: true,
+                    row_off: 0,
+                    ..
+                }
+            )
+        }) && mm.m <= t.m_t
             && t.k_tiles == 1;
         if !a_direct {
-            self.evict_a(a_bank, i)?;
+            // Evict only the row-0 A window the A-loads overwrite
+            // ([0, m_t)); co-located tenants above it (e.g. a residual
+            // slot) stay resident (doc §5.2).
+            self.evict_a_range(a_bank, i, 0, t.m_t)?;
             self.ensure_a_staged(mm.a, i)?;
         }
 
@@ -719,7 +1049,9 @@ impl<'a> Ctx<'a> {
         // (a CSlot region), the resident bank data is stale (the previous
         // producer C-stored its strips), so each strip is C-loaded back from
         // the region before computing onto it (doc §4.2/§5.2).
-        let accum = matches!(self.banks[c_bank as usize], Some(Tenant::C { t }) if t == mm.c);
+        let accum = self
+            .tenant_in(c_bank, mm.c)
+            .is_some_and(|x| matches!(x, Tenant::C { .. }));
         let c_accum = accum && c_region.is_some();
 
         // ---- 3D tile loop: for each (m_tile, n_tile) accumulate over the
@@ -798,17 +1130,38 @@ impl<'a> Ctx<'a> {
         }
 
         // ---- tenants ----
+        // The matmul's A-loads / W-loads / C drain all work at bank row 0,
+        // so the tenants they leave (or keep) sit at row 0; the W and C
+        // banks hold a single tenant by construction. A direct-use A tenant
+        // is unchanged (it was at row 0 by the a_direct check).
         if !a_direct {
-            self.banks[a_bank as usize] = Some(Tenant::A {
-                t: mm.a,
-                full: t.m_tiles == 1 && t.k_tiles == 1,
-            });
+            let m_rows_last = (mm.m - (t.m_tiles - 1) * t.m_t).min(t.m_t);
+            self.upsert_a_tenant(
+                a_bank,
+                mm.a,
+                t.m_tiles == 1 && t.k_tiles == 1,
+                0,
+                m_rows_last,
+            );
         }
-        self.banks[w_bank as usize] = Some(Tenant::W {
+        let k_rows_last = (mm.k - (t.k_tiles - 1) * t.k_t).min(t.k_t);
+        self.banks[w_bank as usize].push(Tenant::W {
             t: mm.b,
             off: mm.b_off,
+            row_off: 0,
+            rows: k_rows_last,
         });
-        self.banks[c_bank as usize] = Some(Tenant::C { t: mm.c });
+        // A live C tenant can only be this output's own (accumulating);
+        // everything else in the C bank is dead and discarded.
+        self.banks[c_bank as usize].retain(|x| matches!(x, Tenant::C { t, .. } if *t == mm.c));
+        if self.tenant_in(c_bank, mm.c).is_none() {
+            let m_rows_last = (mm.m - (t.m_tiles - 1) * t.m_t).min(t.m_t);
+            self.banks[c_bank as usize].push(Tenant::C {
+                t: mm.c,
+                row_off: 0,
+                rows: m_rows_last,
+            });
+        }
         Ok(())
     }
 
@@ -907,15 +1260,13 @@ impl<'a> Ctx<'a> {
                     let src = self.bank_of_c(v.in1).ok_or_else(|| {
                         anyhow!("op {i}: in1 C tensor {} is not in a C bank", v.in1)
                     })?;
-                    let dst = self.choose_a_bank(i)?;
-                    self.evict_a(dst, i)?;
-                    self.uops.push(MicroOp::vec_post(
-                        dst, src, v.kind, v.shift, v.m as u16, v.n as u16,
-                    ));
-                    self.banks[dst as usize] = Some(Tenant::A {
-                        t: v.out,
-                        full: true,
-                    });
+                    // The A dst may co-locate above a live tenant (doc
+                    // §5.2): the pipe writes rows [row_off_a, row_off_a+m).
+                    let (dst, off) = self.place_a_tenant(v.out, i, true, v.m)?;
+                    self.uops.push(
+                        MicroOp::vec_post(dst, src, v.kind, v.shift, v.m as u16, v.n as u16)
+                            .with_row_off_a(off as u16),
+                    );
                 }
             }
             // C read -> C write (in place when out == in1).
@@ -944,7 +1295,15 @@ impl<'a> Ctx<'a> {
                     self.uops.push(MicroOp::vec_post(
                         dst, src, v.kind, v.shift, v.m as u16, v.n as u16,
                     ));
-                    self.banks[dst as usize] = Some(Tenant::C { t: v.out });
+                    // C tenants sit at row 0 (doc §5.2: C banks hold a
+                    // single tenant by construction).
+                    if self.tenant_in(dst, v.out).is_none() {
+                        self.banks[dst as usize].push(Tenant::C {
+                            t: v.out,
+                            row_off: 0,
+                            rows: v.m,
+                        });
+                    }
                 }
             }
             // A read (src) -> C write (dst), sign-extend.
@@ -957,27 +1316,31 @@ impl<'a> Ctx<'a> {
                     // The C output is wide (staged): strip-schedule.
                     self.vec_strip_extend(i, v)?;
                 } else {
-                    let src = match self.bank_of_a(v.in1) {
-                        Some((b, true)) => b,
+                    // The A src tenant may sit at a row offset (co-location):
+                    // the pipe reads rows [row_off_asrc, row_off_asrc+m).
+                    let (src, asrc_off) = match self.bank_of_a(v.in1) {
+                        Some((b, true, off)) => (b, off),
                         _ => {
-                            // Partial or absent: A-load the full region.
-                            let b = self.choose_a_bank(i)?;
-                            self.evict_a(b, i)?;
+                            // Partial or absent: place + A-load the full
+                            // region at the tenant's row offset.
+                            let (b, off) = self.place_a(i, v.m)?;
                             self.ensure_a_staged(v.in1, i)?;
-                            self.a_load_full(v.in1, b, v.m)?;
-                            self.banks[b as usize] = Some(Tenant::A {
-                                t: v.in1,
-                                full: true,
-                            });
-                            b
+                            self.a_load_full(v.in1, b, off, v.m)?;
+                            self.upsert_a_tenant(b, v.in1, true, off, v.m);
+                            (b, off)
                         }
                     };
                     let dst = self.choose_c_bank(i, None)?;
                     self.evict_c(dst, i)?;
-                    self.uops.push(MicroOp::vec_post(
-                        dst, src, v.kind, 0, v.m as u16, v.n as u16,
-                    ));
-                    self.banks[dst as usize] = Some(Tenant::C { t: v.out });
+                    self.uops.push(
+                        MicroOp::vec_post(dst, src, v.kind, 0, v.m as u16, v.n as u16)
+                            .with_row_off_asrc(asrc_off as u16),
+                    );
+                    self.banks[dst as usize].push(Tenant::C {
+                        t: v.out,
+                        row_off: 0,
+                        rows: v.m,
+                    });
                 }
             }
             // (m,n) C read -> (n,m) C write, disjoint banks.
@@ -990,7 +1353,12 @@ impl<'a> Ctx<'a> {
                 self.uops.push(MicroOp::vec_post(
                     dst, src, v.kind, 0, v.m as u16, v.n as u16,
                 ));
-                self.banks[dst as usize] = Some(Tenant::C { t: v.out });
+                // The transpose writes `v.n` rows to the dst C bank.
+                self.banks[dst as usize].push(Tenant::C {
+                    t: v.out,
+                    row_off: 0,
+                    rows: v.n,
+                });
             }
             // gate from the src C bank, up from the dst A bank (overwritten
             // in place: out == in2).
@@ -1010,27 +1378,23 @@ impl<'a> Ctx<'a> {
                     let src = self.bank_of_c(v.in1).ok_or_else(|| {
                         anyhow!("op {i}: SwiGLU gate tensor {} is not in a C bank", v.in1)
                     })?;
-                    let dst = match self.bank_of_a(v.in2) {
-                        Some((b, true)) => b,
+                    // The up (dst A bank) tenant may sit at a row offset:
+                    // the pipe reads and writes the dst bank at
+                    // [row_off_a, row_off_a+m).
+                    let (dst, off) = match self.bank_of_a(v.in2) {
+                        Some((b, true, roff)) => (b, roff),
                         _ => {
-                            let b = self.choose_a_bank(i)?;
-                            self.evict_a(b, i)?;
+                            let (b, off) = self.place_a(i, v.m)?;
                             self.ensure_a_staged(v.in2, i)?;
-                            self.a_load_full(v.in2, b, v.m)?;
-                            self.banks[b as usize] = Some(Tenant::A {
-                                t: v.in2,
-                                full: true,
-                            });
-                            b
+                            self.a_load_full(v.in2, b, off, v.m)?;
+                            (b, off)
                         }
                     };
-                    self.uops.push(MicroOp::vec_post(
-                        dst, src, v.kind, 0, v.m as u16, v.n as u16,
-                    ));
-                    self.banks[dst as usize] = Some(Tenant::A {
-                        t: v.out,
-                        full: true,
-                    });
+                    self.uops.push(
+                        MicroOp::vec_post(dst, src, v.kind, 0, v.m as u16, v.n as u16)
+                            .with_row_off_a(off as u16),
+                    );
+                    self.upsert_a_tenant(dst, v.out, true, off, v.m);
                     // The up row is rewritten in the bank (region width),
                     // so the bank is now ahead of any staged copy: drop
                     // the staging flag so the next store re-stages it.
@@ -1046,9 +1410,11 @@ impl<'a> Ctx<'a> {
                     "op {i}: RoPE is in place (in1 == in2 == out)"
                 );
                 match self.bank_of_a(v.in1) {
-                    // In-bank single-shot: a full tenant at column 0 (the
-                    // pipe's A read has no column offset), the region is
-                    // the tenant's whole row (n == d_h <= pe_rows), and
+                    // In-bank single-shot: a full tenant at bank row 0 (the
+                    // RoPE uop forces its row offsets to 0 — its w1/w5 slots
+                    // carry the FREQ class / rope_dim / pos) and column 0
+                    // (the pipe's A read has no column offset), the region
+                    // is the tenant's whole row (n == d_h <= pe_rows), and
                     // the region is not staged yet — the bank is the sole
                     // authoritative copy (a staged region is canonical
                     // off-chip, and a full re-store after the in-bank
@@ -1057,17 +1423,15 @@ impl<'a> Ctx<'a> {
                     // bank). Gated off, the op goes through the
                     // load/rotate/store strip path, which is always
                     // consistent with the off-chip copy.
-                    Some((b, true)) if v.off1 == 0 && !self.ext_written[v.in1 as usize] => {
+                    Some((b, true, 0)) if v.off1 == 0 && !self.ext_written[v.in1 as usize] => {
                         self.uops
                             .push(rope_uop(b, b, v.m as u16, v.n as u16, v.n, v.off2, v.pos));
-                        self.banks[b as usize] = Some(Tenant::A {
-                            t: v.out,
-                            full: true,
-                        });
+                        // In place: the tenant keeps its range.
+                        self.upsert_a_tenant(b, v.out, true, 0, v.m);
                     }
-                    // Sub-view (off1 > 0) or not resident: strip-schedule
-                    // (A-load the strip at the column offset, rotate,
-                    // A-store it back).
+                    // Sub-view (off1 > 0), co-located (row offset), or not
+                    // resident: strip-schedule (A-load the strip at the
+                    // column offset into row 0, rotate, A-store it back).
                     _ => self.vec_strip_rope(i, v)?,
                 }
             }
@@ -1084,46 +1448,44 @@ impl<'a> Ctx<'a> {
                 );
                 if v.n <= self.cfg.pe_rows {
                     // In-bank: both operands as full rows in two distinct
-                    // A banks, one pipe pass over m rows.
-                    let dst = match self.bank_of_a(v.in2) {
-                        Some((b, true)) => b,
+                    // A banks, one pipe pass over m rows. Each operand
+                    // addresses its own bank's tenant row offset (doc
+                    // §5.2): the pipe reads in2 at `v_row + row_off_a`
+                    // (the dst bank) and in1 at `v_row + row_off_asrc`
+                    // (the src bank), and writes the sum at `row_off_a`.
+                    let (dst, dst_off) = match self.bank_of_a(v.in2) {
+                        Some((b, true, off)) => (b, off),
                         _ => {
-                            let b = self.choose_a_bank(i)?;
-                            self.evict_a(b, i)?;
+                            let (b, off) = self.place_a(i, v.m)?;
                             self.ensure_a_staged(v.in2, i)?;
-                            self.a_load_full(v.in2, b, v.m)?;
-                            self.banks[b as usize] = Some(Tenant::A {
-                                t: v.in2,
-                                full: true,
-                            });
-                            b
+                            self.a_load_full(v.in2, b, off, v.m)?;
+                            (b, off)
                         }
                     };
                     let src = if dst == BANK_A0 { BANK_A1 } else { BANK_A0 };
-                    match self.bank_of_a(v.in1) {
-                        Some((b, true)) if b != dst => {}
+                    let asrc_off = match self.bank_of_a(v.in1) {
+                        Some((b, true, off)) if b != dst => off,
                         _ => {
-                            self.evict_a(src, i)?;
+                            // Resident in the dst bank (or absent): stage
+                            // the region first (the lazy A-store reads the
+                            // dst-bank tenant), then drop that copy — the
+                            // tenant is re-created in the src bank — and
+                            // A-load the full region at the src bank's
+                            // row 0.
                             self.ensure_a_staged(v.in1, i)?;
-                            self.a_load_full(v.in1, src, v.m)?;
-                            self.banks[src as usize] = Some(Tenant::A {
-                                t: v.in1,
-                                full: true,
-                            });
+                            self.drop_tenant(dst, v.in1);
+                            self.evict_a(src, i)?;
+                            self.a_load_full(v.in1, src, 0, v.m)?;
+                            0
                         }
-                    }
-                    self.uops.push(MicroOp::vec_post(
-                        dst,
-                        src,
-                        VecKind::Add,
-                        0,
-                        v.m as u16,
-                        v.n as u16,
-                    ));
-                    self.banks[dst as usize] = Some(Tenant::A {
-                        t: v.out,
-                        full: true,
-                    });
+                    };
+                    self.uops.push(
+                        MicroOp::vec_post(dst, src, VecKind::Add, 0, v.m as u16, v.n as u16)
+                            .with_row_off_a(dst_off as u16)
+                            .with_row_off_asrc(asrc_off as u16),
+                    );
+                    self.upsert_a_tenant(dst, v.out, true, dst_off, v.m);
+                    self.upsert_a_tenant(src, v.in1, true, asrc_off, v.m);
                     // The dst row is rewritten in the bank (region width),
                     // so the bank is now ahead of any staged copy: drop
                     // the staging flag so the next store re-stages it.
@@ -1279,7 +1641,14 @@ impl<'a> Ctx<'a> {
                 self.uops.extend(b.uops);
             }
         }
-        self.banks[c_bank as usize] = Some(Tenant::C { t: v.out });
+        if self.tenant_in(c_bank, v.out).is_none() {
+            // The C bank holds the final row of the sweep.
+            self.banks[c_bank as usize].push(Tenant::C {
+                t: v.out,
+                row_off: 0,
+                rows: 1,
+            });
+        }
         self.ext_written[v.out as usize] = true;
         // The strip stores above already staged the whole region, so the
         // finalize full-region C-store must not repeat it: the C bank holds
@@ -1431,11 +1800,15 @@ impl<'a> Ctx<'a> {
                 self.uops.extend(b.uops);
             }
         }
-        self.banks[c_bank as usize] = Some(Tenant::C { t: v.in1 });
-        self.banks[a_bank as usize] = Some(Tenant::A {
-            t: v.out,
-            full: false,
-        });
+        if self.tenant_in(c_bank, v.in1).is_none() {
+            self.banks[c_bank as usize].push(Tenant::C {
+                t: v.in1,
+                row_off: 0,
+                rows: 1,
+            });
+        }
+        // The A bank holds the final row of the sweep at row 0.
+        self.upsert_a_tenant(a_bank, v.out, false, 0, 1);
         self.ext_written[v.out as usize] = true;
         Ok(())
     }
@@ -1473,11 +1846,15 @@ impl<'a> Ctx<'a> {
                 self.a_store_sub(v.out, a_bank, m_off, m_rows, n_off, n_cols)?;
             }
         }
-        self.banks[a_bank as usize] = Some(Tenant::A {
-            t: v.out,
-            full: false,
-        });
-        self.banks[c_bank as usize] = Some(Tenant::C { t: v.in1 });
+        // The A bank holds the final strip (m_s rows) at row 0.
+        self.upsert_a_tenant(a_bank, v.out, false, 0, m_s);
+        if self.tenant_in(c_bank, v.in1).is_none() {
+            self.banks[c_bank as usize].push(Tenant::C {
+                t: v.in1,
+                row_off: 0,
+                rows: m_s,
+            });
+        }
         self.ext_written[v.out as usize] = true;
         Ok(())
     }
@@ -1515,7 +1892,13 @@ impl<'a> Ctx<'a> {
                 self.c_store_sub(v.out, c_bank, m_off, m_rows, n_off, n_cols)?;
             }
         }
-        self.banks[c_bank as usize] = Some(Tenant::C { t: v.out });
+        if self.tenant_in(c_bank, v.out).is_none() {
+            self.banks[c_bank as usize].push(Tenant::C {
+                t: v.out,
+                row_off: 0,
+                rows: m_s,
+            });
+        }
         self.ext_written[v.out as usize] = true;
         Ok(())
     }
@@ -1557,11 +1940,15 @@ impl<'a> Ctx<'a> {
                 self.a_store_sub(v.out, a_bank, m_off, m_rows, n_off, n_cols)?;
             }
         }
-        self.banks[a_bank as usize] = Some(Tenant::A {
-            t: v.out,
-            full: false,
-        });
-        self.banks[c_bank as usize] = Some(Tenant::C { t: v.in1 });
+        // The A bank holds the final strip (m_s rows) at row 0.
+        self.upsert_a_tenant(a_bank, v.out, false, 0, m_s);
+        if self.tenant_in(c_bank, v.in1).is_none() {
+            self.banks[c_bank as usize].push(Tenant::C {
+                t: v.in1,
+                row_off: 0,
+                rows: m_s,
+            });
+        }
         self.ext_written[v.out as usize] = true;
         Ok(())
     }
@@ -1599,11 +1986,14 @@ impl<'a> Ctx<'a> {
                 self.c_store_sub(v.out, c_bank, m_off, m_rows, n_off, n_cols)?;
             }
         }
-        self.banks[a_bank as usize] = Some(Tenant::A {
-            t: v.in1,
-            full: false,
+        // The A bank holds the final strip of the source (m_s rows) at
+        // row 0.
+        self.upsert_a_tenant(a_bank, v.in1, false, 0, m_s);
+        self.banks[c_bank as usize].push(Tenant::C {
+            t: v.out,
+            row_off: 0,
+            rows: m_s,
         });
-        self.banks[c_bank as usize] = Some(Tenant::C { t: v.out });
         self.ext_written[v.out as usize] = true;
         Ok(())
     }
@@ -1641,10 +2031,9 @@ impl<'a> Ctx<'a> {
             a_bank, a_bank, v.m as u16, v.n as u16, v.n, v.off2, v.pos,
         ));
         self.a_store_sub(v.out, a_bank, 0, v.m, v.off_out, v.n)?;
-        self.banks[a_bank as usize] = Some(Tenant::A {
-            t: v.out,
-            full: false,
-        });
+        // The A bank holds the rotated region (a column sub-view, so
+        // `full` is false) at row 0.
+        self.upsert_a_tenant(a_bank, v.out, false, 0, v.m);
         self.ext_written[v.out as usize] = true;
         Ok(())
     }
@@ -1690,14 +2079,9 @@ impl<'a> Ctx<'a> {
                 self.a_store_sub(v.out, dst, m_off, m_rows, n_off, n_cols)?;
             }
         }
-        self.banks[dst as usize] = Some(Tenant::A {
-            t: v.out,
-            full: false,
-        });
-        self.banks[src as usize] = Some(Tenant::A {
-            t: v.in1,
-            full: false,
-        });
+        // Both banks hold the final strip (m_s rows) at row 0.
+        self.upsert_a_tenant(dst, v.out, false, 0, m_s);
+        self.upsert_a_tenant(src, v.in1, false, 0, m_s);
         self.ext_written[v.out as usize] = true;
         Ok(())
     }
@@ -1861,14 +2245,14 @@ impl<'a> Ctx<'a> {
         match self.program.tensor(out)?.domain {
             Domain::A8 => {
                 if !self.ext_written[out as usize] {
-                    let (b, full) = self
+                    let (b, full, row_off) = self
                         .bank_of_a(out)
                         .ok_or_else(|| anyhow!("output A8 tensor {out} is not in a bank"))?;
                     ensure!(
                         full,
                         "output A8 tensor {out} has only a partial region in a bank"
                     );
-                    self.a_store(out, b)?;
+                    self.a_store(out, b, row_off)?;
                 }
             }
             Domain::C => {

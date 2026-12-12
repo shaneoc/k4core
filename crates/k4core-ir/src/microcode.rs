@@ -4,16 +4,38 @@
 //!
 //! ```text
 //! w0: op(8) | dst(8) | src(8) | flags(8)
-//! w1: k_t(16) | k_off(16)
-//! w2: m_off(16) | n_off(16)
+//! w1: k_t(16) | k_off(16)      # kind-aliased (see below)
+//! w2: m_off(16) | n_off(16)    # kind-aliased (see below)
 //! w3: m_t(8) | n_t(8) | vec_op(4) | shift(5) | rsvd(7)
 //! w4: len(32)            # bytes for DMA ops; trip count for LOOP_BEGIN
 //! w5: ext_addr(32)       # 4-byte-aligned offchip address (DMA ops);
-//!                        # per-iteration byte delta for LOOP_BEGIN
+//!                        # per-iteration byte delta for LOOP_BEGIN;
+//!                        # kind-aliased (see below)
 //! ```
 //!
 //! The compiler emits these words; the `npu_top` uop sequencer consumes them.
 //! For `VEC_POST`, `m_off`/`n_off` carry the region shape (m, n).
+//!
+//! Row-offset fields (bank-tenant co-location; doc §5.2): a bank may hold
+//! several live tenants in disjoint row ranges. The on-chip address of a
+//! row-tenant is `row counter + row offset`; the uop carries the offset for
+//! the bank family it touches, kind-aliased over slots that are otherwise
+//! unused by that kind:
+//!
+//! - DMA ops: the row offset lives in the `w1[0:16]` (`k_t`) slot and applies
+//!   to the DMA's bank family (`row_off_a` / `row_off_c` / `row_off_w`;
+//!   `w1[16:32]` still carries the off-chip row `stride`).
+//! - `COMPUTE_TILE`: `row_off_c` lives in the `w2[0:16]` (`m_off`) slot —
+//!   the C drain writes/reads rows `counter + row_off_c` (`m_off` is always
+//!   0 for compute; matmuls start at C row 0).
+//! - `VEC_POST` (non-RoPE): `row_off_a` in `w1[0:16]` (dst A bank),
+//!   `row_off_asrc` in `w1[16:32]` (src A bank), `row_off_c` in
+//!   `w5[0:16]` (C banks; `w5[31:16]` must be 0).
+//! - `VEC_POST` RoPE keeps its legacy `k_t`/`k_off`/`ext_addr` uses (FREQ
+//!   class / rope_dim / pos_offset) and forces all row offsets to 0.
+//!
+//! All offsets are 0 by default, so pre-existing schedules encode
+//! bit-identically.
 //!
 //! `LOOP_BEGIN` (op 8) pushes a loop frame: `len` is the trip count and
 //! `ext_addr` is the per-iteration byte delta applied to the `ext_addr` of
@@ -197,6 +219,15 @@ pub struct MicroOp {
     /// Offchip byte address (4-byte aligned; DMA ops) or per-iteration byte
     /// delta (LOOP_BEGIN).
     pub ext_addr: u32,
+    /// A-bank row offset (VEC dst A bank; the A bank of a DMA A op).
+    pub row_off_a: u16,
+    /// A-bank row offset of the *src* A bank (VEC non-RoPE only; the Add
+    /// `in1` read, the Extend/Scale A read).
+    pub row_off_asrc: u16,
+    /// C-bank row offset (COMPUTE_TILE drain; VEC C banks; DMA C ops).
+    pub row_off_c: u16,
+    /// W-bank row offset (DMA W loads; the per-head tap loads).
+    pub row_off_w: u16,
 }
 
 impl MicroOp {
@@ -261,11 +292,45 @@ impl MicroOp {
         self
     }
 
+    /// Set the A-bank row offset (VEC dst A bank; DMA A ops).
+    pub fn with_row_off_a(mut self, v: u16) -> Self {
+        self.row_off_a = v;
+        self
+    }
+
+    /// Set the src-A-bank row offset (VEC non-RoPE only).
+    pub fn with_row_off_asrc(mut self, v: u16) -> Self {
+        self.row_off_asrc = v;
+        self
+    }
+
+    /// Set the C-bank row offset (COMPUTE_TILE drain; VEC C banks; DMA C ops).
+    pub fn with_row_off_c(mut self, v: u16) -> Self {
+        self.row_off_c = v;
+        self
+    }
+
+    /// Set the W-bank row offset (DMA W loads).
+    pub fn with_row_off_w(mut self, v: u16) -> Self {
+        self.row_off_w = v;
+        self
+    }
+
+    /// The bank family a DMA op targets (0 = W, 1 = A, 2 = C).
+    fn dma_family(&self) -> u8 {
+        let bank = match self.kind {
+            UopKind::DmaLoad => self.dst,
+            UopKind::DmaStore => self.src,
+            _ => 0,
+        };
+        bank / 2
+    }
+
     #[allow(clippy::too_many_arguments)] // one field per uop bit-field; builder-style is clearer
     pub fn compute(
         dst: u8,
         zero_acc: bool,
-        m_off: u16,
+        row_off_c: u16,
         n_off: u16,
         k_off: u16,
         m_t: u8,
@@ -278,10 +343,10 @@ impl MicroOp {
             flags: if zero_acc { FLAG_ZERO_ACC } else { 0 },
             k_t,
             k_off,
-            m_off,
             n_off,
             m_t,
             n_t,
+            row_off_c,
             ..Self::nop()
         }
     }
@@ -322,6 +387,10 @@ impl MicroOp {
             shift: 0,
             len: 0,
             ext_addr: 0,
+            row_off_a: 0,
+            row_off_asrc: 0,
+            row_off_c: 0,
+            row_off_w: 0,
         }
     }
 
@@ -391,27 +460,57 @@ impl MicroOp {
 
     // ---- encoding ----
 
-    /// Encode to 6 little-endian u32 words. `w1[16:32]` carries `k_off` for
-    /// COMPUTE_TILE and the DMA row `stride` for the DMA ops (mutually
-    /// exclusive by kind).
+    /// The VEC_POST op is RoPE (its `k_t`/`k_off`/`ext_addr` slots carry the
+    /// FREQ class / rope_dim / pos_offset; row offsets are forced to 0).
+    fn is_rope_vec(&self) -> bool {
+        self.kind == UopKind::VecPost && self.vec_op == VecKind::RoPE as u8
+    }
+
+    /// Encode to 6 little-endian u32 words. Kind-aliased slots: `w1[16:32]`
+    /// carries `k_off` for COMPUTE_TILE and the DMA row `stride` for the DMA
+    /// ops; the row offsets ride the kind-free slots (see the crate-level
+    /// layout note). Pre-existing schedules (all row offsets 0) encode
+    /// bit-identically.
     pub fn to_words(&self) -> [u32; UOP_WORDS] {
-        let w1_hi = match self.kind {
-            UopKind::DmaLoad | UopKind::DmaStore => u32::from(self.stride),
-            _ => u32::from(self.k_off),
+        let (w1_lo, w1_hi) = match self.kind {
+            UopKind::DmaLoad | UopKind::DmaStore => {
+                let off = match self.dma_family() {
+                    0 => self.row_off_w,
+                    1 => self.row_off_a,
+                    _ => self.row_off_c,
+                };
+                (u32::from(off), u32::from(self.stride))
+            }
+            UopKind::VecPost if !self.is_rope_vec() => {
+                (u32::from(self.row_off_a), u32::from(self.row_off_asrc))
+            }
+            _ => (u32::from(self.k_t), u32::from(self.k_off)),
+        };
+        // `w2[0:16]` is the C row offset for COMPUTE_TILE (compute `m_off`
+        // is always 0: matmuls start at C row 0).
+        let w2_lo = match self.kind {
+            UopKind::ComputeTile => u32::from(self.row_off_c),
+            _ => u32::from(self.m_off),
+        };
+        // `w5[0:16]` is the C row offset for non-RoPE VEC_POST (the high
+        // 16 bits are reserved); `ext_addr` everywhere else.
+        let w5 = match self.kind {
+            UopKind::VecPost if !self.is_rope_vec() => u32::from(self.row_off_c),
+            _ => self.ext_addr,
         };
         [
             (self.kind as u32)
                 | (u32::from(self.dst) << 8)
                 | (u32::from(self.src) << 16)
                 | (u32::from(self.flags) << 24),
-            u32::from(self.k_t) | (w1_hi << 16),
-            u32::from(self.m_off) | (u32::from(self.n_off) << 16),
+            w1_lo | (w1_hi << 16),
+            w2_lo | (u32::from(self.n_off) << 16),
             u32::from(self.m_t)
                 | (u32::from(self.n_t) << 8)
                 | (u32::from(self.vec_op) << 16)
                 | (u32::from(self.shift) << 20),
             self.len,
-            self.ext_addr,
+            w5,
         ]
     }
 
@@ -421,22 +520,46 @@ impl MicroOp {
         let dst = (w[0] >> 8) as u8;
         let src = (w[0] >> 16) as u8;
         let flags = (w[0] >> 24) as u8;
-        let k_t = w[1] as u16;
+        let w1_lo = w[1] as u16;
         let w1_hi = (w[1] >> 16) as u16;
+        let w2_lo = w[2] as u16;
+        let vec_op = ((w[3] >> 16) as u8) & 0xf;
+        let is_rope = matches!(kind, UopKind::VecPost) && vec_op == VecKind::RoPE as u8;
         // `w1[16:32]` is `k_off` for COMPUTE_TILE and the DMA row `stride`
         // for the DMA ops.
-        let (k_off, stride) = match kind {
-            UopKind::DmaLoad | UopKind::DmaStore => (0, w1_hi),
-            _ => (w1_hi, 0),
+        let (k_t, k_off, stride, row_off_a, row_off_asrc, row_off_c, row_off_w) = match kind {
+            UopKind::DmaLoad | UopKind::DmaStore => {
+                // A load carries the bank in `dst`, a store in `src`.
+                let bank = if matches!(kind, UopKind::DmaLoad) {
+                    dst
+                } else {
+                    src
+                };
+                let off = w1_lo;
+                let (a, c, wo) = match bank / 2 {
+                    0 => (0, 0, off),
+                    1 => (off, 0, 0),
+                    _ => (0, off, 0),
+                };
+                (0, 0, w1_hi, a, 0, c, wo)
+            }
+            UopKind::ComputeTile => (w1_lo, w1_hi, 0, 0, 0, w2_lo, 0),
+            UopKind::VecPost if !is_rope => (0, 0, 0, w1_lo, w1_hi, (w[5] & 0xffff) as u16, 0),
+            _ => (w1_lo, w1_hi, 0, 0, 0, 0, 0),
         };
-        let m_off = w[2] as u16;
+        let m_off = match kind {
+            UopKind::ComputeTile => 0,
+            _ => w2_lo,
+        };
         let n_off = (w[2] >> 16) as u16;
         let m_t = w[3] as u8;
         let n_t = (w[3] >> 8) as u8;
-        let vec_op = ((w[3] >> 16) as u8) & 0xf;
         let shift = ((w[3] >> 20) as u8) & 0x1f;
         let len = w[4];
-        let ext_addr = w[5];
+        let ext_addr = match kind {
+            UopKind::VecPost if !is_rope => 0,
+            _ => w[5],
+        };
 
         if dst >= BANK_COUNT {
             bail!("uop bank id {dst} out of range");
@@ -449,6 +572,12 @@ impl MicroOp {
         }
         if matches!(kind, UopKind::DmaLoad | UopKind::DmaStore) && ext_addr & 0x3 != 0 {
             bail!("uop ext_addr {ext_addr:#x} not 4-byte aligned");
+        }
+        if matches!(kind, UopKind::VecPost) && !is_rope && w[5] >> 16 != 0 {
+            bail!(
+                "uop ext_addr high half {:#x} reserved (non-RoPE VEC_POST w5 carries the C row offset)",
+                w[5] >> 16
+            );
         }
         let _ = vec_op; // validated by the consumer (VecKind::from_u8 at decode time)
 
@@ -468,6 +597,10 @@ impl MicroOp {
             shift,
             len,
             ext_addr,
+            row_off_a,
+            row_off_asrc,
+            row_off_c,
+            row_off_w,
         })
     }
 
@@ -597,6 +730,99 @@ mod tests {
         let comp = MicroOp::compute(BANK_C0, true, 1, 2, 3, 4, 5, 6);
         assert_eq!(comp.k_off, 3);
         assert_eq!(comp.stride, 0);
+    }
+
+    #[test]
+    fn row_off_round_trip() {
+        // DMA row offsets, one per bank family (A load / C store / W load).
+        let ops = vec![
+            MicroOp::dma_load_shape(BANK_A0, 0x1000, 16, 8, 8).with_row_off_a(3),
+            MicroOp::dma_store_shape(BANK_C1, 0x2000, 4, 8, 32).with_row_off_c(11),
+            MicroOp::dma_load_shape(BANK_W0, 0, 8, 8, 8).with_row_off_w(2),
+            // COMPUTE_TILE: the C drain row offset rides w2[0:16].
+            MicroOp::compute(BANK_C0, true, 0, 0, 0, 4, 4, 8).with_row_off_c(12),
+            // VEC_POST (non-RoPE): all three row offsets.
+            MicroOp::vec_post(BANK_A0, BANK_A1, VecKind::Add, 0, 8, 8)
+                .with_row_off_a(0)
+                .with_row_off_asrc(8)
+                .with_row_off_c(0),
+            MicroOp::vec_post(BANK_C1, BANK_A0, VecKind::Extend, 0, 8, 8)
+                .with_row_off_asrc(16)
+                .with_row_off_c(24),
+            MicroOp::vec_post(BANK_C0, BANK_C0, VecKind::RmsNorm, 0, 8, 8).with_row_off_c(4),
+            // RoPE keeps its legacy k_t/k_off/ext_addr fields; row offsets 0.
+            {
+                let mut u = MicroOp::vec_post(BANK_A0, BANK_A0, VecKind::RoPE, 0, 8, 8);
+                u.k_t = 2;
+                u.k_off = 8;
+                u.ext_addr = 64;
+                u
+            },
+        ];
+        for op in ops {
+            let back = MicroOp::from_words(op.to_words()).expect("decodes");
+            assert_eq!(op, back, "round trip for {op:?}");
+        }
+    }
+
+    #[test]
+    fn row_off_word_layout() {
+        // DMA A-load: row_off_a rides w1[0:16] (the k_t slot); stride stays.
+        let ld = MicroOp::dma_load_shape(BANK_A1, 0, 16, 16, 64).with_row_off_a(5);
+        let w = ld.to_words();
+        assert_eq!(w[1], 5 | ((64u32) << 16));
+        assert_eq!(ld.row_off_a, 5);
+        assert_eq!(ld.row_off_c, 0);
+        assert_eq!(ld.row_off_w, 0);
+        // COMPUTE: row_off_c rides w2[0:16] (the m_off slot); k fields intact.
+        let comp = MicroOp::compute(BANK_C0, true, 1, 2, 3, 4, 5, 6).with_row_off_c(9);
+        let w = comp.to_words();
+        assert_eq!(w[2], 9 | ((2u32) << 16));
+        assert_eq!(w[1], 6 | ((3u32) << 16));
+        assert_eq!(comp.m_off, 0);
+        // VEC (non-RoPE): a/asrc ride w1, c rides w5[0:16].
+        let v = MicroOp::vec_post(BANK_A0, BANK_A1, VecKind::Add, 0, 8, 8)
+            .with_row_off_a(1)
+            .with_row_off_asrc(2)
+            .with_row_off_c(3);
+        let w = v.to_words();
+        assert_eq!(w[1], 1 | ((2u32) << 16));
+        assert_eq!(w[5], 3);
+        let back = MicroOp::from_words(w).expect("decodes");
+        assert_eq!(back.row_off_a, 1);
+        assert_eq!(back.row_off_asrc, 2);
+        assert_eq!(back.row_off_c, 3);
+        // RoPE: w1/w5 keep the FREQ class / rope_dim / pos_offset.
+        let mut rope = MicroOp::vec_post(BANK_A0, BANK_A0, VecKind::RoPE, 0, 8, 8);
+        rope.k_t = 4;
+        rope.k_off = 16;
+        rope.ext_addr = 4096;
+        let w = rope.to_words();
+        assert_eq!(w[1], 4 | ((16u32) << 16));
+        assert_eq!(w[5], 4096);
+        let back = MicroOp::from_words(w).expect("decodes");
+        assert_eq!(back.k_t, 4);
+        assert_eq!(back.k_off, 16);
+        assert_eq!(back.ext_addr, 4096);
+        assert_eq!(back.row_off_a, 0);
+        assert_eq!(back.row_off_c, 0);
+        // Pre-existing schedules encode bit-identically (all row offsets 0).
+        let legacy = MicroOp::compute(BANK_C0, true, 1, 2, 3, 4, 5, 6);
+        assert_eq!(legacy.to_words()[2], 1 | ((2u32) << 16));
+        let legacy_ld = MicroOp::dma_load_shape(BANK_A0, 0, 16, 16, 64);
+        assert_eq!(legacy_ld.to_words()[1], (64u32) << 16);
+    }
+
+    #[test]
+    fn rejects_non_rope_vec_high_ext() {
+        // Non-RoPE VEC_POST w5 high half is reserved (C row offset is 16-bit).
+        let mut w = MicroOp::vec_post(BANK_C0, BANK_C0, VecKind::RmsNorm, 0, 8, 8).to_words();
+        w[5] |= 1 << 20;
+        assert!(MicroOp::from_words(w).is_err());
+        // RoPE may use the full 32-bit ext_addr (the position offset).
+        let mut rope = MicroOp::vec_post(BANK_A0, BANK_A0, VecKind::RoPE, 0, 8, 8);
+        rope.ext_addr = 1 << 20;
+        assert_eq!(MicroOp::from_words(rope.to_words()).expect("decodes"), rope);
     }
 
     #[test]

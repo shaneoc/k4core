@@ -253,21 +253,35 @@ One uop = 192 bits = 6×u32 words (little-endian):
 
 ```
 w0: op(8) | dst(8) | src(8) | flags(8)
-w1: k_t(16) | k_off / dma_stride(16)
-w2: m_off(16) | n_off(16)
+w1: lo16 | hi16  (aliased per op kind, below)
+w2: lo16 | n_off(16)  (lo16 aliased per op kind, below)
 w3: m_t(8) | n_t(8) | vec_op(4) | shift(5) | rsvd(7)
 w4: len(32)
-w5: ext_addr(32)
+w5: ext_addr(32)  (VEC non-RoPE: lo16 = C row offset, hi16 reserved 0)
 ```
+
+`w1`/`w2[0:16]`/`w5` slots by op kind:
+
+| op             | `w1[0:16)`                 | `w1[16:32)`        | `w2[0:16)`       | `w5`                        |
+|----------------|----------------------------|--------------------|------------------|-----------------------------|
+| `DMA_LOAD/STORE` | bank-family row offset   | off-chip `stride`  | `m_off` (rows)   | `ext_addr`                  |
+| `COMPUTE_TILE` | `k_t`                     | `k_off`            | C drain row offset | `ext_addr`                |
+| `VEC_POST` non-RoPE | A dst row offset      | A src row offset   | `m_off` (m)      | lo16 = C row offset, hi16 = 0 |
+| `VEC_POST` RoPE  | `k_t` (FREQ class)        | `rope_dim`         | `m_off` (m)      | `pos_offset`                |
+| others         | 0                          | 0                  | 0                | 0                           |
+
+The row-offset fields are kind-aliased over slots that are free for the
+respective op kind, so the encoding is 100% round-trippable and every
+pre-existing schedule (all row offsets 0) encodes bit-identically.
 
 `op` codes:
 
 | code | name         | fields used                                                        |
 |------|--------------|--------------------------------------------------------------------|
-| 0    | `DMA_LOAD`   | dst bank, ext_addr, rows=`m_off`, cols=`n_off`, stride=`k_off` slot |
-| 1    | `DMA_STORE`  | src bank, ext_addr, rows=`m_off`, cols=`n_off`, stride=`k_off` slot |
-| 2    | `COMPUTE_TILE` | m_off,n_off,k_off, m_t,n_t,k_t, dst c-bank, flags.zero_acc      |
-| 3    | `VEC_POST`   | dst bank, src bank, m, n, vec_op, shift                            |
+| 0    | `DMA_LOAD`   | dst bank, ext_addr, rows=`m_off`, cols=`n_off`, stride=`k_off` slot, bank-family row offset = `k_t` slot |
+| 1    | `DMA_STORE`  | src bank, ext_addr, rows=`m_off`, cols=`n_off`, stride=`k_off` slot, bank-family row offset = `k_t` slot |
+| 2    | `COMPUTE_TILE` | n_off,k_off, m_t,n_t,k_t, dst c-bank, flags.zero_acc, C drain row offset = `m_off` slot (always-0 `m_off`) |
+| 3    | `VEC_POST`   | dst bank, src bank, m, n, vec_op, shift; non-RoPE row offsets in the `w1`/`w5` slots (RoPE: row offsets forced 0) |
 | 4    | `SELF_TEST`  | none                                                               |
 | 5    | `HARVEST`    | none                                                               |
 | 6    | `NOP`        | none                                                               |
@@ -300,6 +314,30 @@ value of the C word is the input. Add reads the `src` A bank (in1) and the
 (`src == dst`) and reuses three otherwise-free VEC_POST fields for its
 parameters: `k_t` = `log2(d_h / 2)` (the FREQ ROM class; n == d_h, the
 head dimension), `k_off` = `rope_dim`, `ext_addr` = `pos_offset`.
+
+**Row offsets (tenant co-location, §5.2).** A bank may hold several
+row-tenants at once; a uop addresses its tenant at `row counter + row
+offset`. The offsets are kind-aliased slots (table above):
+
+- **DMA** carries one row offset for the transfer's *bank family*
+  (load → `dst` bank, store → `src` bank; family W/A/C selects
+  `row_off_w`/`row_off_a`/`row_off_c`). The transfer's row index stays
+  0-based for the off-chip address (`addr = ext_addr + d_row·stride`);
+  the offset applies only to the bank-side SRAM address
+  (`d_brow = d_row + rowoff`), so a co-located tenant stores/loads to
+  its natural off-chip rows.
+- **`COMPUTE_TILE`** carries the C drain row offset in the `m_off` slot
+  (compute `m_off` is always 0 — matmuls drain C rows
+  `[off, off+m_t)`).
+- **`VEC_POST` (non-RoPE)** carries the dst A-bank row offset, the src
+  A-bank row offset (Add's `in1`, Extend's source read), and the C row
+  offset (the pipe's C read/write base); `w5[31:16]` is reserved and
+  checked to 0 at decode. The pipe addresses each A bank at
+  `v_row + (bank == dst A bank ? row_off_a : row_off_asrc)` and each C
+  bank at `row + row_off_c`.
+- **`VEC_POST` RoPE** keeps the legacy `k_t`/`k_off`/`ext_addr`
+  parameters and forces every row offset to 0 (the sequencer muxes them
+  to 0): an in-bank RoPE requires a row-0 tenant, else the strip path.
 
 `VEC_POST` `flags` (8 bits) select the wide-strip mode. `0` is the legacy
 single-shot mode (the whole region processed by one uop, `n <= pe_cols`).
@@ -493,7 +531,10 @@ row/slice count):
   the `cols` physical-column accs of row `a_d` are selected, mapped to logical
   columns by `colinv` (§4.1 spares), packed into `c_fifo`, and a
   read-modify-write adder writes the C-bank (`zero_acc` overwrites instead of
-  accumulating for the first tile).
+  accumulating for the first tile). The uop's C row offset
+  (`row_off_c`, the `m_off` slot, §2.3) latches at launch and shifts the RMW
+  read and write together (`a_d + row_off_c`), so the drain serves a C
+  tenant at a bank row offset; pre-existing schedules carry 0.
 - **Cycle count** (used identically by DSE and the array FSM). The stream
   sweeps the **full physical width `pcols`** (not just `n_t`), because a
   harvested spare sits at a physical position ≥ `cols` and its A/B tokens must
@@ -551,6 +592,16 @@ in:  dma_rdata[dma_bus_bits-1:0]      # 1-cycle read latency
   strided sub-store's beat may therefore overrun the sub-row without
   clobbering adjacent live region bytes — so a beat boundary need not
   coincide with the row pitch.
+
+  **Bank-side row offset (tenant co-location, §5.2).** A DMA uop may carry
+  a row offset for its bank family (the `k_t` slot, §2.3; family chosen by
+  the transfer's dst/load or src/store bank). The row counter `d_row`
+  stays the **0-based off-chip transfer index** (off-chip address
+  `ext_addr + d_row·stride`, `row_valid = d_row < rows`); the offset
+  latches at launch and applies only to the bank-side SRAM address
+  (`d_brow = d_row + rowoff` — the A write/read rows, the C store read,
+  the C-load write, the W write row), so a co-located tenant transfers
+  to/from its natural off-chip rows.
 
   - **Load** (A/W): a byte-stream shift register de-packs beats into the
     per-slice write ports (sub-row `r` = the bytes
@@ -623,6 +674,14 @@ one op per uop (`ScaleShift`/`SiLU`/`RmsNorm`/`Softmax`/`Transpose`/`SwiGLU`/
   the disjoint bit ranges make the shift exact. Lane `j` then computes
   `xj·c ± partner·s` (odd lanes take partner `j−1` and add, even lanes
   partner `j+1` and subtract), `+ 2^13`, `>> 14`, `clamp8` (§2.2).
+- **Row offsets (tenant co-location, §5.2).** The pipe's row counter
+  `v_row` walks 0..m; every bank address gets the uop's tenant row offset
+  latched at launch: the dst A bank reads/writes at `v_row + row_off_a`
+  (and, for Add, its `in1` from the src A bank at `v_row + row_off_asrc`),
+  the C banks at `row + row_off_c` (reads and writes, including the
+  transpose write). RoPE launches carry 0 — the sequencer forces every
+  row offset to 0 on RoPE uops (their `w1`/`w5` slots are the FREQ class
+  / `rope_dim` / `pos`), so an in-bank RoPE requires a row-0 tenant.
 
 **Wide multi-strip row reduction (doc §2.3 flags).** When `n > pe_cols` a row
 does not fit one C-bank row, so the pipe processes it per row (`m = 1` uops),
@@ -959,7 +1018,13 @@ guard every launch, so the emitted program is correct by construction).
 Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
 
 - *tenants & liveness* — the six banks hold tenants (A regions, W weights,
-  C regions); `alive(t, i) = last_use(t) > i`. Live C tenants never leave
+  C regions); `alive(t, i) = last_use(t) > i`. An **A bank is
+  multi-tenant**: it may hold several row-tenants at once, each owning a
+  disjoint row range `[row_off, row_off + rows)` within the A slice depth
+  (a uop addressing the bank carries the tenant's row offset — §2.3); a
+  typical layout is a residual slot co-located above a matmul's A
+  operand. C and W banks hold a single tenant by construction (their
+  traffic always works from bank row 0). Live C tenants never leave
   their C bank (at most 2 live C regions); dead C is silently
   overwritten; nonzero `a_off`/`c_off` are not expressible (the tile
   reads/writes bank address (0,0)) and are rejected. Evictions happen
@@ -973,12 +1038,15 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
   pair whose A bank holds the A operand full (direct use), (3) pair 0,
   (4) pair 1, else bail.
 - *A operand* — used directly from its A bank when the bank holds the
-  full region, `m ≤ m_t`, **and** `k_tiles == 1` (the tile reads bank
-  address (0,0), slices `0..k_t'` — a k-tiled A cannot be shared across
-  k-tiles without a C-bank reload); otherwise the region is staged
-  (A-stored into its `ASlot` — the **lazy A-store**) and the A sub-tile is
-  A-loaded per (m-tile, n-tile, k-tile) with a strided load
-  (`cols = k_rows`, `stride = region stride`).
+  full region **at bank row 0**, `m ≤ m_t`, **and** `k_tiles == 1` (the
+  tile reads bank address (0,0), slices `0..k_t'` — a k-tiled A cannot be
+  shared across k-tiles without a C-bank reload); otherwise the bank's
+  row-0 window `[0, m_t)` is evicted *surgically* (only the tenants whose
+  row range overlaps it; a co-located tenant above the window stays
+  resident), the region is staged (A-stored from the tenant's row offset
+  into its `ASlot` — the **lazy A-store**) and the A sub-tile is A-loaded
+  per (m-tile, n-tile, k-tile) with a strided load (`cols = k_rows`,
+  `stride = region stride`) at bank row 0.
 - *B operand* — a weight W-loads its sub-tile per (n-tile, k-tile)
   (`rows = k_rows`, `cols = n_t'`, strided at `(k_off, n_off)` inside the
   block; HeadSliced: block `b_off/off_step`); an A8 B (the A->W re-pack,
@@ -992,8 +1060,11 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
   A-loads) the strip into the bank at (0,0), runs the pipe over the
   strip, and strip-stores the result (A-store for an A8 output, C-store
   for a C output, in place to the same slot for SiLU). An op with
-  `n <= pe_cols` runs bank-wide over its resident rows; Transpose is
-  always bank-wide.
+  `n <= pe_cols` runs bank-wide over its resident rows, addressing each
+  bank's tenant at its row offset (the uop carries the per-bank offsets,
+  §2.3); a new A dst tenant is placed by the tiers below. The strip
+  paths always work at bank row 0 (their loads/stores are pinned there).
+  Transpose is always bank-wide.
   The row-reduction ops (RmsNorm, Softmax) **also** fit any width:
   `n <= pe_cols` runs the single-shot bank-wide op, and `n > pe_cols`
   runs the **wide multi-strip protocol** (doc §4.3) — a per-row (`m = 1`)
@@ -1009,10 +1080,17 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
   when `n <= pe_cols`, strip C-load/in-place C-store otherwise). `Add`
   (two distinct A banks, in place on the `dst` bank) runs bank-wide when
   `n <= pe_cols` (the resident dst rows read their in1 from the other
-  bank) and strip-schedules otherwise (per strip: A-load in2 into the dst
-  bank, A-load in1 into the other bank, run the pipe, A-strip-store).
+  bank; each operand is addressed at its own tenant's row offset — `dst`
+  at `row_off_a`, `in1` at `row_off_asrc` — and the sum overwrites the
+  `dst` tenant's rows) and strip-schedules otherwise (per strip: A-load
+  in2 into the dst bank, A-load in1 into the other bank, run the pipe,
+  A-strip-store). If `in1`'s tenant sits in the `dst` bank it is
+  re-loaded at the other bank's row 0 first (stage it, drop the dst-bank
+  copy).
   `RoPE` is **single-shot** (doc §4.3): when the tensor's full region is a
-  full tenant at bank column 0 **and the region is not staged yet**
+  full tenant at bank **row 0** and column 0 (the RoPE uop forces its row
+  offsets to 0 — its `w1`/`w5` slots carry the FREQ class / `rope_dim` /
+  `pos`) **and the region is not staged yet**
   (`!ext_written` — the bank is then the sole authoritative copy; a staged
   region is canonical off-chip, and a full re-store after the in-bank
   mutation could clobber newer columns held by a *partial* tenant of the
@@ -1042,8 +1120,22 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
   width-limited per strip (`rows = m_rows`, `cols = n_t'` words) into
   its slot at `(m_off, n_off)` (row pitch = the region stride); a
   narrow live C intermediate is never stored (it stays in its bank).
-- *evictions* — A tenants evict in order dead > staged/partial >
-  live-unstaged; W tenants always evict (re-loadable from offchip).
+- *placement & evictions* — a new `rows`-row A tenant is placed in five
+  tiers that mirror the legacy single-tenant eviction preference
+  *exactly* (so every pre-existing schedule is byte-identical) before the
+  new co-location: (1) a completely free bank, at row 0; (2) a bank whose
+  tenants are ALL dead (the legacy score-0 class — it must beat a merely
+  staged bank, which keeps a live-staged tenant like the model input
+  resident); (3) a store-free bank (every tenant already staged or
+  partial, so clearing it costs no A-store — the legacy score-1 class),
+  at row 0; (4) first-fit in a free row range of an occupied bank (A0
+  before A1) — the co-location; (5) evict the cheaper bank (worst tenant
+  by dead > staged/partial > live-unstaged) at row 0. An A eviction
+  A-stores each live, full, unstaged tenant **from its row offset**; a
+  matmul evicts only its row-0 A window `[0, m_t)` (`evict_a_range`), so
+  a co-located tenant above the window survives and is itself lazy-A-
+  stored (from its row offset) when the op needs the region staged.
+  W tenants always evict (re-loadable from offchip).
 - *output* — the model output is stored at the end: A8 via A-store
   (re-stored when an in-bank op — Add, SwiGLU — marked the region
   dirty after it was staged, doc above), strip-scheduled when

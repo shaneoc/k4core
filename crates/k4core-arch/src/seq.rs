@@ -92,6 +92,15 @@ pub fn build_seq(ctx: &mut Context, uop_count: u32) -> Result<()> {
     let o_dma_rows = b.output("dma_rows", 16)?;
     let o_dma_cols = b.output("dma_cols", 16)?;
     let o_dma_stride = b.output("dma_stride", 16)?;
+    // Bank row offsets (tenant co-location; doc §5.2): kind-aliased uop
+    // slots (see the `ir::microcode` layout note) — DMA `w1[0:16]` (k_t
+    // slot), COMPUTE `w2[0:16]` (m_off slot), VEC `w1[0:16]` / `w1[16:32]`
+    // / `w5[0:16]`.
+    let o_arr_rowoff = b.output("arr_rowoff", 16)?;
+    let o_vec_rowoff_a = b.output("vec_rowoff_a", 16)?;
+    let o_vec_rowoff_asrc = b.output("vec_rowoff_asrc", 16)?;
+    let o_vec_rowoff_c = b.output("vec_rowoff_c", 16)?;
+    let o_dma_rowoff = b.output("dma_rowoff", 16)?;
     let o_st_go = b.output("st_go", 1)?;
     let o_st_mode = b.output("st_mode", 1)?;
     let o_halt = b.output("halt", 1)?;
@@ -99,6 +108,7 @@ pub fn build_seq(ctx: &mut Context, uop_count: u32) -> Result<()> {
 
     let z1 = b.const_("z1", Word::from_u64(0, 1))?;
     let one1 = b.const_("one1", Word::from_u64(1, 1))?;
+    let z16 = b.const_("z16", Word::from_u64(0, 16))?;
     let z6 = b.const_("z6", Word::from_u64(0, 6))?;
     let all6 = b.const_("all6", Word::from_u64(0x3f, 6))?;
     let c_s0 = b.const_("st_0", Word::from_u64(S_IDLE, 2))?;
@@ -440,6 +450,27 @@ pub fn build_seq(ctx: &mut Context, uop_count: u32) -> Result<()> {
     let h_vpos = b.reg_new("vec_pos_q", Word::from_u64(0, 32), Some(vec_launch))?;
     let vpos_q = b.reg_finish(h_vpos, &d_ext)?;
 
+    // Bank row offsets (tenant co-location; doc §5.2). Kind-aliased slots:
+    // DMA w1[0:16] (k_t), COMPUTE w2[0:16] (m_off), VEC w1[0:16] / w1[16:32]
+    // / w5[0:16]. RoPE keeps w1/w5 for its parameters, so its row offsets
+    // are forced to 0.
+    let rope_v = onehot(&mut b, "d_isrope", &d_vop, 8)?;
+    let d_ext16 = slc(&mut b, "d_ext16", &d_ext, 0, 16)?;
+    let v_ro_a = b.mux("vroa", &rope_v, &z16, &d_kt)?;
+    let v_ro_asrc = b.mux("vroas", &rope_v, &z16, &d_stride)?;
+    let v_ro_c = b.mux("vroc", &rope_v, &z16, &d_ext16)?;
+    let h_vroa = b.reg_new("vec_rowoff_a_q", Word::from_u64(0, 16), Some(vec_launch))?;
+    let vroa_q = b.reg_finish(h_vroa, &v_ro_a)?;
+    let h_vroas = b.reg_new("vec_rowoff_asrc_q", Word::from_u64(0, 16), Some(vec_launch))?;
+    let vroas_q = b.reg_finish(h_vroas, &v_ro_asrc)?;
+    let h_vroc = b.reg_new("vec_rowoff_c_q", Word::from_u64(0, 16), Some(vec_launch))?;
+    let vroc_q = b.reg_finish(h_vroc, &v_ro_c)?;
+
+    let h_aroff = b.reg_new("arr_rowoff_q", Word::from_u64(0, 16), Some(arr_launch))?;
+    let aroff_q = b.reg_finish(h_aroff, &d_moff)?;
+    let h_droff = b.reg_new("dma_rowoff_q", Word::from_u64(0, 16), Some(dma_launch))?;
+    let droff_q = b.reg_finish(h_droff, &d_kt)?;
+
     let h_dop = b.reg_new("dma_op_q", Word::from_u64(0, 1), Some(dma_launch))?;
     let dop_q = b.reg_finish(h_dop, &is_store)?;
     let h_dbank = b.reg_new("dma_bank_q", Word::from_u64(0, 3), Some(dma_launch))?;
@@ -510,6 +541,11 @@ pub fn build_seq(ctx: &mut Context, uop_count: u32) -> Result<()> {
     b.drive_output(o_dma_rows, &drows_q)?;
     b.drive_output(o_dma_cols, &dcols_q)?;
     b.drive_output(o_dma_stride, &dstride_q)?;
+    b.drive_output(o_arr_rowoff, &aroff_q)?;
+    b.drive_output(o_vec_rowoff_a, &vroa_q)?;
+    b.drive_output(o_vec_rowoff_asrc, &vroas_q)?;
+    b.drive_output(o_vec_rowoff_c, &vroc_q)?;
+    b.drive_output(o_dma_rowoff, &droff_q)?;
     b.drive_output(o_st_go, &st_go_q)?;
     b.drive_output(o_st_mode, &smode_q)?;
     b.drive_output(o_halt, &halt_q)?;

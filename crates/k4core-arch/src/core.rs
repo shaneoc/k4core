@@ -125,6 +125,14 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let dma_rows = b.input("dma_rows", 16)?;
     let dma_cols = b.input("dma_cols", 16)?;
     let dma_stride = b.input("dma_stride", 16)?;
+    // Bank row offsets (tenant co-location; doc §5.2): the on-chip address
+    // of a row-tenant is `row counter + row offset`, latched per unit on
+    // launch (the sequencer drives them; 0 for self-test launches).
+    let arr_rowoff = b.input("arr_rowoff", 16)?;
+    let vec_rowoff_a = b.input("vec_rowoff_a", 16)?;
+    let vec_rowoff_asrc = b.input("vec_rowoff_asrc", 16)?;
+    let vec_rowoff_c = b.input("vec_rowoff_c", 16)?;
+    let dma_rowoff = b.input("dma_rowoff", 16)?;
     let dma_rdata = b.input("dma_rdata", bus)?;
 
     // ---- self-test / harvest interfaces ----
@@ -198,6 +206,14 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
         "a_pe_test",
         &arr_pe_test,
         Word::from_u64(0, 1),
+        Some(&arr_launch),
+    )?;
+    // C drain row offset (tenant co-location): the drain reads and writes
+    // rows `a_d + arowoff_q` / `dr_wrow + arowoff_q`.
+    let arowoff_q = b.reg(
+        "a_rowoff",
+        &arr_rowoff,
+        Word::from_u64(0, 16),
         Some(&arr_launch),
     )?;
 
@@ -345,6 +361,16 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     b.reg_finish(h_vkoff, &vec_koff)?;
     let h_vpos = b.reg_new("v_pos", Word::from_u64(0, 32), Some(vec_launch))?;
     b.reg_finish(h_vpos, &vec_pos)?;
+    // Bank row offsets (tenant co-location; doc §5.2): the dst A bank reads
+    // and writes at `row + v_roa`, the src A bank at `row + v_roas`, the C
+    // banks at `row + v_roc`. RoPE launches carry 0 (the sequencer zeroes
+    // them; RoPE keeps its w1/w5 slots for the FREQ/rope_dim/pos fields).
+    let h_vroa = b.reg_new("v_roa", Word::from_u64(0, 16), Some(vec_launch))?;
+    b.reg_finish(h_vroa, &vec_rowoff_a)?;
+    let h_vroas = b.reg_new("v_roas", Word::from_u64(0, 16), Some(vec_launch))?;
+    b.reg_finish(h_vroas, &vec_rowoff_asrc)?;
+    let h_vroc = b.reg_new("v_roc", Word::from_u64(0, 16), Some(vec_launch))?;
+    b.reg_finish(h_vroc, &vec_rowoff_c)?;
     let v_op = h_vop.out();
     let v_sh = h_vsh.out();
     let v_m = h_vm.out();
@@ -355,6 +381,9 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let v_kt = h_vkt.out();
     let v_koff = h_vkoff.out();
     let v_pos = h_vpos.out();
+    let vroa_q = h_vroa.out();
+    let vroas_q = h_vroas.out();
+    let vroc_q = h_vroc.out();
 
     let h_vrow = b.reg_new("v_row", Word::from_u64(0, 16), None)?;
     let h_vch = b.reg_new("v_ch", Word::from_u64(0, 16), None)?;
@@ -381,8 +410,9 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
         h_vrowa.push(t259);
     }
     // The opposite A bank's row (Add: vrowa2 holds in1, vrowa the dst
-    // bank's in2; both banks read the same address whenever vec_a_rd is
-    // high, so a second latch on the unselected bank's comb read suffices).
+    // bank's in2; each bank reads its own tenant row offset whenever
+    // vec_a_rd is high, so a second latch on the unselected bank's comb
+    // read suffices).
     let mut h_vrowa2: Vec<RegHandle> = Vec::with_capacity(rows as usize);
     for s in 0..rows {
         // `v_rao` (not `v_ra2`): `v_ra{s}` with s >= 20 would collide with
@@ -487,6 +517,11 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     // A-row read bank: SwiGLU reads the *destination* A bank (its up operand
     // shares the output bank); Extend reads the *source* A bank.
     let a_rd_cbb = b.mux("v_ardcbb", &op_ext_now, &v_cbb_src, &v_cbb)?;
+    // A-bank bit of the vec dst (A0 -> 0, A1 -> 1, the `v_cbb` bit — the
+    // same bit the A write uses): per-bank row offsets (tenant co-location)
+    // — the dst A bank addresses at `v_roa`, the other (the src tenant for
+    // Add/Extend) at `v_roas`.
+    let dst_abit = v_cbb;
 
     // Chunk / row / te counters
     let z16c = b.const_("v_z16", Word::from_u64(0, 16))?;
@@ -997,7 +1032,10 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let vrowc_en = b.or_("v_rcen", &cap_nt, &st_tl)?;
     let vec_crd = b.and_("v_crd", &vrowc_en, &src_is_c)?;
     let t168 = b.mux("v_craddr16b", &op_tr_now, &v_row, &rowp1)?;
-    let vec_craddr16 = b.mux("v_craddr16", &vec_launch, &z16c, &t168)?;
+    // C row offset (tenant co-location): the C read/write base is
+    // `row + vroc_q`; at launch the first row addressed is the offset itself.
+    let t168o = b.add_u("v_craddr16o", &t168, &vroc_q)?;
+    let vec_craddr16 = b.mux("v_craddr16", &vec_launch, &vroc_q, &t168o)?;
     let vec_craddr = addr_w(&mut b, "v_craddr", &vec_craddr16, ab_c)?;
     let op_swi_in = onehot(&mut b, "v_swiin", &vec_op, OP_SWI)?;
     let op_ext_in = onehot(&mut b, "v_exin", &vec_op, OP_EXT)?;
@@ -1010,8 +1048,9 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let t166b = b.and_("v_aread5", &vec_launch, &op_ext_in)?;
     let t167b = b.or_("v_aread6", &t166b, &t165b)?;
     // RoPE (in place) and Add (two A banks) read at launch and on every
-    // row advance, like SwiGLU; both banks read the same address whenever
-    // vec_a_rd is high (the row latches select each bank's comb read).
+    // row advance, like SwiGLU; each bank reads its own tenant row offset
+    // whenever vec_a_rd is high (the row latches select each bank's comb
+    // read).
     let t165r = b.and_("v_aread8", &row_bump, &op_rope_q)?;
     let t165a = b.and_("v_aread9", &row_bump, &op_add_q)?;
     let t166r = b.and_("v_aread10", &vec_launch, &op_rope_in)?;
@@ -1024,8 +1063,11 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let t169r = b.or_("v_aread17", &t167, &t167r)?;
     let t169a = b.or_("v_aread18", &t169r, &t167a)?;
     let vec_a_rd = b.or_("v_aread", &t169a, &t168e)?;
+    // A row offset (tenant co-location): the 0-based A row (`t164`) plus a
+    // per-bank base — each A bank's read address and the A write address get
+    // the bank's tenant offset in the bank loop below.
     let t164 = b.mux("v_araddr16", &vec_launch, &z16c, &rowp1)?;
-    let vec_araddr = addr_w(&mut b, "v_araddr", &t164, ab_a)?;
+    let vawrow16 = b.add_u("v_awrow16", &v_row, &vroa_q)?;
     let t159 = b.and_("v_aw3", &ch_last, &dst_is_a)?;
     let t160 = b.and_("v_aw2", &st_p3, &op_smx_q)?;
     let t161 = b.or_("v_aw1c", &op_ss_q, &op_swi_q)?;
@@ -1221,6 +1263,15 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
         Word::from_u64(0, 16),
         Some(&dma_launch),
     )?;
+    // Tenant row offset (co-location; doc §5.2): the bank-side row base.
+    // Latched at launch; applied to the SRAM addresses, not the off-chip
+    // stream index (see `d_row`'s next-state note).
+    let d_rowoff_q = b.reg(
+        "d_rowoff",
+        &dma_rowoff,
+        Word::from_u64(0, 16),
+        Some(&dma_launch),
+    )?;
 
     let d_is_w0 = onehot(&mut b, "db0", &d_bank_q, 0)?;
     let d_is_w1 = onehot(&mut b, "db1", &d_bank_q, 1)?;
@@ -1252,6 +1303,9 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let dad0 = h_dad.out();
     let dch0 = h_dch.out();
     let drow0 = h_drow.out();
+    // Bank-side row: the 0-based transfer row plus the tenant offset. This
+    // is the address that goes to the SRAMs (load writes / store reads).
+    let d_brow = b.add_u("d_brow", &drow0, &d_rowoff_q)?;
 
     let load_active = b.and_("load_active", &drun0, &d_is_load)?;
     // Strided per-row load: each row is `d_cols_q` bytes at off-chip offset
@@ -1361,8 +1415,13 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let t112 = b.or_("rn2", &t111, &t110)?;
     let t112a = b.or_("rn2a", &t112, &t110a)?;
     let row_nxt = b.mux("d_row_n", &t112a, &row_inc, &drow0)?;
+    // `d_row` stays the 0-based *off-chip transfer* row index: the off-chip
+    // address is `d_ext + d_row * stride` and `row_valid` is `d_row < d_rows`.
+    // The tenant row offset is applied only to the SRAM bank addresses
+    // (`d_brow = d_row + d_rowoff_q`, computed at the bank loops below), so a
+    // transfer of `d_rows` rows lands at bank rows `[off, off+d_rows)`.
     let row_nxt2 = b.mux("d_row_n2", &dma_launch, &z16, &row_nxt)?;
-    let d_row = b.reg_finish(h_drow, &row_nxt2)?;
+    let _d_row = b.reg_finish(h_drow, &row_nxt2)?;
 
     // chunk counter (C store: `chm` offchip chunks per row; A store: `chm_a`)
     let ch_inc = b.add_u("d_ch_inc", &dch0, &one7)?;
@@ -1430,7 +1489,9 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     // beat complete -> one parallel W write the next cycle
     let beat_fill_last = b.and_("beat_fill_last", &t98, &t97)?;
     let w_write_en = b.and_("w_write_en", &bfull0, &d_is_w)?;
-    let wrow_nxt = b.mux("d_wrow_n", &beat_fill_last, &drow0, &h_wrow.out())?;
+    // W write row: the bank-side row (`d_brow = d_row + d_rowoff_q`), so a
+    // W-load lands at the tenant's bank rows, not row 0.
+    let wrow_nxt = b.mux("d_wrow_n", &beat_fill_last, &d_brow, &h_wrow.out())?;
     let w_row = b.reg_finish(h_wrow, &wrow_nxt)?;
     let t94 = b.not_("bfull_nn", &w_write_en)?;
     let t95 = b.and_("bfull_hold", &bfull0, &t94)?;
@@ -1633,6 +1694,16 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
         let mut bank_mb = Vec::with_capacity(rows as usize);
         let bank_match = onehot(&mut b, &format!("damatch{bb}"), &d_bank_q, 2 + bb)?;
         let vec_match = onehot(&mut b, &format!("vama{bb}"), &v_cbb, bb)?;
+        // Per-bank vec read row offset (tenant co-location): the dst A bank
+        // reads at `t164 + v_roa`; the other bank (the src tenant for Add /
+        // the Extend source) at `t164 + v_roas`. When the vec dst is a C
+        // bank neither bank is the dst, so both take the src offset (the
+        // non-src bank's read data is ignored).
+        let t_vda = onehot(&mut b, &format!("vardst{bb}"), &dst_abit, bb)?;
+        let t_vdsg = b.and_(&format!("vardstg{bb}"), &dst_is_a, &t_vda)?;
+        let t_vro = b.mux(&format!("varoff{bb}"), &t_vdsg, &vroa_q, &vroas_q)?;
+        let t_var = b.add_u(&format!("varaddr{bb}"), &t164, &t_vro)?;
+        let varr_w = addr_w(&mut b, &format!("varrw{bb}"), &t_var, ab_a)?;
         for k in 0..rows {
             let t66 = onehot(&mut b, &format!("awc{bb}_{k}"), &dcol0, k)?;
             let t67 = b.and_(&format!("awenc{bb}_{k}"), &bank_match, &t66)?;
@@ -1644,8 +1715,11 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
             let t148 = b.and_(&format!("vawenb{bb}_{k}"), &v_awrite, &vec_match)?;
             let v_awen = b.and_(&format!("vawen{bb}_{k}"), &t148, &t147)?;
             let wen = b.or_(&format!("awenx{bb}_{k}"), &wen_dma, &v_awen)?;
-            let waddr_dma = addr_w(&mut b, &format!("awad{bb}_{k}"), &d_row, ab_a)?;
-            let waddr_v = addr_w(&mut b, &format!("vawad{bb}_{k}"), &v_row, ab_a)?;
+            // DMA A write/read at the bank-side row (`d_brow = d_row +
+            // d_rowoff_q`); the vec A write at the dst tenant's offset
+            // (`vawrow16 = v_row + v_roa`).
+            let waddr_dma = addr_w(&mut b, &format!("awad{bb}_{k}"), &d_brow, ab_a)?;
+            let waddr_v = addr_w(&mut b, &format!("vawad{bb}_{k}"), &vawrow16, ab_a)?;
             let waddr = b.mux(&format!("awadmx{bb}_{k}"), &v_awen, &waddr_v, &waddr_dma)?;
             let wdata_v = slc(&mut b, &format!("vawd{bb}_{k}"), &vout_n[k as usize], 0, 8)?;
             let wdata = b.mux(&format!("awdmx{bb}_{k}"), &v_awen, &wdata_v, &byte0)?;
@@ -1655,7 +1729,8 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
             // reads its own row d_row for the offchip request data).
             let t_st = b.and_(&format!("aston{bb}_{k}"), &a_store_active, &bank_match)?;
             let t_rf = b.mux(&format!("aradst{bb}_{k}"), &t_st, &waddr_dma, &raddr_feed)?;
-            let raddr = b.mux(&format!("aradm{bb}_{k}"), &vec_a_rd, &vec_araddr, &t_rf)?;
+            // Per-bank vec read address (each bank's tenant row offset).
+            let raddr = b.mux(&format!("aradm{bb}_{k}"), &vec_a_rd, &varr_w, &t_rf)?;
             let mb_e = slc(
                 &mut b,
                 &format!("ambe{bb}_{k}"),
@@ -1967,7 +2042,18 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let mut c_sram: Vec<Vec<SramHandle>> = Vec::with_capacity(2);
     let mut c_wen: Vec<Vec<Src>> = Vec::with_capacity(2);
     let mut c_mb_en: Vec<Vec<Src>> = Vec::with_capacity(2);
-    let dr_wrow_c = addr_w(&mut b, "dr_wrow_c", &dr_wrow, ab_c)?;
+    // C drain row offset (tenant co-location): the drain RMW read (`a_d`) and
+    // write (`dr_wrow`) move together, both at `counter + arowoff_q`. The
+    // C-store / C-load rides `d_brow` (the bank-side row).
+    let ad16 = b.zero_ext("dr_ad16", &a_d, 16)?;
+    let dr_wrow16 = b.zero_ext("dr_wrow16", &dr_wrow, 16)?;
+    let a_d_off = b.add_u("dr_ad_off", &ad16, &arowoff_q)?;
+    let dr_wrow_off = b.add_u("dr_wrow_off", &dr_wrow16, &arowoff_q)?;
+    let dr_wrow_c = addr_w(&mut b, "dr_wrow_c", &dr_wrow_off, ab_c)?;
+    // Vec C write row offsets (tenant co-location): the in-place C write
+    // (`v_row`) and the transpose write (`v_te`) both ride `v_roc`.
+    let vcwrow16 = b.add_u("vc_wrow16", &v_row, &vroc_q)?;
+    let vterow16 = b.add_u("vte_wrow16", &v_te, &vroc_q)?;
     for bb in 0..2u32 {
         let mut bank_s = Vec::with_capacity(cols as usize);
         let mut bank_wen = Vec::with_capacity(cols as usize);
@@ -1984,9 +2070,10 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
         let vec_match_c = onehot(&mut b, &format!("vcma{bb}"), &v_cbb, bb)?;
         for s in 0..cols {
             let t32 = b.const_(&format!("crz{bb}_{s}"), Word::from_u64(0, ab_c))?;
-            let t33 = addr_w(&mut b, &format!("crdrain{bb}_{s}"), &a_d, ab_c)?;
+            let t33 = addr_w(&mut b, &format!("crdrain{bb}_{s}"), &a_d_off, ab_c)?;
             let t34 = b.mux(&format!("craddrc{bb}_{s}"), &arr_on, &t33, &t32)?;
-            let t35 = addr_w(&mut b, &format!("crstore{bb}_{s}"), &d_row, ab_c)?;
+            // C-store row read at the bank-side row (`d_brow`).
+            let t35 = addr_w(&mut b, &format!("crstore{bb}_{s}"), &d_brow, ab_c)?;
             let t36 = b.mux(&format!("craddrb{bb}_{s}"), &store_on, &t35, &t34)?;
             // raddr priority: c_rd > vec read > store > drain (mutually
             // exclusive per the sequencer bank masks)
@@ -2049,11 +2136,14 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
             )?;
             let rmw_add3 = b.mux(&format!("cra{bb}_{s}"), &te_wen, &te_data, &t103)?;
             let rmw_add = b.mux(&format!("cracl{bb}_{s}"), &c_dma_wen, &cl_cwm, &rmw_add3)?;
-            let waddr_v = addr_w(&mut b, &format!("vcwad{bb}_{s}"), &v_row, ab_c)?;
-            let waddr_te = addr_w(&mut b, &format!("vtead{bb}_{s}"), &v_te, ab_c)?;
+            // Vec C write at the C tenant's row offset (`vcwrow16 = v_row +
+            // v_roc`); the transpose write rides `vterow16 = v_te + v_roc`.
+            let waddr_v = addr_w(&mut b, &format!("vcwad{bb}_{s}"), &vcwrow16, ab_c)?;
+            let waddr_te = addr_w(&mut b, &format!("vtead{bb}_{s}"), &vterow16, ab_c)?;
             let t101 = b.mux(&format!("cwadv{bb}_{s}"), &v_cwen, &waddr_v, &dr_wrow_c)?;
             let waddr3 = b.mux(&format!("cwadx{bb}_{s}"), &te_wen, &waddr_te, &t101)?;
-            let waddr_cl = addr_w(&mut b, &format!("cldwad{bb}_{s}"), &d_row, ab_c)?;
+            // C-load write at the bank-side row (`d_brow`).
+            let waddr_cl = addr_w(&mut b, &format!("cldwad{bb}_{s}"), &d_brow, ab_c)?;
             let waddr = b.mux(&format!("cwadc{bb}_{s}"), &c_dma_wen, &waddr_cl, &waddr3)?;
             let t26 = slc(&mut b, &format!("cmbrad{bb}_{s}"), &mb_raddr, 0, ab_c)?;
             let t27 = slc(&mut b, &format!("cmbwa{bb}_{s}"), &mb_waddr, 0, ab_c)?;
@@ -2116,8 +2206,9 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
         )?;
         b.reg_finish(h_vrowa[s as usize], &t7)?;
         // The opposite bank's byte (Add's in1): the same enable, the
-        // unselected bank's comb read (both banks read the same address
-        // whenever vec_a_rd is high, so it is valid on every capture).
+        // unselected bank's comb read (each bank reads its own tenant row
+        // offset whenever vec_a_rd is high, so it is valid on every
+        // capture).
         // Named `v_rao*` (not `v_rasel2`/`v_ranxt2`): with s >= 20 those
         // would collide with `v_rasel{20}`/`v_ranxt{20}`.
         let asel2 = b.mux(

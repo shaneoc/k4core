@@ -458,6 +458,51 @@ fn e2e_pre_norm_block_gqa_rope_residual_bit_exact() -> Result<()> {
     check_output(&h, &p, &cfg(), &golden)
 }
 
+/// A-bank tenant co-location with row offsets (doc §5.2): residual saves
+/// of the first two quantized matmul outputs (`t2` -> slot 0, `t4` ->
+/// slot 1) keep both A-bank tenants live across the third matmul, so the
+/// third quantizing ScaleShift co-locates its `t6` output above `t4` in
+/// A0 (row 8 on the 8-row pitch). The residual Add of slot 0 then reads
+/// `t6` at `row_off_a = 8`, and the following matmul (A-operand `t6` at
+/// row 8) evicts only its row-0 window — A-storing the *live* `t4` below
+/// it while `t6` stays resident and is itself A-stored from row 8 before
+/// the A-load re-reads it. The whole block must stay bit-exact vs the
+/// golden.
+#[test]
+fn e2e_residual_colocation_rowoff_bit_exact() -> Result<()> {
+    let (h, p, s) = run_model(vec![
+        mm(8, 8, 8),
+        LayerSpec::ResidualSave { slot: 0 },
+        mm(8, 8, 8),
+        LayerSpec::ResidualSave { slot: 1 },
+        mm(8, 8, 8),
+        LayerSpec::ResidualSave { slot: 2 },
+        LayerSpec::ResidualAdd { slot: 0 },
+        mm(8, 8, 8),
+        LayerSpec::ResidualAdd { slot: 1 },
+        LayerSpec::ResidualAdd { slot: 2 },
+    ])?;
+    // The co-located tenant is addressed by a non-zero A row offset: both
+    // the in-bank Adds (dst bank) and the lazy A-store of the co-located
+    // tenant carry it.
+    assert!(
+        s.uops.iter().any(|u| {
+            u.kind == UopKind::VecPost
+                && u.vec_op == k4core_ir::microcode::VecKind::Add as u8
+                && u.row_off_a > 0
+        }),
+        "an in-bank Add must read the co-located tenant at a non-zero row offset"
+    );
+    assert!(
+        s.uops
+            .iter()
+            .any(|u| u.kind == UopKind::DmaStore && u.row_off_a > 0),
+        "the lazy A-store must read the co-located tenant at a non-zero row offset"
+    );
+    let golden = golden_run(&p)?;
+    check_output(&h, &p, &cfg(), &golden)
+}
+
 /// Guards the `fill_ext` / `golden_run` input convention against drift: the
 /// staged input bytes are exactly the seeded Int8 draws, row-major.
 #[test]

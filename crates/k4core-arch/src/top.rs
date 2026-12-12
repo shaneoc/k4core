@@ -101,6 +101,12 @@ pub fn build_npu(ctx: &mut Context, cfg: &HwConfig, uop_count: u32) -> Result<()
         ("dma_rows", placeholder(&mut b, &mut ph, 16)?),
         ("dma_cols", placeholder(&mut b, &mut ph, 16)?),
         ("dma_stride", placeholder(&mut b, &mut ph, 16)?),
+        // Bank row offsets (tenant co-location; doc §5.2).
+        ("arr_rowoff", placeholder(&mut b, &mut ph, 16)?),
+        ("vec_rowoff_a", placeholder(&mut b, &mut ph, 16)?),
+        ("vec_rowoff_asrc", placeholder(&mut b, &mut ph, 16)?),
+        ("vec_rowoff_c", placeholder(&mut b, &mut ph, 16)?),
+        ("dma_rowoff", placeholder(&mut b, &mut ph, 16)?),
         ("colinv", placeholder(&mut b, &mut ph, pcols * cbw)?),
         ("mb_en_a", placeholder(&mut b, &mut ph, 2 * rows)?),
         ("mb_en_w", placeholder(&mut b, &mut ph, 2 * pcols)?),
@@ -185,6 +191,12 @@ pub fn build_npu(ctx: &mut Context, cfg: &HwConfig, uop_count: u32) -> Result<()
     let z1 = b.const_("top_z1", Word::from_u64(0, 1))?;
     let st_pet = ist.out("arr_pe_test")?;
     let arr_pe_test = b.mux("top_arr_pet", &st_arr_go, &st_pet, &z1)?;
+    // The self-test's array launch (PE test) never drains to C, so it
+    // presents a 0 C row offset (the sequencer's compute carries the real
+    // one), like the other arr_* fields.
+    let z16 = b.const_("top_z16", Word::from_u64(0, 16))?;
+    let seq_rowoff = iseq.out("arr_rowoff")?;
+    let arr_rowoff = b.mux("top_arr_rowoff", &st_arr_go, &z16, &seq_rowoff)?;
     b.reconnect("core", "arr_go", arr_go)?;
     b.reconnect("core", "arr_kt", arr_kt)?;
     b.reconnect("core", "arr_mt", arr_mt)?;
@@ -192,6 +204,7 @@ pub fn build_npu(ctx: &mut Context, cfg: &HwConfig, uop_count: u32) -> Result<()
     b.reconnect("core", "arr_zero", arr_zero)?;
     b.reconnect("core", "arr_bank", arr_bank)?;
     b.reconnect("core", "arr_pe_test", arr_pe_test)?;
+    b.reconnect("core", "arr_rowoff", arr_rowoff)?;
     for p in [
         "vec_go",
         "vec_op",
@@ -204,6 +217,9 @@ pub fn build_npu(ctx: &mut Context, cfg: &HwConfig, uop_count: u32) -> Result<()
         "vec_kt",
         "vec_koff",
         "vec_pos",
+        "vec_rowoff_a",
+        "vec_rowoff_asrc",
+        "vec_rowoff_c",
         "dma_go",
         "dma_op",
         "dma_bank",
@@ -211,6 +227,7 @@ pub fn build_npu(ctx: &mut Context, cfg: &HwConfig, uop_count: u32) -> Result<()
         "dma_rows",
         "dma_cols",
         "dma_stride",
+        "dma_rowoff",
     ] {
         b.reconnect("core", p, iseq.out(p)?)?;
     }
