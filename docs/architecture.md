@@ -230,6 +230,24 @@ Rust and the vector pipe implements the same algorithms in RTL):
 - **Add** (in1, in2: Int8, out: Int8, in place on the destination):
   element-wise residual add `y = clamp8(in1 + in2)` (Int8-clamped inputs,
   clamped output).
+- **Sub** (in1, in2: Int8, out: Int8, in place on the destination):
+  element-wise residual subtract `y = clamp8(in1 − in2)` — the `add8`
+  mirror (the GDN state-update correction `S ← S − err·kᵀ`, `err = pred − v`).
+- **Scale** (in: Int8, out: Int8, in place on the destination; parameter `u`,
+  unsigned 8-bit, carried on the uop's `scale_u` slot):
+  `y = clamp8(x · u >> 7)` with the arithmetic (toward −∞) shift, so the
+  value is `x · u/128` in [−2·128, 2·128) before the Int8 clamp. `x` is
+  clamped to the Int8 domain first, like every other C-read op; `u == 128`
+  is the identity, `u == 0` zeros the region. The RTL lane mirrors this
+  exactly: `clamp8(ashr(sext(x8) · zext(u), 7))`.
+- **Conv1D** (in: Int8 `m×n` region + Int8 `K×n` weight region, out: Int8
+  `m×n`, in place on the destination; parameter `K = shift` ∈ 1..=4):
+  depthwise causal 1-D convolution over the m (row) axis,
+  `y[m][c] = clamp8(Σ_{j<K} w[j][c] · x[m−j][c])` with the input zero-padded
+  below row 0 (rows `m−j < 0` contribute 0). Each column is independent;
+  `w` is the `K×n` weight region (row-major). All values are clamped to the
+  Int8 domain first; `|acc| ≤ 4·127² < 2^31`. In place is legal for every
+  `K` (each row's C read latches before the previous row's C write).
 - **RoPE** (in: Int8, out: Int8, in place on A; parameters the head pair
   frequency class, `rope_dim`, and position `pos`): rotate each adjacent
   pair (2i, 2i+1) with `2i < rope_dim` of the `head_dim`-wide row by the
@@ -273,7 +291,8 @@ w1: lo16 | hi16  (aliased per op kind, below)
 w2: lo16 | n_off(16)  (lo16 aliased per op kind, below)
 w3: m_t(8) | n_t(8) | vec_op(4) | shift(5) | rsvd(7)
 w4: len(32)
-w5: ext_addr(32)  (VEC non-RoPE: lo16 = C row offset, hi16 reserved 0)
+w5: ext_addr(32)  (VEC non-RoPE: lo16 = C row offset, [23:16] = Scale `u`,
+                   [31:24] reserved 0)
 ```
 
 `w1`/`w2[0:16]`/`w5` slots by op kind:
@@ -282,7 +301,7 @@ w5: ext_addr(32)  (VEC non-RoPE: lo16 = C row offset, hi16 reserved 0)
 |----------------|----------------------------|--------------------|------------------|-----------------------------|
 | `DMA_LOAD/STORE` | bank-family row offset   | off-chip `stride`  | `m_off` (rows)   | `ext_addr`                  |
 | `COMPUTE_TILE` | `k_t`                     | `k_off`            | C drain row offset | `ext_addr`                |
-| `VEC_POST` non-RoPE | A dst row offset      | A src row offset   | `m_off` (m)      | lo16 = C row offset, hi16 = 0 |
+| `VEC_POST` non-RoPE | A dst row offset      | A src row offset   | `m_off` (m)      | lo16 = C row offset, [23:16] = Scale `u` (0 for every other op), [31:24] = 0 |
 | `VEC_POST` RoPE  | `k_t` (FREQ class)        | `rope_dim`         | `m_off` (m)      | `pos_offset`                |
 | others         | 0                          | 0                  | 0                | 0                           |
 
@@ -318,8 +337,10 @@ Bank ids are in the **microcode space and unified across every unit** (DMA,
 `COMPUTE_TILE`, and the vector pipe's `dst`/`src`): 0=W0, 1=W1, 2=A0, 3=A1,
 4=C0, 5=C1 (double-buffered pairs).
 `vec_op` (4 bits): 0=ScaleShift(out8), 1=SiLU, 2=RmsNorm, 3=Softmax,
-4=Transpose, 5=SwiGLU, 6=Extend, 7=Relu2, 8=RoPE, 9=Add, 10=L2Norm; `shift`
-(5 bits, 0..=31) parameterizes ScaleShift/Softmax/Relu2.
+4=Transpose, 5=SwiGLU, 6=Extend, 7=Relu2, 8=RoPE, 9=Add, 10=L2Norm,
+11=Sub, 12=Scale, 13=Conv1D; `shift` (5 bits, 0..=31) parameterizes
+ScaleShift/Softmax/Relu2 and carries the Conv1D tap count `K` (1..=4); the
+Scale factor `u` rides `w5[23:16]` (`scale_u`).
 For `VEC_POST`, `m_off`/`n_off` carry the region shape (m, n).
 SwiGLU reads the `src` C bank (silued gate, Int16-in-C domain) and the
 `dst` A bank (up, Int8 domain); the result overwrites the `dst` A bank.
@@ -329,7 +350,15 @@ value of the C word is the input. RmsNorm/L2Norm/SiLU are C-bank ops: they
 read the Int8 value of the C word from the `src` C bank and write the
 resulting Int8 word to the `dst` C bank (in place when `src == dst`).
 Add reads the `src` A bank (in1) and the
-`dst` A bank (in2) and overwrites the `dst` A bank. RoPE is in place on A
+`dst` A bank (in2) and overwrites the `dst` A bank. Sub is the Add mirror
+(`in1 − in2`, same banks). Scale is a C-bank op: it reads the Int8 value
+of the C word from the `src` C bank, scales by `u` (`w5[23:16]`), and
+overwrites the `dst` C bank (in place when `src == dst`). Conv1D is a
+C-bank op: it reads the Int8 value of the C word from the `src` C bank and
+overwrites the `dst` C bank (in place when `src == dst`, legal for every
+`K`); its `K×n` Int8 weight region (a W tensor) is pre-loaded by the
+scheduler into the A bank mirrored on the src C bank (C0 ↔ A0, C1 ↔ A1)
+and read out by the V_WL preamble (doc §4.3/§5.2). RoPE is in place on A
 (`src == dst`) and reuses three otherwise-free VEC_POST fields for its
 parameters: `k_t` = `log2(d_h / 2)` (the FREQ ROM class; n == d_h, the
 head dimension), `k_off` = `rope_dim`, `ext_addr` = `pos_offset`.
@@ -350,8 +379,11 @@ offset`. The offsets are kind-aliased slots (table above):
   `[off, off+m_t)`).
 - **`VEC_POST` (non-RoPE)** carries the dst A-bank row offset, the src
   A-bank row offset (Add's `in1`, Extend's source read), and the C row
-  offset (the pipe's C read/write base); `w5[31:16]` is reserved and
-  checked to 0 at decode. The pipe addresses each A bank at
+  offset (the pipe's C read/write base); `w5[23:16]` carries the Scale
+  factor `u` (checked to 0 at decode for every other op) and `w5[31:24]`
+  is reserved 0. Conv1D's `row_off_c` is 0 (the scheduler always emits 0:
+  the weight tenant's row base is in the mirrored A bank, not the C bank).
+  The pipe addresses each A bank at
   `v_row + (bank == dst A bank ? row_off_a : row_off_asrc)` and each C
   bank at `row + row_off_c`.
 - **`VEC_POST` RoPE** keeps the legacy `k_t`/`k_off`/`ext_addr`
@@ -657,7 +689,7 @@ in:  dma_rdata[dma_bus_bits-1:0]      # 1-cycle read latency
 `vector_lanes` lanes of 32-bit data, fed from C-bank slice reads (one region
 row = `n` values per cycle, chunked by `lanes`). Ops per `ir::fp` semantics,
 one op per uop (`ScaleShift`/`SiLU`/`RmsNorm`/`L2Norm`/`Softmax`/
-`Transpose`/`SwiGLU`/`Extend`/`Relu2`/`RoPE`/`Add`):
+`Transpose`/`SwiGLU`/`Extend`/`Relu2`/`RoPE`/`Add`/`Sub`/`Scale`/`Conv1D`):
 
 - **LUTs**: a 12-bit **EXP ROM** (natural-exponential table for `Softmax`,
   indexed by the reduced exponent/mantissa), a 16-bit **SILU ROM**, a
@@ -681,8 +713,23 @@ one op per uop (`ScaleShift`/`SiLU`/`RmsNorm`/`L2Norm`/`Softmax`/
   `SwiGLU` (reads gate + up bank, one pass), and `Extend` (reads the `src`
   A-bank byte, writes the `dst` C-bank word, no math) are single-pass.
   `Relu2` (in place on C: square the Int8 value of the C word, shift
-  round-half-up, clamp) and `Add` (two A banks: `y = clamp8(in1 + in2)`
-  in place on the `dst` bank) are single-pass element-wise lanes.
+  round-half-up, clamp), `Add` (two A banks: `y = clamp8(in1 + in2)`
+  in place on the `dst` bank), `Sub` (the Add mirror: `y = clamp8(in1 − in2)`,
+  same banks), and `Scale` (in place on C: `y = clamp8(x·u >> 7)`, the
+  factor `u` latched from the uop's `scale_u` slot) are single-pass
+  element-wise lanes.
+- **`Conv1D`** (in place on C, `K` taps ∈ 1..=4): depthwise causal
+  over the m (row) axis, `y[m][c] = clamp8(Σ_{j<K} w[j][c]·x[m−j][c])`,
+  zero-padded below row 0. The `K×n` Int8 weight region is pre-loaded by
+  the scheduler into the **A bank mirrored on the src C bank** (C0 ↔ A0,
+  C1 ↔ A1); the launch enters a K-cycle **V_WL** preamble (tap 0 read at
+  launch, then one A read per V_WL cycle) that captures the K weight rows
+  into the per-tap weight latches, then the pipe sweeps the m rows
+  depthwise through a K−1 delay-line shift register per lane (the
+  tap-`j` line holds the `j`-th most recent row; taps `t >= K` and the
+  sub-row-0 reads are masked to 0 — the zero pad). In place is legal for
+  every `K`: each row's C read latches before the previous row's C write,
+  so the zero-pad reads below row 0 are real SRAM reads, not hazards.
 - **`RoPE` is in place on the A bank and single-shot only** (`src == dst`):
   one (m, n) strip per uop, with `n = d_h` (the head dimension) and the
   region at bank column 0 — the pipe's A read has no column offset, so a
@@ -702,9 +749,13 @@ one op per uop (`ScaleShift`/`SiLU`/`RmsNorm`/`L2Norm`/`Softmax`/
   latched at launch: the dst A bank reads/writes at `v_row + row_off_a`
   (and, for Add, its `in1` from the src A bank at `v_row + row_off_asrc`),
   the C banks at `row + row_off_c` (reads and writes, including the
-  transpose write). RoPE launches carry 0 — the sequencer forces every
-  row offset to 0 on RoPE uops (their `w1`/`w5` slots are the FREQ class
-  / `rope_dim` / `pos`), so an in-bank RoPE requires a row-0 tenant.
+  transpose write). Conv1D's dst is a C bank, so both A banks take the
+  src offset — the mirrored A bank serves the weight rows at
+  `tap + row_off_asrc` during the V_WL preamble (the non-mirrored bank's
+  read data is ignored). RoPE launches carry 0 — the sequencer forces
+  every row offset to 0 on RoPE uops (their `w1`/`w5` slots are the FREQ
+  class / `rope_dim` / `pos`), so an in-bank RoPE requires a row-0
+  tenant.
 
 **Wide multi-strip row reduction (doc §2.3 flags).** When `n > pe_cols` a row
 does not fit one C-bank row, so the pipe processes it per row (`m = 1` uops),
@@ -731,10 +782,16 @@ scheduler marks it stored and skips the `finalize` full-region C-store (a C
 bank row is only `pe_cols` words wide; a wider store would read zeros).
 
 **Tile-fit rules enforced by the compiler (doc §5.2):** the *elementwise*
-ops (`ScaleShift`, `SiLU`, `SwiGLU`, `Extend`) **strip-schedule** — the
-scheduler splits the region into `(m_s, n_s)` strips at bank (0,0) with
+ops (`ScaleShift`, `SiLU`, `SwiGLU`, `Extend`, `Add`, `Sub`, `Scale`)
+**strip-schedule** — the scheduler splits the region into `(m_s, n_s)`
+strips at bank (0,0) with
 `n_s = min(n, pe_cols, pe_rows for the A side)` and C-loads (or A-loads)
-each strip, so they fit **any** region width. The row-reduction ops
+each strip, so they fit **any** region width. `Conv1D` is **single-shot**
+when `n <= pe_cols && n <= pe_rows` (x resident at row 0 of the src C
+bank, weights at row 0 of the mirrored A bank) and **strip-schedules**
+otherwise (per `n_s`-wide strip: A-load the strip's K weight rows,
+C-load the x strip, run in place, C-store the strip; the m rows always
+fit one C sweep). The row-reduction ops
 (`RmsNorm`, `L2Norm`, `Softmax`) likewise fit **any** region width: `n <=
 pe_cols` runs the single-shot passes above, and `n > pe_cols` runs the wide
 multi-strip protocol — their only extra bounds are the 54-bit dividend
@@ -747,9 +804,11 @@ chunks the elementwise ops. `RoPE` is single-shot (no strips): the whole
 (m, d_h) region is one pass, so `n = d_h <= pe_rows` (the A row width) and
 `m <= a_depth`; a head sub-view never exceeds a bank row.
 
-**Cycle counts (DSE + sim agree):** `ScaleShift/SiLU/SwiGLU/Extend/Relu2/Add:
-ceil(n/lanes) * m`; `RoPE: ceil(n/lanes) * m` (one pass, the lane math is
-per-cycle); `RmsNorm`/`L2Norm: 2*ceil(n/lanes)*m + m*(54+32)` (two chunk
+**Cycle counts (DSE + sim agree):** `ScaleShift/SiLU/SwiGLU/Extend/Relu2/
+Add/Sub/Scale: ceil(n/lanes) * m`; `RoPE: ceil(n/lanes) * m` (one pass, the
+lane math is per-cycle); `Conv1D: ceil(n/lanes) * m + K` (the K weight-load
+preamble cycles, launch edge excluded as for the element-wise ops, + the m
+chunk passes); `RmsNorm`/`L2Norm: 2*ceil(n/lanes)*m + m*(54+32)` (two chunk
 passes + the 54-step division + the 32-step `isqrt`; a wide region uses
 `ceil(n/pe_cols)` strips per pass); `Softmax: 3*ceil(n/lanes)*m + m*33`
 (three chunk passes + the 33-step division; a wide region uses
@@ -1018,10 +1077,17 @@ with a regionless live dst is a hard error. Any C output's k may still
 tile. The 5-bit `shift` field (0..=31)
 matches the `shift_to_bits` clamp, so the quantization shift always fits.
 `vec_fit` checks the vec ops the same way: the elementwise ops
-(ScaleShift/SiLU/SwiGLU/Extend) **strip-schedule** and fit any region
-width (the strip is at most `pe_cols`/`pe_rows` wide, C-/A-loaded from the
-region). The row-reduction ops (RmsNorm, L2Norm, Softmax) **also** fit
-any region width: `n <= pe_cols` keeps the single-shot bank bounds (RmsNorm/
+(ScaleShift/SiLU/SwiGLU/Extend/Relu2/Add/Sub/Scale) **strip-schedule**
+and fit any region width (the strip is at most `pe_cols`/`pe_rows` wide,
+C-/A-loaded from the region). `Conv1D` fits `m <= c_depth` (the
+per-column delay state is pipe-local, so the m rows must fit one C sweep)
+and single-shots at `n <= min(pe_cols, pe_rows)` (the C read + the
+mirrored-A-bank weight rows, one A slice per column), n-strips for
+`n > pe_cols` (like the elementwise ops — the columns are independent),
+and rejects the one unexpressible case `pe_rows < n <= pe_cols` (the
+weights need one A slice per column and the bank-only C input cannot be
+strip-loaded). The row-reduction ops (RmsNorm, L2Norm, Softmax) **also**
+fit any region width: `n <= pe_cols` keeps the single-shot bank bounds (RmsNorm/
 L2Norm C-read fit; Softmax C-read + A-write fit), and `n > pe_cols` runs the
 wide multi-strip protocol (doc §4.3) — bounded only by the 54-bit dividend
 (RmsNorm: `n < 2^14`; L2Norm mirrors the bound) and non-degenerate bank
@@ -1114,7 +1180,30 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
   in2 into the dst bank, A-load in1 into the other bank, run the pipe,
   A-strip-store). If `in1`'s tenant sits in the `dst` bank it is
   re-loaded at the other bank's row 0 first (stage it, drop the dst-bank
-  copy).
+  copy). `Sub` is the Add mirror (same banks, same bounds,
+  `y = clamp8(in1 − in2)`). `Scale` is in place on C (like Relu2):
+  bank-wide when `n <= pe_cols`, strip C-load/in-place C-store otherwise;
+  the factor `u` rides the uop's `scale_u` slot.
+  `Conv1D` (in place on C, `K` taps 1..=4) pins the `K×n` Int8 weight
+  region (a W tensor) in the **A bank mirrored on the src C bank**
+  (C0 ↔ A0, C1 ↔ A1): the V_WL preamble reads the weight rows out of
+  that bank, so the tenant must sit at the mirrored bank's row 0
+  (single-shot) or at the strip's row 0 (strip path). It is
+  **single-shot** when `n <= pe_cols && n <= pe_rows` (x resident at row
+  0 of the src C bank — the m rows fit one C sweep; the weights preload
+  at row 0 of the mirrored A bank) and **strip-schedules** otherwise
+  (per `n_s`-wide strip: A-load the strip's K weight rows into the
+  mirrored A bank, C-load the x strip, run the pipe in place on the C
+  bank, C-store the strip — the output region may be the x region
+  itself, each strip's C write landing after the strip's last C read).
+  In place is legal for every `K`. The mirrored-bank rule is
+  two-sided: while the conv pipe runs, the core's `vec_mask_q` holds the
+  mirrored A bank (a concurrently launched A-store would otherwise
+  collide with the V_WL's weight reads through the `vec_a_rd > a_store`
+  raddr priority); while the weights' A-load is still running, the
+  sequencer's bank-conflict mask for the Conv1D uop includes that same
+  A bank (its `need` mask ORs in the mirrored A bit), so the conv cannot
+  launch before the weight load retires.
   `RoPE` is **single-shot** (doc §4.3): when the tensor's full region is a
   full tenant at bank **row 0** and column 0 (the RoPE uop forces its row
   offsets to 0 — its `w1`/`w5` slots carry the FREQ class / `rope_dim` /
@@ -1130,8 +1219,8 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
   choosing/evicting a bank (an eviction of a bank holding the sole
   unstaged full tenant of an operand not needed later would drop the
   data; a staged full tenant evicts store-free), and an in-bank op that
-  rewrites the *whole* dst row at region width (Add, SwiGLU) marks the
-  region dirty (`ext_written = false`) so the next eviction or the
+  rewrites the *whole* dst row at region width (Add, Sub, SwiGLU) marks
+  the region dirty (`ext_written = false`) so the next eviction or the
   finalize re-stores it.
 - *3D tile loop & zero-acc* — for each `(m-tile, n-tile)` the k-tiles run
   as `A-load, W-load, COMPUTE_TILE` triples accumulating in the C bank

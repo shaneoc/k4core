@@ -132,6 +132,9 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let vec_rowoff_a = b.input("vec_rowoff_a", 16)?;
     let vec_rowoff_asrc = b.input("vec_rowoff_asrc", 16)?;
     let vec_rowoff_c = b.input("vec_rowoff_c", 16)?;
+    // Scale factor u (unsigned 8-bit, value u/128; the uop's w5[23:16] slot;
+    // 0 for every op but Scale).
+    let vec_scale_u = b.input("vec_scale_u", 8)?;
     let dma_rowoff = b.input("dma_rowoff", 16)?;
     let dma_rdata = b.input("dma_rdata", bus)?;
 
@@ -288,7 +291,15 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     //         9 = Add (A->A: y8 = clamp8(in1 + in2), in1 from the src A
     //             bank via the vrowa2 latch, in2 from the dst A bank),
     //         10 = L2Norm (C->C in place: the RmsNorm structure with the
-    //             constant 2^40 COMPUTE dividend and ss floor 1, doc §2.2).
+    //             constant 2^40 COMPUTE dividend and ss floor 1, doc §2.2),
+    //         11 = Sub (A->A: y8 = clamp8(in1 - in2), the exact Add mirror —
+    //             in1 from the src A bank, in2 from the dst A bank),
+    //         12 = Scale (C->C in place: y8 = clamp8(ashr(x8 * u, 7)), u the
+    //             vec_scale_u factor in [0, 2), doc §2.2),
+    //         13 = Conv1D (C->C: depthwise causal over the m axis, K = shift
+    //             taps in 1..=4; the K x n weight rows preload into the A
+    //             bank mirrored on the src C bank during the V_WL preamble,
+    //             doc §2.2/§4.3).
     //
     // Row latches: v_rowc (cols x 32, C row), v_rowa (rows x 8, A row,
     // SwiGLU/RoPE/Add-dst), v_rowa2 (rows x 8, the OTHER A bank's row,
@@ -314,6 +325,14 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     //            the exp from the recomputed lane datapath, a pure function
     //            of the held mx / the freshly loaded strip / the shift).
     // Softmax no longer runs the dead isqrt after its division.
+    //
+    // Conv1D preamble: launch enters V_WL, which spends K (= the latched
+    // shift) cycles reading the K weight rows (A rows `v_ch` of the bank
+    // mirrored on the src C bank) into the v_wt latches; vrowc already holds
+    // x row 0 (captured at launch, like every C-src op) and the v_d delay
+    // rows start zero (the zero padding below row 0). V_CHUNK then runs the
+    // normal row/chunk sweep: lane j computes y = clamp8(Σ_t wv_t · xv_t)
+    // with xv_0 the current x row and xv_t (t >= 1) the t-th delay row.
     const V_IDLE: u32 = 0;
     const V_CHUNK: u32 = 1;
     const V_P1: u32 = 2;
@@ -323,6 +342,7 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     const V_P3: u32 = 6;
     const V_TL: u32 = 7;
     const V_TE: u32 = 8;
+    const V_WL: u32 = 9;
     const OP_SS: u32 = 0;
     const OP_SILU: u32 = 1;
     const OP_RMS: u32 = 2;
@@ -334,6 +354,9 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     const OP_ROPE: u32 = 8;
     const OP_ADD: u32 = 9;
     const OP_L2N: u32 = 10;
+    const OP_SUB: u32 = 11;
+    const OP_SCALE: u32 = 12;
+    const OP_CONV: u32 = 13;
 
     let log2l = u64::from(fp::floor_log2(u64::from(lanes)));
     let ab_rows = addr_bits(rows);
@@ -347,12 +370,15 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     // Shape/control latches (launch edge only)
     let h_vop = b.reg_new("v_op", Word::from_u64(0, 4), Some(vec_launch))?;
     let h_vsh = b.reg_new("v_shift", Word::from_u64(0, 5), Some(vec_launch))?;
+    // Scale factor u (0 for every op but Scale; conv's shift carries K).
+    let h_vsu = b.reg_new("v_su", Word::from_u64(0, 8), Some(vec_launch))?;
     let h_vm = b.reg_new("v_m", Word::from_u64(0, 16), Some(vec_launch))?;
     let h_vn = b.reg_new("v_n", Word::from_u64(0, 16), Some(vec_launch))?;
     let h_vdst = b.reg_new("v_dst", Word::from_u64(0, 3), Some(vec_launch))?;
     let h_vsrc = b.reg_new("v_src", Word::from_u64(0, 3), Some(vec_launch))?;
     b.reg_finish(h_vop, &vec_op)?;
     b.reg_finish(h_vsh, &vec_shift)?;
+    b.reg_finish(h_vsu, &vec_scale_u)?;
     b.reg_finish(h_vm, &vec_m)?;
     b.reg_finish(h_vn, &vec_n)?;
     b.reg_finish(h_vdst, &vec_dst)?;
@@ -377,6 +403,7 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     b.reg_finish(h_vroc, &vec_rowoff_c)?;
     let v_op = h_vop.out();
     let v_sh = h_vsh.out();
+    let v_su = h_vsu.out();
     let v_m = h_vm.out();
     let v_n = h_vn.out();
     let v_dst = h_vdst.out();
@@ -429,10 +456,41 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
         let t258 = b.reg_new(&format!("v_or{s}"), Word::from_u64(0, 32), None)?;
         h_vout.push(t258);
     }
+    // Conv1D state (doc §4.3): the K weight rows (v_wt[j][s] = tap j, A
+    // slice s; captured from the mirrored A bank's comb read during the
+    // V_WL preamble) and the K-1 = 3 delay rows (v_dj[s] = the j-th most
+    // recent x row as C words; zero at launch = the zero padding below
+    // row 0, shifted on every row advance).
+    let mut h_vwt: Vec<Vec<RegHandle>> = Vec::with_capacity(4);
+    for j in 0..4u32 {
+        let mut tap = Vec::with_capacity(rows as usize);
+        for s in 0..rows {
+            let h = b.reg_new(&format!("v_wt{j}_{s}"), Word::from_u64(0, 8), None)?;
+            tap.push(h);
+        }
+        h_vwt.push(tap);
+    }
+    let mut h_vd: Vec<Vec<RegHandle>> = Vec::with_capacity(3);
+    for j in 0..3u32 {
+        let mut drow = Vec::with_capacity(cols as usize);
+        for s in 0..cols {
+            let h = b.reg_new(&format!("v_dlr{j}_{s}"), Word::from_u64(0, 32), None)?;
+            drow.push(h);
+        }
+        h_vd.push(drow);
+    }
     let vrowc_words: Vec<Src> = h_vrowc.iter().map(|h| h.out()).collect();
     let vrowa_bytes: Vec<Src> = h_vrowa.iter().map(|h| h.out()).collect();
     let vrowa2_bytes: Vec<Src> = h_vrowa2.iter().map(|h| h.out()).collect();
     let vout_words: Vec<Src> = h_vout.iter().map(|h| h.out()).collect();
+    let vwt_bytes: Vec<Vec<Src>> = h_vwt
+        .iter()
+        .map(|tap| tap.iter().map(|h| h.out()).collect())
+        .collect();
+    let vd_words: Vec<Vec<Src>> = h_vd
+        .iter()
+        .map(|drow| drow.iter().map(|h| h.out()).collect())
+        .collect();
 
     // Shared divider + isqrt (register state; steps below). 54-bit
     // dividend/divisor: the RmsNorm dividend n*2^40 (n < 2^14), the L2Norm
@@ -467,6 +525,7 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let st_p3 = onehot(&mut b, "vst", &vstate0, V_P3)?;
     let st_tl = onehot(&mut b, "vst", &vstate0, V_TL)?;
     let st_te = onehot(&mut b, "vst", &vstate0, V_TE)?;
+    let st_wl = onehot(&mut b, "vst", &vstate0, V_WL)?;
 
     let op_now = b.mux("v_op_now", &vec_launch, &vec_op, &v_op)?;
     let op_ss_now = onehot(&mut b, "vopsn", &op_now, OP_SS)?;
@@ -491,9 +550,15 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let op_relu2_now = onehot(&mut b, "vor2n", &op_now, OP_RELU2)?;
     let op_rope_now = onehot(&mut b, "vorpn", &op_now, OP_ROPE)?;
     let op_add_now = onehot(&mut b, "voaddn", &op_now, OP_ADD)?;
+    let op_sub_now = onehot(&mut b, "vosubn", &op_now, OP_SUB)?;
+    let op_scale_now = onehot(&mut b, "voscn", &op_now, OP_SCALE)?;
+    let op_conv_now = onehot(&mut b, "vocvn", &op_now, OP_CONV)?;
     let op_relu2_q = onehot(&mut b, "vor2q", &v_op, OP_RELU2)?;
     let op_rope_q = onehot(&mut b, "vorpq", &v_op, OP_ROPE)?;
     let op_add_q = onehot(&mut b, "voaddq", &v_op, OP_ADD)?;
+    let op_sub_q = onehot(&mut b, "vosubq", &v_op, OP_SUB)?;
+    let op_scale_q = onehot(&mut b, "voscq", &v_op, OP_SCALE)?;
+    let op_conv_q = onehot(&mut b, "vocvq", &v_op, OP_CONV)?;
 
     // Wide-strip mode flags (one-hot; 0 = legacy single-shot). `*_now` use
     // the input at the launch edge, the latched value otherwise (the
@@ -526,8 +591,11 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let v_cbb = slc(&mut b, "v_cbb", &dst_now, 0, 1)?;
     let v_cbb_src = slc(&mut b, "v_cbb_s", &src_now, 0, 1)?;
     // A-row read bank: SwiGLU reads the *destination* A bank (its up operand
-    // shares the output bank); Extend reads the *source* A bank.
-    let a_rd_cbb = b.mux("v_ardcbb", &op_ext_now, &v_cbb_src, &v_cbb)?;
+    // shares the output bank); Extend reads the *source* A bank; Conv1D
+    // reads the A bank *mirrored on the src C bank* (the weight rows; C0 to
+    // A0, C1 to A1) during the V_WL preamble.
+    let a_rd_sel_src = b.or_("v_ardsrc", &op_ext_now, &op_conv_now)?;
+    let a_rd_cbb = b.mux("v_ardcbb", &a_rd_sel_src, &v_cbb_src, &v_cbb)?;
     // A-bank bit of the vec dst (A0 -> 0, A1 -> 1, the `v_cbb` bit — the
     // same bit the A write uses): per-bank row offsets (tenant co-location)
     // — the dst A bank addresses at `v_roa`, the other (the src tenant for
@@ -549,13 +617,16 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let rowp1 = b.add_u("v_rowp1", &v_row, &one16)?;
 
     // Final chunk state per op -> row advance (SiLU/Extend complete in CHUNK,
-    // like ScaleShift/SwiGLU)
+    // like ScaleShift/SwiGLU; Sub/Scale/Conv1D join that family).
     let t267 = b.or_("v_fin_a1b", &op_swi_q, &op_silu_q)?;
     let t267c = b.or_("v_fin_a1c", &t267, &op_ext_q)?;
     let t267d = b.or_("v_fin_a1d", &op_relu2_q, &op_rope_q)?;
     let t267e = b.or_("v_fin_a1e", &t267c, &op_add_q)?;
     let t267f = b.or_("v_fin_a1f", &t267d, &t267e)?;
-    let t248 = b.or_("v_fin_a1", &op_ss_q, &t267f)?;
+    let t267g = b.or_("v_fin_a1g", &t267f, &op_sub_q)?;
+    let t267h = b.or_("v_fin_a1h", &t267g, &op_scale_q)?;
+    let t267i = b.or_("v_fin_a1i", &t267h, &op_conv_q)?;
+    let t248 = b.or_("v_fin_a1", &op_ss_q, &t267i)?;
     let fin_a = b.and_("v_fin_a", &st_chunk, &t248)?;
     let fin_rms = b.and_("v_fin_rms", &st_p2, &op_rmsl_q)?;
     let fin_smx = b.and_("v_fin_smx", &st_p3, &op_smx_q)?;
@@ -574,6 +645,16 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let t241 = b.add_u("v_chinc", &v_ch, &one16)?;
     let t242 = b.mux("v_ch_n2", &ch_last, &z16c, &t241)?;
     let v_ch_n = b.mux("v_ch_n", &ch_states, &t242, &v_ch)?;
+    // V_WL (Conv1D preamble): v_ch counts the weight-tap index 0..K-1 while
+    // the K weight rows are captured; at K-1 (= v_sh - 1, K is the latched
+    // shift) the preamble ends and v_ch restarts at 0 for the column chunks.
+    let c1_5 = b.const_("v_c1_5", Word::from_u64(1, 5))?;
+    let v_shm1 = b.sub_u("v_shm1", &v_sh, &c1_5)?;
+    let v_shm1_16 = b.zero_ext("v_shm1e", &v_shm1, 16)?;
+    let t_wlcm = b.eq("v_wlcm", &v_ch, &v_shm1_16)?;
+    let wl_last = b.and_("v_wllast", &st_wl, &t_wlcm)?;
+    let t241b = b.mux("v_ch_wl", &wl_last, &z16c, &t241)?;
+    let v_ch_n3 = b.mux("v_ch_n3", &st_wl, &t241b, &v_ch_n)?;
     let t239 = b.add_u("v_teinc", &v_te, &one16)?;
     let t240 = b.mux("v_te_n2", &te_last, &z16c, &t239)?;
     let v_te_n = b.mux("v_te_n", &st_te, &t240, &v_te)?;
@@ -712,6 +793,8 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let isq_done = b.eq("v_isqdone", &t206, &c32_6)?;
 
     // ---- lane datapath (per-lane, chunk-parallel) ----
+    // Conv1D tap gate width: K (= v_sh) is in 1..=4, so 3 bits suffice.
+    let v_sh3 = slc(&mut b, "v_sh3", &v_sh, 0, 3)?;
     let silu_data: Vec<u64> = fp::silu_lut().iter().map(|v| u64::from(*v)).collect();
     let exp_data: Vec<u64> = fp::exp_lut().iter().map(|v| u64::from(*v)).collect();
     // RoPE LUTs (doc §2.2): the 512 x 34-bit FREQ ROM (class e =
@@ -733,6 +816,7 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let c64_18 = b.const_("v_c64_18", Word::from_u64(64, 18))?;
     let c7_18 = b.const_("v_c7_18", Word::from_u64(7, 18))?;
     let one32 = b.const_("v_one32", Word::from_u64(1, 32))?;
+    let c7_32 = b.const_("v_c7_32", Word::from_u64(7, 32))?;
     let c8192_32 = b.const_("v_c8192", Word::from_u64(8192, 32))?;
     let c1_8 = b.const_("v_c1_8", Word::from_u64(1, 8))?;
     let c6_8 = b.const_("v_c6_8", Word::from_u64(6, 8))?;
@@ -754,6 +838,9 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let mut y_ext = Vec::with_capacity(lanes as usize);
     let mut y_relu2 = Vec::with_capacity(lanes as usize);
     let mut y_add = Vec::with_capacity(lanes as usize);
+    let mut y_sub = Vec::with_capacity(lanes as usize);
+    let mut y_scale = Vec::with_capacity(lanes as usize);
+    let mut y_conv = Vec::with_capacity(lanes as usize);
     let mut y_rope = Vec::with_capacity(lanes as usize);
     let mut sq_l = Vec::with_capacity(lanes as usize);
     let mut xm_l = Vec::with_capacity(lanes as usize);
@@ -826,6 +913,11 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
         let ad_sum = b.add(&format!("v_ads{l}"), &ad_a, &ad_b)?;
         y_add.push(clamp_signed(&mut b, &format!("v_adc{l}"), &ad_sum, 8)?);
 
+        // Sub (A in1 - A in2 -> dst A): y8 = clamp8(in1 - in2), the exact
+        // Add mirror (in1 = the src A bank byte, in2 = the dst A bank byte).
+        let ad_diff = b.sub(&format!("v_adsb{l}"), &ad_a, &ad_b)?;
+        y_sub.push(clamp_signed(&mut b, &format!("v_adsc{l}"), &ad_diff, 8)?);
+
         // RoPE (A in place): rotate byte pair (j, partner) by the angle of
         // intra-head pair j/2; pass through (keep xj) for j >= rope_dim.
         // Lane form (doc §2.2): even y = xj*c - partner*s, odd y = xj*c +
@@ -892,6 +984,52 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
         let xq = b.sign_ext(&format!("v_xq{l}"), &x8, 32)?;
         let t200 = b.mul(&format!("v_sq{l}"), &xq, &xq)?;
         sq_l.push(t200);
+
+        // Scale (C in place): y8 = clamp8(ashr(x8 · u, 7)) — the arithmetic
+        // (toward -inf) shift, u = the latched scale factor (value u/128 in
+        // [0, 2); fp::scale8).
+        let su32 = b.zero_ext(&format!("v_suz{l}"), &v_su, 32)?;
+        let sclp = b.mul(&format!("v_sclp{l}"), &xq, &su32)?;
+        let sclsh = b.ashr(&format!("v_sclsh{l}"), &sclp, &c7_32)?;
+        y_scale.push(clamp_signed(&mut b, &format!("v_sclc{l}"), &sclsh, 8)?);
+
+        // Conv1D (C x -> C y; the K weight rows live in the A bank mirrored
+        // on the src C bank, captured into v_wt by the V_WL preamble):
+        // y8 = clamp8(Σ_t wv_t · xv_t), t = 0..3 — xv_0 the current x row,
+        // xv_t (t >= 1) the t-th delay row (zero at launch = the zero
+        // padding below row 0), wv_t the t-th weight tap. Masked lanes
+        // (col >= n) and stale taps (t >= K) are zeroed, mirroring
+        // fp::conv1d's padding and K bound.
+        let mut cv_sum = z32;
+        for t in 0..4u32 {
+            let wt = sel_mux(
+                &mut b,
+                &format!("v_cwt{l}_{t}"),
+                &vwt_bytes[t as usize],
+                &js_a,
+            )?;
+            let wt32 = b.sign_ext(&format!("v_cwt32{l}_{t}"), &wt, 32)?;
+            let xv = if t == 0 {
+                xq
+            } else {
+                let dv = sel_mux(
+                    &mut b,
+                    &format!("v_cdvv{l}_{t}"),
+                    &vd_words[(t - 1) as usize],
+                    &js_c,
+                )?;
+                let dj = slc(&mut b, &format!("v_cdj{l}_{t}"), &dv, 0, 8)?;
+                b.sign_ext(&format!("v_cdj32{l}_{t}"), &dj, 32)?
+            };
+            let ct = b.const_(&format!("v_ctk{l}_{t}"), Word::from_u64(u64::from(t), 3))?;
+            let t_tkc = b.lt_u(&format!("v_ctkc{l}_{t}"), &ct, &v_sh3)?;
+            let tap_on = b.and_(&format!("v_cto{l}_{t}"), &in_n, &t_tkc)?;
+            let wv = b.mux(&format!("v_cwv{l}_{t}"), &tap_on, &wt32, &z32)?;
+            let xvg = b.mux(&format!("v_cxv{l}_{t}"), &tap_on, &xv, &z32)?;
+            let term = b.mul(&format!("v_cterm{l}_{t}"), &wv, &xvg)?;
+            cv_sum = b.add(&format!("v_csv{l}_{t}"), &cv_sum, &term)?;
+        }
+        y_conv.push(clamp_signed(&mut b, &format!("v_cyc{l}"), &cv_sum, 8)?);
 
         // RmsNorm/L2Norm P2: y8 = clamp8(ashr(x8 * r, 20))
         let rmp = b.mul(&format!("v_rmp{l}"), &xq, &isres32)?;
@@ -973,6 +1111,7 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let c_p3 = b.const_("v_cp3", Word::from_u64(u64::from(V_P3), 4))?;
     let c_tl = b.const_("v_ct", Word::from_u64(u64::from(V_TL), 4))?;
     let c_te = b.const_("v_cte", Word::from_u64(u64::from(V_TE), 4))?;
+    let c_wl = b.const_("v_cwl", Word::from_u64(u64::from(V_WL), 4))?;
 
     // Launch state: elementwise-ish ops (incl. SiLU and Extend) into CHUNK,
     // Transpose into TL, legacy RmsNorm/L2Norm/Softmax into P1; the wide-mode
@@ -984,7 +1123,10 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let t269a = b.or_("v_toc3", &op_relu2_now, &op_rope_now)?;
     let t269b = b.or_("v_toc4", &t269a, &op_add_now)?;
     let t269c = b.or_("v_toc5", &t269, &op_silu_now)?;
-    let to_chunk = b.or_("v_toc", &t269c, &t269b)?;
+    // Sub and Scale are element-wise (CHUNK-complete), like Add/SiLU.
+    let t269d = b.or_("v_toc6", &op_sub_now, &op_scale_now)?;
+    let t269e = b.or_("v_toc7", &t269b, &t269d)?;
+    let to_chunk = b.or_("v_toc", &t269c, &t269e)?;
     let t184 = b.mux("v_nx1c", &to_chunk, &c_chunk, &c_p1)?;
     let t185 = b.mux("v_nx1b", &op_tr_now, &c_tl, &t184)?;
     let apply_entry = b.mux("v_nx1d", &op_rmsl_now, &c_p2, &c_p3)?;
@@ -993,7 +1135,10 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let e3 = b.mux("v_nx1g", &m_accse_now, &c_p2, &e2)?;
     let e4 = b.mux("v_nx1h", &m_acc_now, &c_p1, &e3)?;
     let entry = b.mux("v_nx1i", &m_comp_now, &c_div, &e4)?;
-    let nxt_idle = b.mux("v_nx1", &vec_launch, &entry, &c_idle)?;
+    // Conv1D launches into the V_WL weight-load preamble (K cycles), not
+    // directly into CHUNK.
+    let entry_c = b.mux("v_nx1j", &op_conv_now, &c_wl, &entry)?;
+    let nxt_idle = b.mux("v_nx1", &vec_launch, &entry_c, &c_idle)?;
     let t183 = b.mux("v_nx2b", &row_last, &c_idle, &c_chunk)?;
     let nxt_chunk = b.mux("v_nx2", &ch_last, &t183, &c_chunk)?;
     // P1: legacy continues into DIV (Rms/L2) / P2 (Smax) at the final chunk;
@@ -1023,13 +1168,17 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let nxt_p3 = b.mux("v_nx9", &ch_last, &t179, &c_p3)?;
     let t178 = b.mux("v_nx10b", &row_last, &c_idle, &c_tl)?;
     let nxt_te = b.mux("v_nx10", &te_last, &t178, &c_te)?;
+    // V_WL: the Conv1D preamble steps the tap counter every cycle and
+    // enters V_CHUNK after the K-th (final) weight row.
+    let nxt_wl = b.mux("v_nxwl", &wl_last, &c_chunk, &c_wl)?;
     let t171 = b.mux("v_nx18", &st_chunk, &nxt_chunk, &nxt_idle)?;
     let t172 = b.mux("v_nx17", &st_p1, &nxt_p1, &t171)?;
     let t173 = b.mux("v_nx16", &st_p2, &nxt_p2, &t172)?;
     let t174 = b.mux("v_nx15", &st_div, &nxt_div, &t173)?;
     let t175 = b.mux("v_nx14", &st_isq, &nxt_isq, &t174)?;
     let t176 = b.mux("v_nx13", &st_p3, &nxt_p3, &t175)?;
-    let t177 = b.mux("v_nx12", &st_tl, &c_te, &t176)?;
+    let t176b = b.mux("v_nx12b", &st_wl, &nxt_wl, &t176)?;
+    let t177 = b.mux("v_nx12", &st_tl, &c_te, &t176b)?;
     let v_state_n = b.mux("v_nx11", &st_te, &nxt_te, &t177)?;
     b.reg_finish(h_vstate, &v_state_n)?;
     // Shape counters restart at 0 on every launch. v_row is not
@@ -1038,7 +1187,7 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     // latches already read row 0 at launch (vec_craddr/vec_araddr mux),
     // so this only fixes the counter.
     let v_row_n2 = b.mux("v_row_nl", &vec_launch, &z16c, &v_row_n)?;
-    let v_ch_n2 = b.mux("v_ch_nl", &vec_launch, &z16c, &v_ch_n)?;
+    let v_ch_n2 = b.mux("v_ch_nl", &vec_launch, &z16c, &v_ch_n3)?;
     let v_te_n2 = b.mux("v_te_nl", &vec_launch, &z16c, &v_te_n)?;
     b.reg_finish(h_vrow, &v_row_n2)?;
     b.reg_finish(h_vch, &v_ch_n2)?;
@@ -1060,6 +1209,8 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let op_ext_in = onehot(&mut b, "v_exin", &vec_op, OP_EXT)?;
     let op_rope_in = onehot(&mut b, "v_rpoin", &vec_op, OP_ROPE)?;
     let op_add_in = onehot(&mut b, "v_addin", &vec_op, OP_ADD)?;
+    let op_sub_in = onehot(&mut b, "v_subin", &vec_op, OP_SUB)?;
+    let op_conv_in = onehot(&mut b, "v_cvin", &vec_op, OP_CONV)?;
     let t165 = b.and_("v_aread3", &row_bump, &op_swi_q)?;
     let t166 = b.and_("v_aread2", &vec_launch, &op_swi_in)?;
     let t167 = b.and_("v_aread1", &t166, &dst_is_a)?;
@@ -1072,27 +1223,43 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     // read).
     let t165r = b.and_("v_aread8", &row_bump, &op_rope_q)?;
     let t165a = b.and_("v_aread9", &row_bump, &op_add_q)?;
+    let t165s = b.and_("v_aread23", &row_bump, &op_sub_q)?;
     let t166r = b.and_("v_aread10", &vec_launch, &op_rope_in)?;
     let t166a = b.and_("v_aread11", &vec_launch, &op_add_in)?;
+    let t166s = b.and_("v_aread24", &vec_launch, &op_sub_in)?;
     let t167r = b.and_("v_aread12", &t166r, &dst_is_a)?;
     let t167a = b.and_("v_aread13", &t166a, &dst_is_a)?;
+    let t167s = b.and_("v_aread25", &t166s, &dst_is_a)?;
+    // Conv1D's V_WL preamble: the A read stays enabled for the K weight
+    // rows (launch reads tap 0, then every V_WL cycle).
+    let t165c = b.and_("v_aread19", &st_wl, &op_conv_q)?;
+    let t166c = b.and_("v_aread20", &vec_launch, &op_conv_in)?;
+    let t167c = b.or_("v_aread21", &t166c, &t165c)?;
     let t168c = b.or_("v_aread14", &t165, &t165r)?;
     let t168d = b.or_("v_aread15", &t168c, &t165a)?;
-    let t168e = b.or_("v_aread16", &t168d, &t167b)?;
+    let t168db = b.or_("v_aread26", &t168d, &t165s)?;
+    let t168e = b.or_("v_aread16", &t168db, &t167b)?;
+    let t168f = b.or_("v_aread22", &t168e, &t167c)?;
     let t169r = b.or_("v_aread17", &t167, &t167r)?;
     let t169a = b.or_("v_aread18", &t169r, &t167a)?;
-    let vec_a_rd = b.or_("v_aread", &t169a, &t168e)?;
+    let t169ab = b.or_("v_aread27", &t169a, &t167s)?;
+    let vec_a_rd = b.or_("v_aread", &t169ab, &t168f)?;
     // A row offset (tenant co-location): the 0-based A row (`t164`) plus a
     // per-bank base — each A bank's read address and the A write address get
     // the bank's tenant offset in the bank loop below.
     let t164 = b.mux("v_araddr16", &vec_launch, &z16c, &rowp1)?;
+    // Conv1D's weight rows address the tap index `v_ch` (0..K-1), not the
+    // row counter (t164 is 0 at launch; it would drift to rowp1 in the
+    // later V_WL cycles).
+    let t_var0 = b.mux("v_var0", &op_conv_q, &v_ch, &t164)?;
     let vawrow16 = b.add_u("v_awrow16", &v_row, &vroa_q)?;
     let t159 = b.and_("v_aw3", &ch_last, &dst_is_a)?;
     let t160 = b.and_("v_aw2", &st_p3, &op_smx_q)?;
     let t161 = b.or_("v_aw1c", &op_ss_q, &op_swi_q)?;
-    // RoPE and Add write their A dst at the final chunk, like SS/SwiGLU.
+    // RoPE, Add and Sub write their A dst at the final chunk, like SS/SwiGLU.
     let t161r = b.or_("v_aw1c2", &op_rope_q, &op_add_q)?;
-    let t161x = b.or_("v_aw1c3", &t161, &t161r)?;
+    let t161s = b.or_("v_aw1c4", &t161r, &op_sub_q)?;
+    let t161x = b.or_("v_aw1c3", &t161, &t161s)?;
     let t162 = b.and_("v_aw1b", &st_chunk, &t161x)?;
     let t163 = b.or_("v_aw1", &t162, &t160)?;
     let v_awrite = b.and_("v_awrite", &t163, &t159)?;
@@ -1101,11 +1268,16 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let t157 = b.and_("v_cw1b", &st_chunk, &op_silu_q)?;
     let t157b = b.and_("v_cw1c", &st_chunk, &op_ext_q)?;
     // Relu2 writes its C dst in place at the final chunk, like SiLU/Extend.
+    // Scale (in place) and Conv1D (out C bank) do the same.
     let t157r = b.and_("v_cw1e", &st_chunk, &op_relu2_q)?;
+    let t157s = b.and_("v_cw1g", &st_chunk, &op_scale_q)?;
+    let t157c = b.and_("v_cw1h", &st_chunk, &op_conv_q)?;
     let t158 = b.or_("v_cw1", &t157, &t156)?;
     let t158b = b.or_("v_cw1d", &t158, &t157b)?;
     let t158r = b.or_("v_cw1f", &t158b, &t157r)?;
-    let v_cwrite = b.and_("v_cwrite", &t158r, &t155)?;
+    let t158s = b.or_("v_cw1i", &t158r, &t157s)?;
+    let t158c = b.or_("v_cw1j", &t158s, &t157c)?;
+    let v_cwrite = b.and_("v_cwrite", &t158c, &t155)?;
     let te_we = b.and_("v_tewe", &st_te, &dst_is_c)?;
 
     // Output row (v_out) next state + the transposed write data
@@ -1127,7 +1299,11 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
         let y1_s = b.mux(&format!("v_o1{s}"), &op_ext_q, &y_ext[lane_s], &t_y1w)?;
         let y1_r = b.mux(&format!("v_o1r{s}"), &op_relu2_q, &y_relu2[lane_s], &y1_s)?;
         let y1_ad = b.mux(&format!("v_o1ad{s}"), &op_add_q, &y_add[lane_s], &y1_r)?;
-        let y1_rp = b.mux(&format!("v_o1rp{s}"), &op_rope_q, &y_rope[lane_s], &y1_ad)?;
+        let y1_sb = b.mux(&format!("v_o1sb{s}"), &op_sub_q, &y_sub[lane_s], &y1_ad)?;
+        let y1_rp = b.mux(&format!("v_o1rp{s}"), &op_rope_q, &y_rope[lane_s], &y1_sb)?;
+        // Scale and Conv1D complete in CHUNK, like Relu2/Add/RoPE.
+        let y1_sc = b.mux(&format!("v_o1sc{s}"), &op_scale_q, &y_scale[lane_s], &y1_rp)?;
+        let y1_cv = b.mux(&format!("v_o1cv{s}"), &op_conv_q, &y_conv[lane_s], &y1_sc)?;
         let y2_s = b.mux(
             &format!("v_o2{s}"),
             &op_rmsl_q,
@@ -1137,7 +1313,7 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
         let t153 = b.mux(
             &format!("v_o1s{s}"),
             &sel_s,
-            &y1_rp,
+            &y1_cv,
             &vout_words[s as usize],
         )?;
         let n1 = b.mux(
@@ -1189,22 +1365,46 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     // pipe (e.g. an A-store into the SwiGLU's A bank would launch mid-write,
     // and the A SRAM raddr priority `vec_a_rd > a_store` would then feed the
     // store the pipe's prefetch rows).
+    // Conv1D touches a third bank: the A bank mirrored on the src C bank
+    // (C0 -> A0, C1 -> A1) holds the K weight rows (V_WL reads it; the
+    // `vec_a_rd > a_store` raddr priority would otherwise feed a
+    // concurrently launched A-store the pipe's weight rows).
+    let src_bit = slc(&mut b, "v_mk_sb", &src_now, 0, 1)?;
+    let t_sbk0 = onehot(&mut b, "v_mksb0", &src_bit, 0)?;
+    let t_sbk1 = onehot(&mut b, "v_mksb1", &src_bit, 1)?;
+    let cv_a0 = b.and_("v_mkcva0", &op_conv_q, &t_sbk0)?;
+    let cv_a1 = b.and_("v_mkcva1", &op_conv_q, &t_sbk1)?;
     let mut mask_bits: Vec<Src> = Vec::with_capacity(6);
     for i in 0..6u32 {
         let md = onehot(&mut b, &format!("v_mkd{i}"), &dst_now, i)?;
         let ms = onehot(&mut b, &format!("v_mks{i}"), &src_now, i)?;
         let t149 = b.or_(&format!("v_mk{i}"), &md, &ms)?;
-        mask_bits.push(t149);
+        let t149c = match i {
+            2 => b.or_(&format!("v_mkc{i}"), &t149, &cv_a0)?,
+            3 => b.or_(&format!("v_mkc{i}"), &t149, &cv_a1)?,
+            _ => t149,
+        };
+        mask_bits.push(t149c);
     }
     let mask_c = concat(&mut b, "v_mk_all", &mask_bits, 1)?;
     // Launch-load value: the input fields (dst_now/src_now are the inputs
     // during the launch cycle, latched copies from the next).
+    let src_bit_in = slc(&mut b, "v_mk_sbi", &vec_src, 0, 1)?;
+    let t_sbk0i = onehot(&mut b, "v_mksbi0", &src_bit_in, 0)?;
+    let t_sbk1i = onehot(&mut b, "v_mksbi1", &src_bit_in, 1)?;
+    let cv_a0_in = b.and_("v_mkcvai0", &op_conv_now, &t_sbk0i)?;
+    let cv_a1_in = b.and_("v_mkcvai1", &op_conv_now, &t_sbk1i)?;
     let mut mask_in_bits: Vec<Src> = Vec::with_capacity(6);
     for i in 0..6u32 {
         let md = onehot(&mut b, &format!("v_mkdi{i}"), &vec_dst, i)?;
         let ms = onehot(&mut b, &format!("v_mkis{i}"), &vec_src, i)?;
         let t148 = b.or_(&format!("v_mki{i}"), &md, &ms)?;
-        mask_in_bits.push(t148);
+        let t148c = match i {
+            2 => b.or_(&format!("v_mkci{i}"), &t148, &cv_a0_in)?,
+            3 => b.or_(&format!("v_mkci{i}"), &t148, &cv_a1_in)?,
+            _ => t148,
+        };
+        mask_in_bits.push(t148c);
     }
     let mask_in_c = concat(&mut b, "v_mk_all_in", &mask_in_bits, 1)?;
     let vm_hold = b.mux("v_mkh", &vec_busy_c, &mask_c, &mask0_6)?;
@@ -1725,8 +1925,11 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
         // non-src bank's read data is ignored).
         let t_vda = onehot(&mut b, &format!("vardst{bb}"), &dst_abit, bb)?;
         let t_vdsg = b.and_(&format!("vardstg{bb}"), &dst_is_a, &t_vda)?;
+        // Conv1D: dst is a C bank, so both A banks take the src offset — the
+        // weight tenant's row base in the mirrored bank (the non-mirrored
+        // bank's read data is ignored).
         let t_vro = b.mux(&format!("varoff{bb}"), &t_vdsg, &vroa_q, &vroas_q)?;
-        let t_var = b.add_u(&format!("varaddr{bb}"), &t164, &t_vro)?;
+        let t_var = b.add_u(&format!("varaddr{bb}"), &t_var0, &t_vro)?;
         let varr_w = addr_w(&mut b, &format!("varrw{bb}"), &t_var, ab_a)?;
         for k in 0..rows {
             let t66 = onehot(&mut b, &format!("awc{bb}_{k}"), &dcol0, k)?;
@@ -2200,6 +2403,8 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     }
     // ---- vec row latches (finish: the banks' comb reads feed the next
     //      state; zero-latency rdata_comb, captured on the same edge) ----
+    // Conv1D: weight/delay latches clear on a Conv1D launch edge.
+    let launch_cv = b.and_("v_lcv", &vec_launch, &op_conv_now)?;
     for s in 0..cols {
         let csel = b.mux(
             &format!("v_rcsel{s}"),
@@ -2248,6 +2453,45 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
             &h_vrowa2[s as usize].out(),
         )?;
         b.reg_finish(h_vrowa2[s as usize], &t7b)?;
+        // Conv1D weight capture: during V_WL the A read is weight row `v_ch`
+        // of the mirrored bank (asel); latch it on the matching tap, hold
+        // otherwise, clear at launch (stale bank bytes must not leak into a
+        // K < 4 op).
+        for j in 0..4u32 {
+            let cj = b.const_(&format!("v_wtcj{j}_{s}"), Word::from_u64(u64::from(j), 16))?;
+            let t_wts = b.and_(&format!("v_wtswl{j}_{s}"), &st_wl, &op_conv_q)?;
+            let t_wte = b.eq(&format!("v_wteq{j}_{s}"), &v_ch, &cj)?;
+            let cap = b.and_(&format!("v_wtcap{j}_{s}"), &t_wts, &t_wte)?;
+            let t_w = b.mux(
+                &format!("v_wtnxt{j}_{s}"),
+                &cap,
+                &asel,
+                &h_vwt[j as usize][s as usize].out(),
+            )?;
+            let t_wc = b.mux(&format!("v_wtz{j}_{s}"), &launch_cv, &z8, &t_w)?;
+            b.reg_finish(h_vwt[j as usize][s as usize], &t_wc)?;
+        }
+    }
+    // Conv1D delay rows: shift on every row advance (d1 <- the x row that
+    // just finished, i.e. the pre-edge vrowc; d2 <- d1; d3 <- d2) and clear
+    // at launch (the zero padding below row 0).
+    let row_bump_cv = b.and_("v_rbcv", &row_bump, &op_conv_q)?;
+    for j in 0..3u32 {
+        for s in 0..cols {
+            let dprev = if j == 0 {
+                vrowc_words[s as usize]
+            } else {
+                h_vd[(j - 1) as usize][s as usize].out()
+            };
+            let t_d = b.mux(
+                &format!("v_dlrs{j}_{s}"),
+                &row_bump_cv,
+                &dprev,
+                &h_vd[j as usize][s as usize].out(),
+            )?;
+            let t_dc = b.mux(&format!("v_dlz{j}_{s}"), &launch_cv, &z32, &t_d)?;
+            b.reg_finish(h_vd[j as usize][s as usize], &t_dc)?;
+        }
     }
     // ---- C-store request data (chunk of the store bank's comb row) ----
     let mut row0_words = Vec::with_capacity(cols as usize);
@@ -3682,6 +3926,223 @@ mod tests {
                     b[j as usize],
                     r2_val(i + 3, j + 1),
                     "add A1 intact [{i}][{j}]"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn core_vec_sub() {
+        let cfg = test_cfg();
+        let bus = cfg.dma_bus_bits;
+        let mut ctx = Context::new();
+        build_core(&mut ctx, &cfg).expect("build");
+        ctx.check().expect("check");
+        let mut sim = CycleSim::new(&ctx, CORE).expect("sim");
+        let mut ext = Ext::new(384);
+        v_reset(&mut sim, &mut ext, bus);
+        // A0 (in2, dst) and A1 (in1, src) with the Add test patterns.
+        for i in 0..8u32 {
+            let a: [i8; 8] = (0..8)
+                .map(|j| r2_val(i, j))
+                .collect::<Vec<_>>()
+                .try_into()
+                .expect("row");
+            let b: [i8; 8] = (0..8)
+                .map(|j| r2_val(i + 3, j + 1))
+                .collect::<Vec<_>>()
+                .try_into()
+                .expect("row");
+            v_a_write_row(&mut sim, &mut ext, bus, 0, i as u64, &a);
+            v_a_write_row(&mut sim, &mut ext, bus, 1, i as u64, &b);
+        }
+        // op 11 = Sub, dst = A0 (2) = in2, src = A1 (3) = in1: y = in1 - in2.
+        v_run_vec(&mut sim, &mut ext, bus, 11, 0, 8, 8, 2, 3);
+        for i in 0..8u32 {
+            let row = v_a_row(&mut sim, &mut ext, bus, 0, i as u64);
+            for j in 0..8u32 {
+                let want = fp::sub8(i32::from(r2_val(i + 3, j + 1)), i32::from(r2_val(i, j))) as i8;
+                assert_eq!(row[j as usize], want, "sub A0[{i}][{j}]");
+            }
+            // The in1 bank is untouched.
+            let b = v_a_row(&mut sim, &mut ext, bus, 1, i as u64);
+            for j in 0..8u32 {
+                assert_eq!(
+                    b[j as usize],
+                    r2_val(i + 3, j + 1),
+                    "sub A1 intact [{i}][{j}]"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn core_vec_scale() {
+        let cfg = test_cfg();
+        let bus = cfg.dma_bus_bits;
+        let mut ctx = Context::new();
+        build_core(&mut ctx, &cfg).expect("build");
+        ctx.check().expect("check");
+        let mut sim = CycleSim::new(&ctx, CORE).expect("sim");
+        let mut ext = Ext::new(384);
+        v_reset(&mut sim, &mut ext, bus);
+        // Seed C0 with the pattern as sign-extended Int8 words (full range).
+        for i in 0..8u32 {
+            let words: [i32; 8] = (0..8)
+                .map(|j| i32::from(r2_val(i, j)))
+                .collect::<Vec<_>>()
+                .try_into()
+                .expect("row");
+            v_c_write_row(&mut sim, &mut ext, bus, 0, i as u64, &words);
+        }
+        // op 12 = Scale, C0 in place, factor u = 200 (~1.5625x; clamps).
+        sim.set_input_u64("vec_scale_u", 200).expect("vec_scale_u");
+        v_run_vec(&mut sim, &mut ext, bus, 12, 0, 8, 8, 4, 4);
+        for i in 0..8u32 {
+            let row = v_c_row(&mut sim, &mut ext, bus, 0, i as u64);
+            for j in 0..8u32 {
+                let want = fp::scale8(i32::from(r2_val(i, j)), 200);
+                assert_eq!(row[j as usize], want, "scale u200 C[{i}][{j}]");
+            }
+        }
+        // u = 1: floor(x/128) -> -1 for every negative x, 0 otherwise
+        // (the GDN decay image; exercises the arithmetic shift).
+        sim.set_input_u64("vec_scale_u", 1).expect("vec_scale_u");
+        v_run_vec(&mut sim, &mut ext, bus, 12, 0, 8, 8, 4, 4);
+        for i in 0..8u32 {
+            let row = v_c_row(&mut sim, &mut ext, bus, 0, i as u64);
+            for j in 0..8u32 {
+                let want = fp::scale8(i32::from(r2_val(i, j)), 1);
+                assert_eq!(row[j as usize], want, "scale u1 C[{i}][{j}]");
+            }
+        }
+    }
+
+    /// Conv1D test patterns (wrapping casts spread the values over Int8).
+    fn cv_x(i: u32, j: u32) -> i8 {
+        ((i * 13 + j * 7 + 1) % 251) as i8
+    }
+    fn cv_w(j: u32, s: u32) -> i8 {
+        ((j * 29 + s * 11 + 5) % 253) as i8
+    }
+
+    #[test]
+    fn core_vec_conv1d() {
+        let cfg = test_cfg();
+        let bus = cfg.dma_bus_bits;
+        let mut ctx = Context::new();
+        build_core(&mut ctx, &cfg).expect("build");
+        ctx.check().expect("check");
+        let mut sim = CycleSim::new(&ctx, CORE).expect("sim");
+        let mut ext = Ext::new(384);
+        v_reset(&mut sim, &mut ext, bus);
+        // x: 8x8 Int8 in C0 (bank 4), sign-extended words.
+        for i in 0..8u32 {
+            let words: [i32; 8] = (0..8)
+                .map(|j| i32::from(cv_x(i, j)))
+                .collect::<Vec<_>>()
+                .try_into()
+                .expect("row");
+            v_c_write_row(&mut sim, &mut ext, bus, 0, i as u64, &words);
+        }
+        // Weights: K=4 x n=8 Int8 in A0 (bank 2, mirrored on C0), rows 0..3.
+        for j in 0..4u32 {
+            let bytes: [i8; 8] = (0..8)
+                .map(|s| cv_w(j, s))
+                .collect::<Vec<_>>()
+                .try_into()
+                .expect("row");
+            v_a_write_row(&mut sim, &mut ext, bus, 0, j as u64, &bytes);
+        }
+        // op 13 = Conv1D, K = shift = 4, C0 -> C1, 8x8 (zero padding below
+        // row 0; the delay rows start cleared at launch).
+        v_run_vec(&mut sim, &mut ext, bus, 13, 4, 8, 8, 5, 4);
+        let mut xf = Vec::with_capacity(64);
+        for i in 0..8u32 {
+            for j in 0..8u32 {
+                xf.push(i32::from(cv_x(i, j)));
+            }
+        }
+        let mut wf = Vec::with_capacity(32);
+        for j in 0..4u32 {
+            for s in 0..8u32 {
+                wf.push(i32::from(cv_w(j, s)));
+            }
+        }
+        let want = fp::conv1d(&xf, 8, 8, &wf, 4);
+        for i in 0..8u32 {
+            let row = v_c_row(&mut sim, &mut ext, bus, 1, i as u64);
+            for j in 0..8u32 {
+                assert_eq!(
+                    row[j as usize],
+                    want[(i * 8 + j) as usize],
+                    "conv C1[{i}][{j}]"
+                );
+            }
+        }
+        // The x bank and the weight A rows are untouched.
+        for i in 0..8u32 {
+            let row = v_c_row(&mut sim, &mut ext, bus, 0, i as u64);
+            for j in 0..8u32 {
+                assert_eq!(
+                    row[j as usize],
+                    i32::from(cv_x(i, j)),
+                    "conv C0 intact [{i}][{j}]"
+                );
+            }
+        }
+        for j in 0..4u32 {
+            let row = v_a_row(&mut sim, &mut ext, bus, 0, j as u64);
+            for s in 0..8u32 {
+                assert_eq!(row[s as usize], cv_w(j, s), "conv A0[{j}][{s}]");
+            }
+        }
+    }
+
+    #[test]
+    fn core_vec_conv1d_k1_inplace() {
+        // K = 1: y = clamp8(x * w0) in place on the C bank (the read happens
+        // at launch / each row advance, the write at the row's final chunk —
+        // a different row on every edge, like the in-place SiLU).
+        let cfg = test_cfg();
+        let bus = cfg.dma_bus_bits;
+        let mut ctx = Context::new();
+        build_core(&mut ctx, &cfg).expect("build");
+        ctx.check().expect("check");
+        let mut sim = CycleSim::new(&ctx, CORE).expect("sim");
+        let mut ext = Ext::new(384);
+        v_reset(&mut sim, &mut ext, bus);
+        for i in 0..8u32 {
+            let words: [i32; 8] = (0..8)
+                .map(|j| i32::from(cv_x(i, j)))
+                .collect::<Vec<_>>()
+                .try_into()
+                .expect("row");
+            v_c_write_row(&mut sim, &mut ext, bus, 0, i as u64, &words);
+        }
+        let bytes: [i8; 8] = (0..8)
+            .map(|s| cv_w(0, s))
+            .collect::<Vec<_>>()
+            .try_into()
+            .expect("row");
+        v_a_write_row(&mut sim, &mut ext, bus, 0, 0, &bytes);
+        // op 13 = Conv1D, K = 1, C0 in place.
+        v_run_vec(&mut sim, &mut ext, bus, 13, 1, 8, 8, 4, 4);
+        let mut xf = Vec::with_capacity(64);
+        for i in 0..8u32 {
+            for j in 0..8u32 {
+                xf.push(i32::from(cv_x(i, j)));
+            }
+        }
+        let wf: Vec<i32> = (0..8u32).map(|s| i32::from(cv_w(0, s))).collect();
+        let want = fp::conv1d(&xf, 8, 8, &wf, 1);
+        for i in 0..8u32 {
+            let row = v_c_row(&mut sim, &mut ext, bus, 0, i as u64);
+            for j in 0..8u32 {
+                assert_eq!(
+                    row[j as usize],
+                    want[(i * 8 + j) as usize],
+                    "conv K1 C0[{i}][{j}]"
                 );
             }
         }

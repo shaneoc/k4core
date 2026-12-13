@@ -158,7 +158,9 @@ impl Schedule {
                             cfg.a_slice_depth()
                         );
                     }
-                    if matches!(u.vec_kind()?, VecKind::Add | VecKind::Extend) && is_a(u.src) {
+                    if matches!(u.vec_kind()?, VecKind::Add | VecKind::Sub | VecKind::Extend)
+                        && is_a(u.src)
+                    {
                         let a_off = u32::from(u.row_off_asrc);
                         ensure!(
                             a_off + m <= cfg.a_slice_depth(),
@@ -227,10 +229,40 @@ impl Schedule {
                                 "uop {i}: RoPE is in place on one A bank"
                             );
                         }
-                        VecKind::Add => {
+                        VecKind::Add | VecKind::Sub => {
                             ensure!(
                                 is_a(u.src) && is_a(u.dst) && u.src != u.dst,
-                                "uop {i}: Add reads two distinct A banks and writes the dst"
+                                "uop {i}: {:?} reads two distinct A banks and writes the dst",
+                                u.vec_kind()?
+                            );
+                        }
+                        VecKind::Scale => {
+                            ensure!(
+                                is_c(u.src) && is_c(u.dst) && u.src == u.dst,
+                                "uop {i}: Scale is in place on one C bank"
+                            );
+                        }
+                        VecKind::Conv1D => {
+                            ensure!(
+                                is_c(u.src) && is_c(u.dst),
+                                "uop {i}: Conv1D reads x from a C bank and writes y to a \
+                                 C bank (in place when src == dst)"
+                            );
+                            // The K weight rows read the mirrored A bank at
+                            // `row_off_c + v_ch` (v_ch in 0..K): the range
+                            // must fit the A slice.
+                            let c_off = u32::from(u.row_off_c);
+                            ensure!(
+                                c_off + u32::from(u.shift) <= cfg.a_slice_depth(),
+                                "uop {i}: Conv1D weight rows [{c_off}, {}) exceed the A \
+                                 depth {}",
+                                c_off + u32::from(u.shift),
+                                cfg.a_slice_depth()
+                            );
+                            ensure!(
+                                u.shift >= 1 && u.shift <= 4,
+                                "uop {i}: Conv1D taps K={} must be in 1..=4",
+                                u.shift
                             );
                         }
                     }
@@ -1213,6 +1245,7 @@ impl<'a> Ctx<'a> {
                 VecKind::ScaleShift
                     | VecKind::Silu
                     | VecKind::Relu2
+                    | VecKind::Scale
                     | VecKind::SwiGLU
                     | VecKind::Extend
             )
@@ -1273,13 +1306,25 @@ impl<'a> Ctx<'a> {
                 }
             }
             // C read -> C write (in place when out == in1).
-            VecKind::Silu | VecKind::RmsNorm | VecKind::L2Norm | VecKind::Relu2 => {
+            VecKind::Silu
+            | VecKind::RmsNorm
+            | VecKind::L2Norm
+            | VecKind::Relu2
+            | VecKind::Scale => {
                 ensure!(
                     in1_t.domain == Domain::C,
                     "op {i}: {:?} input must be C-domain",
                     v.kind
                 );
-                if matches!(v.kind, VecKind::Silu | VecKind::Relu2) && v.n > self.cfg.pe_cols {
+                if v.kind == VecKind::Scale {
+                    ensure!(
+                        v.out == v.in1,
+                        "op {i}: Scale is in place on C (out == in1)"
+                    );
+                }
+                if matches!(v.kind, VecKind::Silu | VecKind::Relu2 | VecKind::Scale)
+                    && v.n > self.cfg.pe_cols
+                {
                     self.vec_strip_silu(i, v)?;
                 } else if matches!(v.kind, VecKind::RmsNorm | VecKind::L2Norm)
                     && v.n > self.cfg.pe_cols
@@ -1297,9 +1342,7 @@ impl<'a> Ctx<'a> {
                         self.evict_c(dst, i)?;
                         dst
                     };
-                    self.uops.push(MicroOp::vec_post(
-                        dst, src, v.kind, v.shift, v.m as u16, v.n as u16,
-                    ));
+                    self.uops.push(Self::vec_c_uop(v, dst, src, v.m, v.n));
                     // C tenants sit at row 0 (doc §5.2: C banks hold a
                     // single tenant by construction).
                     if self.tenant_in(dst, v.out).is_none() {
@@ -1440,16 +1483,23 @@ impl<'a> Ctx<'a> {
                     _ => self.vec_strip_rope(i, v)?,
                 }
             }
-            // Two-bank A read (src, dst) + A write on dst (out == in2).
-            VecKind::Add => {
-                ensure!(in1_t.domain == Domain::A8, "op {i}: Add in1 must be A8");
+            // Two-bank A read (src, dst) + A write on dst (out == in2):
+            // the residual Add and its exact mirror Sub (y = in1 - in2).
+            VecKind::Add | VecKind::Sub => {
+                ensure!(
+                    in1_t.domain == Domain::A8,
+                    "op {i}: {:?} in1 must be A8",
+                    v.kind
+                );
                 ensure!(
                     self.program.tensor(v.in2)?.domain == Domain::A8,
-                    "op {i}: Add in2 must be A8"
+                    "op {i}: {:?} in2 must be A8",
+                    v.kind
                 );
                 ensure!(
                     v.out == v.in2,
-                    "op {i}: Add must overwrite its in2 operand (out == in2)"
+                    "op {i}: {:?} must overwrite its in2 operand (out == in2)",
+                    v.kind
                 );
                 if v.n <= self.cfg.pe_rows {
                     // In-bank: both operands as full rows in two distinct
@@ -1485,7 +1535,7 @@ impl<'a> Ctx<'a> {
                         }
                     };
                     self.uops.push(
-                        MicroOp::vec_post(dst, src, VecKind::Add, 0, v.m as u16, v.n as u16)
+                        MicroOp::vec_post(dst, src, v.kind, 0, v.m as u16, v.n as u16)
                             .with_row_off_a(dst_off as u16)
                             .with_row_off_asrc(asrc_off as u16),
                     );
@@ -1496,9 +1546,16 @@ impl<'a> Ctx<'a> {
                     // the staging flag so the next store re-stages it.
                     self.ext_written[v.out as usize] = false;
                 } else {
-                    self.vec_strip_add(i, v)?;
+                    self.vec_strip_two_a(i, v, v.kind)?;
                 }
             }
+            // C read (x, `src` bank) + C write (y, `dst` bank) over the m
+            // axis, depthwise K taps (K = `shift` in 1..=4): the K x n
+            // Int8 weight rows (in2, a W tensor) preload into the A bank
+            // mirrored on `src` during the V_WL preamble. In place when
+            // `out == in1` (legal for every K: the C read latches the
+            // row before the C write of the previous row).
+            VecKind::Conv1D => self.vec_conv1d(i, v)?,
         }
         Ok(())
     }
@@ -1522,6 +1579,18 @@ impl<'a> Ctx<'a> {
             m_s = m_s.min(self.cfg.a_slice_depth());
         }
         (m_s, n_s)
+    }
+
+    /// The `VEC_POST` uop for the in-place C family (`Silu`/`Relu2`/
+    /// `Scale`): `Scale` carries its factor on `scale_u` (the uop's
+    /// `shift` slot is reserved-zero and checked at decode); the others
+    /// carry `v.shift` directly.
+    fn vec_c_uop(v: &VecOp, dst: u8, src: u8, m: u32, n: u32) -> MicroOp {
+        if v.kind == VecKind::Scale {
+            MicroOp::vec_post(dst, src, v.kind, 0, m as u16, n as u16).with_scale_u(v.shift)
+        } else {
+            MicroOp::vec_post(dst, src, v.kind, v.shift, m as u16, n as u16)
+        }
     }
 
     /// The C bank for a strip-scheduled vec op: reuse the bank holding the
@@ -1874,7 +1943,7 @@ impl<'a> Ctx<'a> {
     fn vec_strip_silu(&mut self, i: usize, v: &VecOp) -> Result<()> {
         ensure!(
             v.out == v.in1,
-            "op {i}: strip-scheduled SiLU/Relu2 must be in place (out == in1)"
+            "op {i}: strip-scheduled SiLU/Relu2/Scale must be in place (out == in1)"
         );
         self.plan
             .region(v.in1)
@@ -1890,14 +1959,8 @@ impl<'a> Ctx<'a> {
                 let n_off = n_off as u32;
                 let n_cols = (v.n - n_off).min(n_s);
                 self.c_load_sub(v.in1, c_bank, m_off, m_rows, n_off, n_cols)?;
-                self.uops.push(MicroOp::vec_post(
-                    c_bank,
-                    c_bank,
-                    v.kind,
-                    v.shift,
-                    m_rows as u16,
-                    n_cols as u16,
-                ));
+                self.uops
+                    .push(Self::vec_c_uop(v, c_bank, c_bank, m_rows, n_cols));
                 self.c_store_sub(v.out, c_bank, m_off, m_rows, n_off, n_cols)?;
             }
         }
@@ -1909,6 +1972,13 @@ impl<'a> Ctx<'a> {
             });
         }
         self.ext_written[v.out as usize] = true;
+        // The strip stores above already staged the whole region, so the
+        // finalize full-region C-store must not repeat it: the C bank holds
+        // one strip at a time, and a store wider than `pe_cols` would read
+        // past the bank row (doc §5.2).
+        if v.out == self.program.output {
+            self.output_c_stored = true;
+        }
         Ok(())
     }
 
@@ -2047,14 +2117,15 @@ impl<'a> Ctx<'a> {
         Ok(())
     }
 
-    /// Strip-schedule a two-bank `Add` (out == in2): per strip A-load the
-    /// in2 strip into the dst bank and the in1 strip into the other A
-    /// bank, run the pipe (dst = in2 bank, src = in1 bank), and
+    /// Strip-schedule a two-bank `Add`/`Sub` (out == in2): per strip
+    /// A-load the in2 strip into the dst bank and the in1 strip into the
+    /// other A bank, run the pipe (dst = in2 bank, src = in1 bank), and
     /// A-strip-store the result from the dst bank.
-    fn vec_strip_add(&mut self, i: usize, v: &VecOp) -> Result<()> {
+    fn vec_strip_two_a(&mut self, i: usize, v: &VecOp, kind: VecKind) -> Result<()> {
         ensure!(
             v.out == v.in2,
-            "op {i}: Add must overwrite its in2 operand (out == in2)"
+            "op {i}: {:?} must overwrite its in2 operand (out == in2)",
+            kind
         );
         let (m_s, n_s) = self.strip_shape(v.kind, v.m, v.n);
         // Stage each operand BEFORE its bank is chosen/evicted: an
@@ -2080,7 +2151,7 @@ impl<'a> Ctx<'a> {
                 self.uops.push(MicroOp::vec_post(
                     dst,
                     src,
-                    VecKind::Add,
+                    kind,
                     0,
                     m_rows as u16,
                     n_cols as u16,
@@ -2092,6 +2163,150 @@ impl<'a> Ctx<'a> {
         self.upsert_a_tenant(dst, v.out, false, 0, m_s);
         self.upsert_a_tenant(src, v.in1, false, 0, m_s);
         self.ext_written[v.out as usize] = true;
+        Ok(())
+    }
+
+    /// `Conv1D` (depthwise causal over the m axis, K = `shift` taps in
+    /// 1..=4): x is a C-domain region, the K x n Int8 weight rows are a W
+    /// tensor preloaded into the A bank mirrored on the x bank (C0 <-> A0,
+    /// C1 <-> A1) — the pipe's V_WL preamble reads them at
+    /// `row_off_c + v_ch`, so the scheduler keeps `row_off_c` at 0. The
+    /// single-shot path needs the region to fit one bank row (n <=
+    /// pe_cols for the C read, n <= pe_rows for the weight A row); wider
+    /// regions n-strip (the per-column delay state cannot cross a uop
+    /// launch, but the columns are independent).
+    fn vec_conv1d(&mut self, i: usize, v: &VecOp) -> Result<()> {
+        let k = u32::from(v.shift);
+        ensure!(
+            (1..=4).contains(&k),
+            "op {i}: Conv1D taps K={k} must be in 1..=4 (the pipe holds four \
+             per-column delay rows)"
+        );
+        let in1_t = self.program.tensor(v.in1)?;
+        ensure!(
+            in1_t.domain == Domain::C,
+            "op {i}: Conv1D input must be C-domain"
+        );
+        let w_t = self.program.tensor(v.in2)?;
+        ensure!(
+            w_t.domain == Domain::W,
+            "op {i}: Conv1D weights (in2 tensor {}) must be a W tensor",
+            v.in2
+        );
+        ensure!(
+            w_t.rows == k && w_t.cols == v.n,
+            "op {i}: Conv1D weights must be K={k} x n={} (tensor {} is {}x{})",
+            v.n,
+            v.in2,
+            w_t.rows,
+            w_t.cols
+        );
+        let src = self
+            .bank_of_c(v.in1)
+            .ok_or_else(|| anyhow!("op {i}: Conv1D in1 C tensor {} is not in a C bank", v.in1))?;
+        // The mirrored A bank (C0 -> A0, C1 -> A1) holds the weight rows:
+        // during V_WL the A read address is the mirrored bank's
+        // `v_ch + row_off_c` (the `vec_a_rd > a_store` raddr priority would
+        // otherwise feed a concurrently launched A-store the weight rows).
+        let w_a = if src == BANK_C0 { BANK_A0 } else { BANK_A1 };
+        if v.n <= self.cfg.pe_cols && v.n <= self.cfg.pe_rows {
+            // Single-shot: x is resident at row 0 of the src C bank (the
+            // m rows fit one C sweep — vec_fit), the weights preload at
+            // row 0 of the mirrored A bank. In place (out == in1) for
+            // every K: the C read latches each row before the previous
+            // row's C write.
+            let resident = matches!(self.bank_of_a(v.in2), Some((b, true, 0)) if b == w_a);
+            if !resident {
+                // The weights may be resident in the other A bank from an
+                // earlier Conv1D: a W tensor is ext_written from Ctx::new,
+                // so dropping its tenant is store-free (the off-chip
+                // region is canonical).
+                let other = if w_a == BANK_A0 { BANK_A1 } else { BANK_A0 };
+                self.drop_tenant(other, v.in2);
+                self.evict_a_range(w_a, i, 0, k)?;
+                self.a_load_sub(v.in2, w_a, 0, k, 0, v.n)?;
+            }
+            self.upsert_a_tenant(w_a, v.in2, true, 0, k);
+            let dst = if v.out == v.in1 {
+                src
+            } else {
+                let d = self.choose_c_bank(i, Some(src))?;
+                self.evict_c(d, i)?;
+                d
+            };
+            self.uops.push(MicroOp::vec_post(
+                dst,
+                src,
+                VecKind::Conv1D,
+                v.shift,
+                v.m as u16,
+                v.n as u16,
+            ));
+            if self.tenant_in(dst, v.out).is_none() {
+                self.banks[dst as usize].push(Tenant::C {
+                    t: v.out,
+                    row_off: 0,
+                    rows: v.m,
+                });
+            }
+        } else {
+            self.vec_strip_conv1d(i, v, w_a)?;
+        }
+        Ok(())
+    }
+
+    /// Wide-strip `Conv1D` over a staged (CSlot) x region: per n-strip,
+    /// A-load the K weight rows (the strip's columns) into the mirrored A
+    /// bank, C-load the x strip, run the pipe in place on the C bank, and
+    /// C-store the strip to the output region (which may be the x region
+    /// itself — each strip's C write lands after the strip's last C read).
+    /// The m rows always fit one C sweep (vec_fit).
+    fn vec_strip_conv1d(&mut self, i: usize, v: &VecOp, w_a: u8) -> Result<()> {
+        let k = u32::from(v.shift);
+        self.plan
+            .region(v.in1)
+            .ok_or_else(|| anyhow!("op {i}: staged C tensor {} has no region", v.in1))?;
+        let c_bank = self.c_bank_for(v.in1, i)?;
+        let n_s = v.n.min(self.cfg.pe_cols).min(self.cfg.pe_rows);
+        // The mirrored A bank holds the K weight rows: drop any copy of
+        // the weights in the other A bank (a W tensor is ext_written, so
+        // the drop is store-free) and evict the weight rows.
+        let other = if w_a == BANK_A0 { BANK_A1 } else { BANK_A0 };
+        self.drop_tenant(other, v.in2);
+        self.evict_a_range(w_a, i, 0, k)?;
+        let n_us = v.n as usize;
+        for n_off in (0..n_us).step_by(n_s as usize) {
+            let n_off = n_off as u32;
+            let n_cols = (v.n - n_off).min(n_s);
+            self.a_load_sub(v.in2, w_a, 0, k, n_off, n_cols)?;
+            self.c_load_sub(v.in1, c_bank, 0, v.m, n_off, n_cols)?;
+            self.uops.push(MicroOp::vec_post(
+                c_bank,
+                c_bank,
+                VecKind::Conv1D,
+                v.shift,
+                v.m as u16,
+                n_cols as u16,
+            ));
+            self.c_store_sub(v.out, c_bank, 0, v.m, n_off, n_cols)?;
+        }
+        // The C bank holds the final strip; the mirrored A bank the last
+        // K weight rows (a column sub-view, so the tenant is partial).
+        if self.tenant_in(c_bank, v.out).is_none() {
+            self.banks[c_bank as usize].push(Tenant::C {
+                t: v.out,
+                row_off: 0,
+                rows: v.m,
+            });
+        }
+        self.upsert_a_tenant(w_a, v.in2, false, 0, k);
+        self.ext_written[v.out as usize] = true;
+        // The strip stores above already staged the whole region, so the
+        // finalize full-region C-store must not repeat it (the C bank
+        // holds one strip at a time; doc §5.2).
+        if v.out == self.program.output {
+            self.output_c_stored = true;
+        }
         Ok(())
     }
 
@@ -2326,7 +2541,13 @@ fn uop_busy(u: &MicroOp, cfg: &HwConfig) -> u64 {
                 | Ok(VecKind::Extend)
                 | Ok(VecKind::Relu2)
                 | Ok(VecKind::RoPE)
-                | Ok(VecKind::Add) => m * chunks,
+                | Ok(VecKind::Add)
+                | Ok(VecKind::Sub)
+                | Ok(VecKind::Scale) => m * chunks,
+                // Conv1D row: the K weight-load preamble cycles (the launch
+                // edge is excluded, matching the element-wise convention) +
+                // the m chunk passes.
+                Ok(VecKind::Conv1D) => m * chunks + u64::from(u.shift),
                 // RmsNorm/L2Norm row: P1 (chunks) + divider + isqrt + P2
                 // (chunks); the wide-strip modes split that across per-row
                 // uops (the COMPUTE uop carries the one-shot divider +
@@ -2802,6 +3023,250 @@ mod tests {
             err.to_string().contains("needed by later ops"),
             "got: {err}"
         );
+    }
+
+    /// Two quantized matmul streams (x -> c0 -> x8, x8 -> c1 -> y8) plus
+    /// the Int8-in-C stream (Extend x8 -> x8c) — the substrate for the
+    /// in-bank Sub (x8 and y8 in two A banks) and, with `conv_k = Some`,
+    /// a Conv1D (K x 8 W weights -> yc).
+    fn two_stream_program(conv_k: Option<u32>, output: u32) -> (Program, TensorPlan) {
+        // Tensors: 0 x (A8 8x8, input), 1 w (W 8x8), 2 c0 (C 8x8),
+        // 3 x8 (A8 8x8), 4 w2 (W 8x8), 5 c1 (C 8x8), 6 y8 (A8 8x8),
+        // 7 x8c (C 8x8, the Int8-in-C stream), and optionally
+        // 8 wcv (W Kx8) + 9 yc (C 8x8) for a Conv1D.
+        let mut tensors = vec![
+            Tensor::new(0, "x", 8, 8, 8, Domain::A8),
+            Tensor::new(1, "w", 8, 8, 8, Domain::W),
+            Tensor::new(2, "c0", 8, 8, 32, Domain::C),
+            Tensor::new(3, "x8", 8, 8, 8, Domain::A8),
+            Tensor::new(4, "w2", 8, 8, 8, Domain::W),
+            Tensor::new(5, "c1", 8, 8, 32, Domain::C),
+            Tensor::new(6, "y8", 8, 8, 8, Domain::A8),
+            Tensor::new(7, "x8c", 8, 8, 8, Domain::C),
+        ];
+        let ss = |in1: u32, out: u32| {
+            PrimOp::Vec(VecOp {
+                kind: VecKind::ScaleShift,
+                in1,
+                in2: NO_TENSOR,
+                out,
+                m: 8,
+                n: 8,
+                off1: 0,
+                off2: 0,
+                off_out: 0,
+                shift: k4core_ir::fp::shift_to_bits(8, 8) as u8,
+                in1_bits: 32,
+                in2_bits: 0,
+                out_bits: 8,
+                pos: 0,
+            })
+        };
+        let mm_op = |a: u32, b: u32, c: u32| {
+            PrimOp::MatMul(MatMul {
+                a,
+                b,
+                c,
+                m: 8,
+                n: 8,
+                k: 8,
+                a_off: 0,
+                b_off: 0,
+                c_off: 0,
+                weight: Precision::Int8,
+            })
+        };
+        let mut ops = vec![
+            mm_op(0, 1, 2),
+            ss(2, 3),
+            mm_op(3, 4, 5),
+            ss(5, 6),
+            // The Int8-in-C stream: Extend x8 to C.
+            PrimOp::Vec(VecOp {
+                kind: VecKind::Extend,
+                in1: 3,
+                in2: NO_TENSOR,
+                out: 7,
+                m: 8,
+                n: 8,
+                off1: 0,
+                off2: 0,
+                off_out: 0,
+                shift: 0,
+                in1_bits: 8,
+                in2_bits: 0,
+                out_bits: 8,
+                pos: 0,
+            }),
+        ];
+        match conv_k {
+            Some(k) => {
+                tensors.push(Tensor::new(8, "wcv", k, 8, 8, Domain::W));
+                tensors.push(Tensor::new(9, "yc", 8, 8, 8, Domain::C));
+                ops.push(PrimOp::Vec(VecOp {
+                    kind: VecKind::Conv1D,
+                    in1: 7,
+                    in2: 8,
+                    out: 9,
+                    m: 8,
+                    n: 8,
+                    off1: 0,
+                    off2: 0,
+                    off_out: 0,
+                    shift: k as u8,
+                    in1_bits: 8,
+                    in2_bits: 8,
+                    out_bits: 8,
+                    pos: 0,
+                }));
+            }
+            // In-bank Sub: y8 = x8 - y8 (out == in2).
+            None => {
+                ops.push(PrimOp::Vec(VecOp {
+                    kind: VecKind::Sub,
+                    in1: 3,
+                    in2: 6,
+                    out: 6,
+                    m: 8,
+                    n: 8,
+                    off1: 0,
+                    off2: 0,
+                    off_out: 0,
+                    shift: 0,
+                    in1_bits: 8,
+                    in2_bits: 8,
+                    out_bits: 8,
+                    pos: 0,
+                }));
+            }
+        }
+        let program = Program {
+            model: "twostream".into(),
+            seed: 7,
+            tensors,
+            ops,
+            input: 0,
+            output,
+        };
+        let plan = build_plan(&program, &e2e_cfg()).expect("plan");
+        (program, plan)
+    }
+
+    /// In-bank Sub (doc §2.2/§4.3): the exact Add mirror — in1 from the
+    /// src A bank, in2 from the dst A bank, `y = clamp8(in1 - in2)` in
+    /// place on in2.
+    #[test]
+    fn sub_schedule_in_bank_two_a_banks() {
+        let (program, plan) = two_stream_program(None, 6);
+        let s = schedule(&program, &plan, &e2e_cfg()).expect("schedules");
+        s.verify(&e2e_cfg()).expect("legal");
+        let subs: Vec<&MicroOp> = s
+            .uops
+            .iter()
+            .filter(|u| u.kind == UopKind::VecPost && u.vec_op == VecKind::Sub as u8)
+            .collect();
+        assert_eq!(subs.len(), 1, "one in-bank Sub: {program:?}");
+        let sub = subs[0];
+        assert!(
+            (sub.dst == BANK_A0 || sub.dst == BANK_A1)
+                && (sub.src == BANK_A0 || sub.src == BANK_A1)
+                && sub.dst != sub.src,
+            "Sub reads two distinct A banks and writes the dst: {sub:?}"
+        );
+        assert_eq!(sub.shift, 0, "the Sub uop carries no shift");
+        assert!(s.est_cycles > 0);
+    }
+
+    /// In-place C-bank Scale (doc §2.2/§4.3): the factor rides `scale_u`
+    /// (w5[23:16]); the uop's `shift` slot stays 0 (checked at decode).
+    #[test]
+    fn scale_schedule_in_place_c_bank() {
+        // Output = Scale(x8c, u = 200): in place on the C stream.
+        let (mut program, plan) = two_stream_program(None, 7);
+        program.ops.push(PrimOp::Vec(VecOp {
+            kind: VecKind::Scale,
+            in1: 7,
+            in2: NO_TENSOR,
+            out: 7,
+            m: 8,
+            n: 8,
+            off1: 0,
+            off2: 0,
+            off_out: 0,
+            shift: 200,
+            in1_bits: 8,
+            in2_bits: 0,
+            out_bits: 8,
+            pos: 0,
+        }));
+        let s = schedule(&program, &plan, &e2e_cfg()).expect("schedules");
+        s.verify(&e2e_cfg()).expect("legal");
+        let scales: Vec<&MicroOp> = s
+            .uops
+            .iter()
+            .filter(|u| u.kind == UopKind::VecPost && u.vec_op == VecKind::Scale as u8)
+            .collect();
+        assert_eq!(scales.len(), 1, "one in-place Scale: {program:?}");
+        let sc = scales[0];
+        assert_eq!(sc.src, sc.dst, "Scale is in place on one C bank");
+        assert!(sc.dst >= BANK_C0, "the Scale bank is a C bank");
+        assert_eq!(sc.shift, 0, "the factor leaves the shift slot");
+        assert_eq!(sc.scale_u, 200, "the factor rides scale_u");
+    }
+
+    /// Conv1D K=4, cross-bank (doc §2.2/§4.3): the K=4 x n=8 Int8 weight
+    /// rows (a W tensor) A-load into the bank mirrored on the x bank, and
+    /// the uop reads/writes two distinct C banks.
+    #[test]
+    fn conv1d_schedule_cross_bank_k4() {
+        let (program, plan) = two_stream_program(Some(4), 9);
+        let s = schedule(&program, &plan, &e2e_cfg()).expect("schedules");
+        s.verify(&e2e_cfg()).expect("legal");
+        let convs: Vec<&MicroOp> = s
+            .uops
+            .iter()
+            .filter(|u| u.kind == UopKind::VecPost && u.vec_op == VecKind::Conv1D as u8)
+            .collect();
+        assert_eq!(convs.len(), 1, "one single-shot Conv1D: {program:?}");
+        let cv = convs[0];
+        assert!(
+            cv.dst >= BANK_C0 && cv.src >= BANK_C0 && cv.dst != cv.src,
+            "cross-bank Conv1D reads/writes two C banks: {cv:?}"
+        );
+        assert_eq!(cv.shift, 4, "K rides the shift field");
+        assert_eq!((cv.m_off, cv.n_off), (8, 8));
+        // The weights A-load: K=4 rows of n=8 bytes into an A bank.
+        let w_loads: Vec<&MicroOp> = s
+            .uops
+            .iter()
+            .filter(|u| u.kind == UopKind::DmaLoad && (u.dst == BANK_A0 || u.dst == BANK_A1))
+            .collect();
+        assert!(
+            w_loads.iter().any(|u| u.m_off == 4 && u.n_off == 8),
+            "the K x n weight rows A-load: {w_loads:?}"
+        );
+    }
+
+    /// Conv1D K=1 in place: the dst C bank is the x bank (legal for every
+    /// K — the C read latches each row before the previous row's C write).
+    #[test]
+    fn conv1d_schedule_in_place_k1() {
+        // In place: the Conv1D writes the x stream (output = x8c).
+        let (mut program, plan) = two_stream_program(Some(1), 7);
+        match program.ops.last_mut().expect("the Conv1D") {
+            PrimOp::Vec(v) => v.out = 7,
+            _ => panic!("the last op is the Conv1D"),
+        }
+        let s = schedule(&program, &plan, &e2e_cfg()).expect("schedules");
+        s.verify(&e2e_cfg()).expect("legal");
+        let convs: Vec<&MicroOp> = s
+            .uops
+            .iter()
+            .filter(|u| u.kind == UopKind::VecPost && u.vec_op == VecKind::Conv1D as u8)
+            .collect();
+        assert_eq!(convs.len(), 1, "one in-place Conv1D: {program:?}");
+        assert_eq!(convs[0].src, convs[0].dst, "K=1 in place on the x bank");
+        assert_eq!(convs[0].shift, 1);
     }
 
     #[test]

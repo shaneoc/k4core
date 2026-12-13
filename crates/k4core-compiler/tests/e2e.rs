@@ -9,10 +9,11 @@
 use anyhow::Result;
 use k4core_arch::harness::Harness;
 use k4core_compiler::{
-    build_plan, fill_ext, golden_run, lower, schedule, Domain, Program, TensorPlan,
+    build_plan, fill_ext, golden_run, lower, schedule, Domain, MatMul, PrimOp, Program, Tensor,
+    TensorPlan, VecOp, NO_TENSOR,
 };
 use k4core_hdl::word::Word;
-use k4core_ir::microcode::UopKind;
+use k4core_ir::microcode::{UopKind, VecKind};
 use k4core_ir::model::LayerSpec;
 use k4core_ir::rng::XorShift64;
 use k4core_ir::{HwConfig, ModelGraph, Precision};
@@ -527,6 +528,353 @@ fn e2e_residual_colocation_rowoff_bit_exact() -> Result<()> {
             .any(|u| u.kind == UopKind::DmaStore && u.row_off_a > 0),
         "the lazy A-store must read the co-located tenant at a non-zero row offset"
     );
+    let golden = golden_run(&p)?;
+    check_output(&h, &p, &cfg(), &golden)
+}
+
+/// Hand-built `Program` substrate (the Sub/Scale/Conv1D primitives have
+/// no `LayerSpec` — they are internal ops): x (8x8 A8 input) -> mm (8x8
+/// W) -> c0 (C) -> SS -> x8 (A8) -> Extend -> x8c (C).
+fn stream_base() -> (Vec<Tensor>, Vec<PrimOp>) {
+    let ss = PrimOp::Vec(VecOp {
+        kind: VecKind::ScaleShift,
+        in1: 2,
+        in2: NO_TENSOR,
+        out: 3,
+        m: 8,
+        n: 8,
+        off1: 0,
+        off2: 0,
+        off_out: 0,
+        shift: k4core_ir::fp::shift_to_bits(8, 8) as u8,
+        in1_bits: 32,
+        in2_bits: 0,
+        out_bits: 8,
+        pos: 0,
+    });
+    let extend = PrimOp::Vec(VecOp {
+        kind: VecKind::Extend,
+        in1: 3,
+        in2: NO_TENSOR,
+        out: 4,
+        m: 8,
+        n: 8,
+        off1: 0,
+        off2: 0,
+        off_out: 0,
+        shift: 0,
+        in1_bits: 8,
+        in2_bits: 0,
+        out_bits: 8,
+        pos: 0,
+    });
+    (
+        vec![
+            Tensor {
+                id: 0,
+                name: "x".into(),
+                rows: 8,
+                cols: 8,
+                bits: 8,
+                domain: Domain::A8,
+            },
+            Tensor {
+                id: 1,
+                name: "w".into(),
+                rows: 8,
+                cols: 8,
+                bits: 8,
+                domain: Domain::W,
+            },
+            Tensor {
+                id: 2,
+                name: "c0".into(),
+                rows: 8,
+                cols: 8,
+                bits: 32,
+                domain: Domain::C,
+            },
+            Tensor {
+                id: 3,
+                name: "x8".into(),
+                rows: 8,
+                cols: 8,
+                bits: 8,
+                domain: Domain::A8,
+            },
+            Tensor {
+                id: 4,
+                name: "x8c".into(),
+                rows: 8,
+                cols: 8,
+                bits: 8,
+                domain: Domain::C,
+            },
+        ],
+        vec![
+            PrimOp::MatMul(MatMul {
+                a: 0,
+                b: 1,
+                c: 2,
+                m: 8,
+                n: 8,
+                k: 8,
+                a_off: 0,
+                b_off: 0,
+                c_off: 0,
+                weight: Precision::Int8,
+            }),
+            ss,
+            extend,
+        ],
+    )
+}
+
+/// Build a schedule for a hand-built `Program` and run it on the harness
+/// to `halt`.
+fn run_program(p: &Program, c: &HwConfig) -> Result<(Harness, k4core_compiler::Schedule)> {
+    let plan = build_plan(p, c)?;
+    let sched = schedule(p, &plan, c)?;
+    let ext_len = ((plan.total_bytes as usize) + 63) & !63;
+    let mut h = Harness::new(c, sched.uops.len() as u32, ext_len)?;
+    fill_ext(&mut h.ext, p, &plan)?;
+    h.load_program(&sched.uops)?;
+    h.start()?;
+    h.run_to_halt(1_000_000)?;
+    Ok((h, sched))
+}
+
+/// Sub (doc §2.2/§4.3): two quantized streams (x8, y8) in two A banks,
+/// `y8 = clamp8(x8 - y8)` in place on y8 — the exact Add mirror,
+/// bit-exact vs the golden.
+#[test]
+fn e2e_sub_bit_exact() -> Result<()> {
+    let (mut tensors, mut ops) = stream_base();
+    tensors.extend([
+        Tensor {
+            id: 5,
+            name: "w2".into(),
+            rows: 8,
+            cols: 8,
+            bits: 8,
+            domain: Domain::W,
+        },
+        Tensor {
+            id: 6,
+            name: "c1".into(),
+            rows: 8,
+            cols: 8,
+            bits: 32,
+            domain: Domain::C,
+        },
+        Tensor {
+            id: 7,
+            name: "y8".into(),
+            rows: 8,
+            cols: 8,
+            bits: 8,
+            domain: Domain::A8,
+        },
+    ]);
+    ops.push(PrimOp::MatMul(MatMul {
+        a: 3,
+        b: 5,
+        c: 6,
+        m: 8,
+        n: 8,
+        k: 8,
+        a_off: 0,
+        b_off: 0,
+        c_off: 0,
+        weight: Precision::Int8,
+    }));
+    ops.push(PrimOp::Vec(VecOp {
+        kind: VecKind::ScaleShift,
+        in1: 6,
+        in2: NO_TENSOR,
+        out: 7,
+        m: 8,
+        n: 8,
+        off1: 0,
+        off2: 0,
+        off_out: 0,
+        shift: k4core_ir::fp::shift_to_bits(8, 8) as u8,
+        in1_bits: 32,
+        in2_bits: 0,
+        out_bits: 8,
+        pos: 0,
+    }));
+    ops.push(PrimOp::Vec(VecOp {
+        kind: VecKind::Sub,
+        in1: 3,
+        in2: 7,
+        out: 7,
+        m: 8,
+        n: 8,
+        off1: 0,
+        off2: 0,
+        off_out: 0,
+        shift: 0,
+        in1_bits: 8,
+        in2_bits: 8,
+        out_bits: 8,
+        pos: 0,
+    }));
+    let p = Program {
+        model: "e2e-sub".into(),
+        seed: 7,
+        tensors,
+        ops,
+        input: 0,
+        output: 7,
+    };
+    let (h, _s) = run_program(&p, &cfg())?;
+    let golden = golden_run(&p)?;
+    check_output(&h, &p, &cfg(), &golden)
+}
+
+/// Scale (doc §2.2/§4.3): in place on the Int8-in-C stream, factor
+/// u = 200 (~1.5625x, exercises the Int8 clamp); the factor rides
+/// `scale_u` with the uop's `shift` slot reserved-zero.
+#[test]
+fn e2e_scale_bit_exact() -> Result<()> {
+    let (tensors, mut ops) = stream_base();
+    ops.push(PrimOp::Vec(VecOp {
+        kind: VecKind::Scale,
+        in1: 4,
+        in2: NO_TENSOR,
+        out: 4,
+        m: 8,
+        n: 8,
+        off1: 0,
+        off2: 0,
+        off_out: 0,
+        shift: 200,
+        in1_bits: 8,
+        in2_bits: 0,
+        out_bits: 8,
+        pos: 0,
+    }));
+    let p = Program {
+        model: "e2e-scale".into(),
+        seed: 7,
+        tensors,
+        ops,
+        input: 0,
+        output: 4,
+    };
+    let (h, s) = run_program(&p, &cfg())?;
+    // The factor rides scale_u; the shift slot stays 0.
+    let sc = s
+        .uops
+        .iter()
+        .find(|u| u.kind == UopKind::VecPost && u.vec_op == VecKind::Scale as u8)
+        .expect("the Scale uop");
+    assert_eq!(sc.scale_u, 200);
+    assert_eq!(sc.shift, 0);
+    let golden = golden_run(&p)?;
+    check_output(&h, &p, &cfg(), &golden)
+}
+
+/// Conv1D K=4, cross-bank (doc §2.2/§4.3): the 4x8 Int8 weight rows
+/// (a W tensor) A-load into the bank mirrored on the x bank, the V_WL
+/// preamble captures the taps, and the pipe sweeps the 8 rows depthwise
+/// causal (zero-padded below row 0) into a second C bank.
+#[test]
+fn e2e_conv1d_bit_exact() -> Result<()> {
+    let (mut tensors, mut ops) = stream_base();
+    tensors.extend([
+        Tensor {
+            id: 5,
+            name: "wcv".into(),
+            rows: 4,
+            cols: 8,
+            bits: 8,
+            domain: Domain::W,
+        },
+        Tensor {
+            id: 6,
+            name: "yc".into(),
+            rows: 8,
+            cols: 8,
+            bits: 8,
+            domain: Domain::C,
+        },
+    ]);
+    ops.push(PrimOp::Vec(VecOp {
+        kind: VecKind::Conv1D,
+        in1: 4,
+        in2: 5,
+        out: 6,
+        m: 8,
+        n: 8,
+        off1: 0,
+        off2: 0,
+        off_out: 0,
+        shift: 4,
+        in1_bits: 8,
+        in2_bits: 8,
+        out_bits: 8,
+        pos: 0,
+    }));
+    let p = Program {
+        model: "e2e-conv1d".into(),
+        seed: 7,
+        tensors,
+        ops,
+        input: 0,
+        output: 6,
+    };
+    let (h, _s) = run_program(&p, &cfg())?;
+    let golden = golden_run(&p)?;
+    check_output(&h, &p, &cfg(), &golden)
+}
+
+/// Conv1D K=1 in place: the output is the x stream itself — the C read
+/// latches each row before the previous row's C write, so in place is
+/// legal for every K.
+#[test]
+fn e2e_conv1d_k1_inplace_bit_exact() -> Result<()> {
+    let (mut tensors, mut ops) = stream_base();
+    tensors.push(Tensor {
+        id: 5,
+        name: "wcv".into(),
+        rows: 1,
+        cols: 8,
+        bits: 8,
+        domain: Domain::W,
+    });
+    ops.push(PrimOp::Vec(VecOp {
+        kind: VecKind::Conv1D,
+        in1: 4,
+        in2: 5,
+        out: 4,
+        m: 8,
+        n: 8,
+        off1: 0,
+        off2: 0,
+        off_out: 0,
+        shift: 1,
+        in1_bits: 8,
+        in2_bits: 8,
+        out_bits: 8,
+        pos: 0,
+    }));
+    let p = Program {
+        model: "e2e-conv1d-k1".into(),
+        seed: 7,
+        tensors,
+        ops,
+        input: 0,
+        output: 4,
+    };
+    let (h, s) = run_program(&p, &cfg())?;
+    let cv = s
+        .uops
+        .iter()
+        .find(|u| u.kind == UopKind::VecPost && u.vec_op == VecKind::Conv1D as u8)
+        .expect("the Conv1D uop");
+    assert_eq!(cv.src, cv.dst, "K=1 in place on the x bank");
     let golden = golden_run(&p)?;
     check_output(&h, &p, &cfg(), &golden)
 }

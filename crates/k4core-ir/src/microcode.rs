@@ -30,7 +30,8 @@
 //!   0 for compute; matmuls start at C row 0).
 //! - `VEC_POST` (non-RoPE): `row_off_a` in `w1[0:16]` (dst A bank),
 //!   `row_off_asrc` in `w1[16:32]` (src A bank), `row_off_c` in
-//!   `w5[0:16]` (C banks; `w5[31:16]` must be 0).
+//!   `w5[0:16]` (C banks; `w5[23:16]` carries the `Scale` factor `u` —
+//!   0 for every other op; `w5[31:24]` must be 0).
 //! - `VEC_POST` RoPE keeps its legacy `k_t`/`k_off`/`ext_addr` uses (FREQ
 //!   class / rope_dim / pos_offset) and forces all row offsets to 0.
 //!
@@ -137,6 +138,28 @@ pub enum VecKind {
     /// as `RmsNorm`, but the COMPUTE dividend is the constant `2^40` (no
     /// `n` factor) and the `ss` floor is 1 (not `n`).
     L2Norm = 10,
+    /// Element-wise Int8 subtract, in place on the destination A bank
+    /// (`out == in2`): `y8 = clamp8(in1 − in2)` with `in1` read from the
+    /// `src` A bank and `in2` from the `dst` A bank (the exact `Add`
+    /// mirror; see `ir::fp::sub8`).
+    Sub = 11,
+    /// Element-wise Int8 scale, in place on the C bank (`src == dst`):
+    /// `y8 = clamp8(x8 · u >> 7)` with `u` the unsigned 8-bit factor in
+    /// the uop's `w5[23:16]` slot (`scale_u`; value `u/128` in [0, 2)) —
+    /// arithmetic (toward −∞) shift, see `ir::fp::scale8`. `shift` is 0.
+    Scale = 12,
+    /// Depthwise causal 1-D convolution over the m (row) axis, Int8 in /
+    /// Int8 out (see `ir::fp::conv1d`): `y[m][c] = clamp8(Σ_{j<K}
+    /// w[j][c]·x[m−j][c])` zero-padded below row 0, `K = shift` in 1..=4
+    /// (the pipe holds K−1 delay rows). `x` is a C region (`src` C bank,
+    /// the uop's `row_off_c` applies to both reads and writes), the output
+    /// a C region (`dst` C bank), and the `K×n` Int8 weight rows are
+    /// preloaded into the A bank mirrored on the `src` C bank (C0↔A0,
+    /// C1↔A1) before the first row is produced. In place (`src == dst`)
+    /// is legal for every `K`: the pipe latches the next row's x before
+    /// the previous row's y write, and the per-column delay rows hold the
+    /// pre-write values.
+    Conv1D = 13,
 }
 
 impl VecKind {
@@ -153,6 +176,9 @@ impl VecKind {
             8 => Ok(VecKind::RoPE),
             9 => Ok(VecKind::Add),
             10 => Ok(VecKind::L2Norm),
+            11 => Ok(VecKind::Sub),
+            12 => Ok(VecKind::Scale),
+            13 => Ok(VecKind::Conv1D),
             other => bail!("invalid vec op {other}"),
         }
     }
@@ -222,8 +248,12 @@ pub struct MicroOp {
     pub n_t: u8,
     /// Vector-post op selector (4 bits).
     pub vec_op: u8,
-    /// Shift parameter (ScaleShift / Softmax), 5 bits (0..=31).
+    /// Shift parameter (ScaleShift / Softmax), 5 bits (0..=31). Carries the
+    /// `Conv1D` tap count `K` (1..=4) on that op.
     pub shift: u8,
+    /// `Scale` factor `u` (unsigned 8-bit, value `u/128` in [0, 2)); 0 for
+    /// every other op (rides `w5[23:16]` on non-RoPE VEC_POST).
+    pub scale_u: u8,
     /// Byte length (DMA ops) or trip count (LOOP_BEGIN).
     pub len: u32,
     /// Offchip byte address (4-byte aligned; DMA ops) or per-iteration byte
@@ -326,6 +356,12 @@ impl MicroOp {
         self
     }
 
+    /// Set the `Scale` factor `u` (legal only on `VecKind::Scale` uops).
+    pub fn with_scale_u(mut self, v: u8) -> Self {
+        self.scale_u = v;
+        self
+    }
+
     /// The bank family a DMA op targets (0 = W, 1 = A, 2 = C).
     fn dma_family(&self) -> u8 {
         let bank = match self.kind {
@@ -395,6 +431,7 @@ impl MicroOp {
             n_t: 0,
             vec_op: 0,
             shift: 0,
+            scale_u: 0,
             len: 0,
             ext_addr: 0,
             row_off_a: 0,
@@ -502,10 +539,13 @@ impl MicroOp {
             UopKind::ComputeTile => u32::from(self.row_off_c),
             _ => u32::from(self.m_off),
         };
-        // `w5[0:16]` is the C row offset for non-RoPE VEC_POST (the high
-        // 16 bits are reserved); `ext_addr` everywhere else.
+        // `w5[0:16]` is the C row offset for non-RoPE VEC_POST;
+        // `w5[23:16]` carries the `Scale` factor `u` (0 for every other
+        // op) and `w5[31:24]` is reserved zero. `ext_addr` elsewhere.
         let w5 = match self.kind {
-            UopKind::VecPost if !self.is_rope_vec() => u32::from(self.row_off_c),
+            UopKind::VecPost if !self.is_rope_vec() => {
+                u32::from(self.row_off_c) | (u32::from(self.scale_u) << 16)
+            }
             _ => self.ext_addr,
         };
         [
@@ -570,6 +610,13 @@ impl MicroOp {
             UopKind::VecPost if !is_rope => 0,
             _ => w[5],
         };
+        // `w5[23:16]` of a non-RoPE VEC_POST carries the Scale factor `u`
+        // (the `w5[31:24]` byte stays reserved zero).
+        let scale_u = if matches!(kind, UopKind::VecPost) && !is_rope {
+            (w[5] >> 16) as u8
+        } else {
+            0
+        };
 
         if dst >= BANK_COUNT {
             bail!("uop bank id {dst} out of range");
@@ -583,11 +630,17 @@ impl MicroOp {
         if matches!(kind, UopKind::DmaLoad | UopKind::DmaStore) && ext_addr & 0x3 != 0 {
             bail!("uop ext_addr {ext_addr:#x} not 4-byte aligned");
         }
-        if matches!(kind, UopKind::VecPost) && !is_rope && w[5] >> 16 != 0 {
-            bail!(
-                "uop ext_addr high half {:#x} reserved (non-RoPE VEC_POST w5 carries the C row offset)",
-                w[5] >> 16
-            );
+        if matches!(kind, UopKind::VecPost) && !is_rope {
+            if w[5] >> 24 != 0 {
+                bail!(
+                    "uop reserved byte {:#x} must be zero (non-RoPE VEC_POST w5 \
+                     carries the C row offset and the Scale factor)",
+                    w[5] >> 24
+                );
+            }
+            if scale_u != 0 && vec_op != VecKind::Scale as u8 {
+                bail!("uop scale_u {scale_u} is only legal on the Scale op (got vec_op {vec_op})");
+            }
         }
         let _ = vec_op; // validated by the consumer (VecKind::from_u8 at decode time)
 
@@ -605,6 +658,7 @@ impl MicroOp {
             n_t,
             vec_op,
             shift,
+            scale_u,
             len,
             ext_addr,
             row_off_a,
@@ -650,6 +704,9 @@ mod tests {
                 8,
             ),
             MicroOp::vec_post_mode(BANK_C0, BANK_C0, VecKind::Softmax, VEC_FLAG_APPLY, 14, 1, 8),
+            MicroOp::vec_post(BANK_A0, BANK_A1, VecKind::Sub, 0, 8, 8),
+            MicroOp::vec_post(BANK_C0, BANK_C0, VecKind::Scale, 0, 8, 8).with_scale_u(200),
+            MicroOp::vec_post(BANK_C1, BANK_C0, VecKind::Conv1D, 4, 8, 8),
             MicroOp::loop_begin(64, 128),
             MicroOp::loop_end(),
             MicroOp::self_test(),
@@ -760,6 +817,12 @@ mod tests {
                 .with_row_off_asrc(16)
                 .with_row_off_c(24),
             MicroOp::vec_post(BANK_C0, BANK_C0, VecKind::RmsNorm, 0, 8, 8).with_row_off_c(4),
+            // Scale: row_off_c and the u factor share w5.
+            MicroOp::vec_post(BANK_C0, BANK_C0, VecKind::Scale, 0, 8, 8)
+                .with_row_off_c(6)
+                .with_scale_u(128),
+            // Conv1D: shift carries K; the C row offset applies to both banks.
+            MicroOp::vec_post(BANK_C1, BANK_C0, VecKind::Conv1D, 4, 8, 8).with_row_off_c(9),
             // RoPE keeps its legacy k_t/k_off/ext_addr fields; row offsets 0.
             {
                 let mut u = MicroOp::vec_post(BANK_A0, BANK_A0, VecKind::RoPE, 0, 8, 8);
@@ -824,10 +887,27 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_rope_vec_high_ext() {
-        // Non-RoPE VEC_POST w5 high half is reserved (C row offset is 16-bit).
+    fn scale_u_encoding() {
+        // Non-RoPE VEC_POST w5: [0:16] C row offset, [23:16] Scale u,
+        // [31:24] reserved zero.
+        let v = MicroOp::vec_post(BANK_C0, BANK_C0, VecKind::Scale, 0, 8, 8)
+            .with_row_off_c(5)
+            .with_scale_u(200);
+        let w = v.to_words();
+        assert_eq!(w[5], 5 | ((200u32) << 16));
+        let back = MicroOp::from_words(w).expect("decodes");
+        assert_eq!(back.row_off_c, 5);
+        assert_eq!(back.scale_u, 200);
+        // u = 0 (the default) encodes identically for every op.
+        let plain = MicroOp::vec_post(BANK_C0, BANK_C0, VecKind::RmsNorm, 0, 8, 8);
+        assert_eq!(plain.to_words()[5] >> 16, 0);
+        // The reserved high byte rejects.
+        let mut w = v.to_words();
+        w[5] |= 1 << 24;
+        assert!(MicroOp::from_words(w).is_err());
+        // A nonzero u is only legal on the Scale op.
         let mut w = MicroOp::vec_post(BANK_C0, BANK_C0, VecKind::RmsNorm, 0, 8, 8).to_words();
-        w[5] |= 1 << 20;
+        w[5] |= 200u32 << 16;
         assert!(MicroOp::from_words(w).is_err());
         // RoPE may use the full 32-bit ext_addr (the position offset).
         let mut rope = MicroOp::vec_post(BANK_A0, BANK_A0, VecKind::RoPE, 0, 8, 8);
@@ -841,9 +921,9 @@ mod tests {
         assert_eq!(op.vec_kind().expect("vec"), VecKind::Silu);
         let bad = MicroOp::nop();
         assert!(bad.vec_kind().is_err());
-        // corrupt the vec_op field to an invalid selector
+        // corrupt the vec_op field to an invalid selector (14 is unused)
         let mut w = op.to_words();
-        w[3] = (w[3] & 0xffff) | (0xb << 16);
+        w[3] = (w[3] & 0xffff) | (0xe << 16);
         let bad = MicroOp::from_words(w).expect("decodes (kind is valid)");
         assert!(bad.vec_kind().is_err());
     }

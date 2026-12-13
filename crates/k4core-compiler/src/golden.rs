@@ -105,109 +105,150 @@ pub fn run_all(program: &Program) -> Result<Vec<Option<Vec<i32>>>> {
                     .then(|| data[v.in2 as usize].as_ref())
                     .flatten();
                 let mut o = vec![0i32; (v.m * v.n) as usize];
-                for r in 0..v.m {
-                    match v.kind {
-                        VecKind::ScaleShift => {
-                            for j in 0..v.n {
-                                o[r as usize * v.n as usize + j as usize] = fp::scale_shift(
-                                    in1[r as usize * v.n as usize + j as usize],
-                                    u32::from(v.shift),
-                                    0,
-                                    v.out_bits,
-                                );
+                if v.kind == VecKind::Conv1D {
+                    // Depthwise causal over the m axis: the per-column
+                    // delay state spans rows, so the golden computes the
+                    // whole m x n region at once. The weights are a
+                    // W-domain tensor drawn from the first consumer's
+                    // seed (the same draw [`fill_ext`] stages).
+                    let w = vec_weight_draw(program, v.in2)?;
+                    o.copy_from_slice(&fp::conv1d(
+                        &in1[..(v.m * v.n) as usize],
+                        v.m,
+                        v.n,
+                        &w,
+                        u32::from(v.shift),
+                    ));
+                } else {
+                    for r in 0..v.m {
+                        match v.kind {
+                            VecKind::ScaleShift => {
+                                for j in 0..v.n {
+                                    o[r as usize * v.n as usize + j as usize] = fp::scale_shift(
+                                        in1[r as usize * v.n as usize + j as usize],
+                                        u32::from(v.shift),
+                                        0,
+                                        v.out_bits,
+                                    );
+                                }
                             }
-                        }
-                        // Sign-extension is the identity on the stored value.
-                        VecKind::Extend => {
-                            for j in 0..v.n {
-                                o[r as usize * v.n as usize + j as usize] =
-                                    in1[r as usize * v.n as usize + j as usize];
+                            // Sign-extension is the identity on the stored value.
+                            VecKind::Extend => {
+                                for j in 0..v.n {
+                                    o[r as usize * v.n as usize + j as usize] =
+                                        in1[r as usize * v.n as usize + j as usize];
+                                }
                             }
-                        }
-                        VecKind::Silu => {
-                            for j in 0..v.n {
-                                o[r as usize * v.n as usize + j as usize] =
-                                    fp::silu16(in1[r as usize * v.n as usize + j as usize]);
+                            VecKind::Silu => {
+                                for j in 0..v.n {
+                                    o[r as usize * v.n as usize + j as usize] =
+                                        fp::silu16(in1[r as usize * v.n as usize + j as usize]);
+                                }
                             }
-                        }
-                        VecKind::RmsNorm => {
-                            let row: Vec<i32> = (0..v.n)
-                                .map(|j| in1[r as usize * v.n as usize + j as usize])
-                                .collect();
-                            let y = fp::rmsnorm_row(&row);
-                            for j in 0..v.n {
-                                o[r as usize * v.n as usize + j as usize] = y[j as usize];
+                            VecKind::RmsNorm => {
+                                let row: Vec<i32> = (0..v.n)
+                                    .map(|j| in1[r as usize * v.n as usize + j as usize])
+                                    .collect();
+                                let y = fp::rmsnorm_row(&row);
+                                for j in 0..v.n {
+                                    o[r as usize * v.n as usize + j as usize] = y[j as usize];
+                                }
                             }
-                        }
-                        VecKind::L2Norm => {
-                            let row: Vec<i32> = (0..v.n)
-                                .map(|j| in1[r as usize * v.n as usize + j as usize])
-                                .collect();
-                            let y = fp::l2norm_row(&row);
-                            for j in 0..v.n {
-                                o[r as usize * v.n as usize + j as usize] = y[j as usize];
+                            VecKind::L2Norm => {
+                                let row: Vec<i32> = (0..v.n)
+                                    .map(|j| in1[r as usize * v.n as usize + j as usize])
+                                    .collect();
+                                let y = fp::l2norm_row(&row);
+                                for j in 0..v.n {
+                                    o[r as usize * v.n as usize + j as usize] = y[j as usize];
+                                }
                             }
-                        }
-                        VecKind::Softmax => {
-                            let row: Vec<i32> = (0..v.n)
-                                .map(|j| in1[r as usize * v.n as usize + j as usize])
-                                .collect();
-                            let y = fp::softmax_row(&row, u32::from(v.shift));
-                            for j in 0..v.n {
-                                o[r as usize * v.n as usize + j as usize] = y[j as usize];
+                            VecKind::Softmax => {
+                                let row: Vec<i32> = (0..v.n)
+                                    .map(|j| in1[r as usize * v.n as usize + j as usize])
+                                    .collect();
+                                let y = fp::softmax_row(&row, u32::from(v.shift));
+                                for j in 0..v.n {
+                                    o[r as usize * v.n as usize + j as usize] = y[j as usize];
+                                }
                             }
-                        }
-                        VecKind::Transpose => {
-                            for j in 0..v.n {
-                                o[j as usize * v.m as usize + r as usize] =
-                                    in1[r as usize * v.n as usize + j as usize];
+                            VecKind::Transpose => {
+                                for j in 0..v.n {
+                                    o[j as usize * v.m as usize + r as usize] =
+                                        in1[r as usize * v.n as usize + j as usize];
+                                }
                             }
-                        }
-                        VecKind::SwiGLU => {
-                            let in2 = in2.ok_or_else(|| {
-                                anyhow::anyhow!("op {i}: SwiGLU in2 tensor not produced")
-                            })?;
-                            for j in 0..v.n {
-                                o[r as usize * v.n as usize + j as usize] = fp::swiglu(
-                                    in1[r as usize * v.n as usize + j as usize],
-                                    in2[r as usize * v.n as usize + j as usize],
-                                );
+                            VecKind::SwiGLU => {
+                                let in2 = in2.ok_or_else(|| {
+                                    anyhow::anyhow!("op {i}: SwiGLU in2 tensor not produced")
+                                })?;
+                                for j in 0..v.n {
+                                    o[r as usize * v.n as usize + j as usize] = fp::swiglu(
+                                        in1[r as usize * v.n as usize + j as usize],
+                                        in2[r as usize * v.n as usize + j as usize],
+                                    );
+                                }
                             }
-                        }
-                        // Squared ReLU, in place on the Int8-in-C region.
-                        VecKind::Relu2 => {
-                            for j in 0..v.n {
-                                o[r as usize * v.n as usize + j as usize] = fp::relu2(
-                                    in1[r as usize * v.n as usize + j as usize],
-                                    u32::from(v.shift),
-                                );
+                            // Squared ReLU, in place on the Int8-in-C region.
+                            VecKind::Relu2 => {
+                                for j in 0..v.n {
+                                    o[r as usize * v.n as usize + j as usize] = fp::relu2(
+                                        in1[r as usize * v.n as usize + j as usize],
+                                        u32::from(v.shift),
+                                    );
+                                }
                             }
-                        }
-                        // Rotary embedding, in place: the region is the
-                        // tensor's columns off1..off1+d_h (off1 == 0 for
-                        // the per-head attention tensors), position =
-                        // row + pos.
-                        VecKind::RoPE => {
-                            let cols = in1.len() / v.m as usize;
-                            let row: Vec<i32> = (0..v.n)
-                                .map(|j| in1[r as usize * cols + v.off1 as usize + j as usize])
-                                .collect();
-                            let y = fp::rope_row(&row, r + v.pos, v.n, v.off2);
-                            for j in 0..v.n {
-                                o[r as usize * v.n as usize + j as usize] = y[j as usize];
+                            // Rotary embedding, in place: the region is the
+                            // tensor's columns off1..off1+d_h (off1 == 0 for
+                            // the per-head attention tensors), position =
+                            // row + pos.
+                            VecKind::RoPE => {
+                                let cols = in1.len() / v.m as usize;
+                                let row: Vec<i32> = (0..v.n)
+                                    .map(|j| in1[r as usize * cols + v.off1 as usize + j as usize])
+                                    .collect();
+                                let y = fp::rope_row(&row, r + v.pos, v.n, v.off2);
+                                for j in 0..v.n {
+                                    o[r as usize * v.n as usize + j as usize] = y[j as usize];
+                                }
                             }
-                        }
-                        // Residual add: out == in2, in1 from its own A bank.
-                        VecKind::Add => {
-                            let in2 = in2.ok_or_else(|| {
-                                anyhow::anyhow!("op {i}: Add in2 tensor not produced")
-                            })?;
-                            for j in 0..v.n {
-                                o[r as usize * v.n as usize + j as usize] = fp::add8(
-                                    in1[r as usize * v.n as usize + j as usize],
-                                    in2[r as usize * v.n as usize + j as usize],
-                                );
+                            // Residual add: out == in2, in1 from its own A bank.
+                            VecKind::Add => {
+                                let in2 = in2.ok_or_else(|| {
+                                    anyhow::anyhow!("op {i}: Add in2 tensor not produced")
+                                })?;
+                                for j in 0..v.n {
+                                    o[r as usize * v.n as usize + j as usize] = fp::add8(
+                                        in1[r as usize * v.n as usize + j as usize],
+                                        in2[r as usize * v.n as usize + j as usize],
+                                    );
+                                }
                             }
+                            // Residual subtract: the exact Add mirror
+                            // (y = in1 - in2, out == in2).
+                            VecKind::Sub => {
+                                let in2 = in2.ok_or_else(|| {
+                                    anyhow::anyhow!("op {i}: Sub in2 tensor not produced")
+                                })?;
+                                for j in 0..v.n {
+                                    o[r as usize * v.n as usize + j as usize] = fp::sub8(
+                                        in1[r as usize * v.n as usize + j as usize],
+                                        in2[r as usize * v.n as usize + j as usize],
+                                    );
+                                }
+                            }
+                            // In-place Int8 scale (the GDN decay image).
+                            VecKind::Scale => {
+                                for j in 0..v.n {
+                                    o[r as usize * v.n as usize + j as usize] = fp::scale8(
+                                        in1[r as usize * v.n as usize + j as usize],
+                                        v.shift,
+                                    );
+                                }
+                            }
+                            // Conv1D is handled above the row loop (its
+                            // per-column delay state spans rows).
+                            VecKind::Conv1D => {}
                         }
                     }
                 }
@@ -292,6 +333,34 @@ pub fn fill_ext(ext: &mut [u8], program: &Program, plan: &TensorPlan) -> Result<
             filled.push((mm.b, mm.b_off));
         }
     }
+
+    // Conv1D weights: a W tensor consumed only by vec ops is staged by
+    // its first consumer (the same draw the golden interpreter uses).
+    let mut vec_filled: Vec<u32> = Vec::new();
+    for op in program.ops.iter() {
+        let v = match op {
+            PrimOp::Vec(v) if v.kind == VecKind::Conv1D => v,
+            _ => continue,
+        };
+        if vec_filled.contains(&v.in2) {
+            continue;
+        }
+        let w_t = program.tensor(v.in2)?;
+        if w_t.domain != Domain::W {
+            continue;
+        }
+        let region = plan
+            .region(v.in2)
+            .ok_or_else(|| anyhow::anyhow!("no off-chip region for weight tensor {}", v.in2))?;
+        let vals = vec_weight_draw(program, v.in2)?;
+        let base = region.ext_addr as usize;
+        for (r, row) in vals.chunks(w_t.cols as usize).enumerate() {
+            for (c, val) in row.iter().enumerate() {
+                ext[base + r * region.stride as usize + c] = *val as u8;
+            }
+        }
+        vec_filled.push(v.in2);
+    }
     Ok(())
 }
 
@@ -306,6 +375,31 @@ fn first_b_consumer(program: &Program, tensor: u32, b_off: u32) -> Result<usize>
         }
     }
     bail!("weight tensor {tensor} (b_off {b_off}) has no matmul consumer")
+}
+
+/// The weight values of a W tensor consumed by a vec op (`Conv1D`
+/// weights): drawn exactly as [`fill_ext`] stages its region — from the
+/// seed of the first op that references the tensor. A tensor that is
+/// also a matmul B operand is a contradiction: the two consumers would
+/// draw different off-chip blocks.
+fn vec_weight_draw(program: &Program, tensor: u32) -> Result<Vec<i32>> {
+    let w_t = program.tensor(tensor)?;
+    let mut first_vec: Option<usize> = None;
+    for (i, op) in program.ops.iter().enumerate() {
+        match op {
+            PrimOp::MatMul(mm) if mm.b == tensor => bail!(
+                "weight tensor {tensor}: consumed by both a matmul (op {i}) \
+                 and a vec op — the two consumers draw different off-chip blocks"
+            ),
+            PrimOp::Vec(v) if v.in2 == tensor && first_vec.is_none() => {
+                first_vec = Some(i);
+            }
+            _ => {}
+        }
+    }
+    let i =
+        first_vec.ok_or_else(|| anyhow::anyhow!("weight tensor {tensor} has no vec consumer"))?;
+    Ok(weight_draw(program, i, w_t.rows, w_t.cols, Precision::Int8))
 }
 
 #[cfg(test)]
@@ -440,5 +534,236 @@ mod tests {
             want[idx] = fp::swiglu(g16, u8);
         }
         assert_eq!(got, want);
+    }
+
+    use crate::program::{MatMul, Tensor, VecOp, NO_TENSOR};
+
+    /// The shared substrate: x (8x8 A8 input) -> mm (8x8 W) -> c0 (C) ->
+    /// SS -> x8 (A8) -> Extend -> x8c (C). Ops 0..2, tensors 0..4.
+    fn stream_prefix() -> (Vec<Tensor>, Vec<PrimOp>) {
+        let ss = PrimOp::Vec(VecOp {
+            kind: VecKind::ScaleShift,
+            in1: 2,
+            in2: NO_TENSOR,
+            out: 3,
+            m: 8,
+            n: 8,
+            off1: 0,
+            off2: 0,
+            off_out: 0,
+            shift: fp::shift_to_bits(8, 8) as u8,
+            in1_bits: 32,
+            in2_bits: 0,
+            out_bits: 8,
+            pos: 0,
+        });
+        let extend = PrimOp::Vec(VecOp {
+            kind: VecKind::Extend,
+            in1: 3,
+            in2: NO_TENSOR,
+            out: 4,
+            m: 8,
+            n: 8,
+            off1: 0,
+            off2: 0,
+            off_out: 0,
+            shift: 0,
+            in1_bits: 8,
+            in2_bits: 0,
+            out_bits: 8,
+            pos: 0,
+        });
+        (
+            vec![
+                Tensor::new(0, "x", 8, 8, 8, Domain::A8),
+                Tensor::new(1, "w", 8, 8, 8, Domain::W),
+                Tensor::new(2, "c0", 8, 8, 32, Domain::C),
+                Tensor::new(3, "x8", 8, 8, 8, Domain::A8),
+                Tensor::new(4, "x8c", 8, 8, 8, Domain::C),
+            ],
+            vec![
+                PrimOp::MatMul(MatMul {
+                    a: 0,
+                    b: 1,
+                    c: 2,
+                    m: 8,
+                    n: 8,
+                    k: 8,
+                    a_off: 0,
+                    b_off: 0,
+                    c_off: 0,
+                    weight: Precision::Int8,
+                }),
+                ss,
+                extend,
+            ],
+        )
+    }
+
+    /// The quantized x8 stream (the Conv1D/Scale inputs): x -> c0 -> SS.
+    fn stream_x8(p: &Program) -> Vec<i32> {
+        let x = input_draws(p, 8, 8);
+        let c0 = naive_mm(&x, 8, &weight_draw(p, 0, 8, 8, Precision::Int8), 8, 8, 8);
+        let q = fp::shift_to_bits(8, 8);
+        c0.iter().map(|v| fp::scale_shift(*v, q, 0, 8)).collect()
+    }
+
+    /// Sub (doc §2.2): two quantized streams x8 / y8, `y8 = x8 - y8` in
+    /// place on y8 (out == in2).
+    #[test]
+    fn sub_matches_naive() {
+        let (mut tensors, mut ops) = stream_prefix();
+        tensors.extend([
+            Tensor::new(5, "w2", 8, 8, 8, Domain::W),
+            Tensor::new(6, "c1", 8, 8, 32, Domain::C),
+            Tensor::new(7, "y8", 8, 8, 8, Domain::A8),
+        ]);
+        ops.extend([
+            PrimOp::MatMul(MatMul {
+                a: 3,
+                b: 5,
+                c: 6,
+                m: 8,
+                n: 8,
+                k: 8,
+                a_off: 0,
+                b_off: 0,
+                c_off: 0,
+                weight: Precision::Int8,
+            }),
+            PrimOp::Vec(VecOp {
+                kind: VecKind::ScaleShift,
+                in1: 6,
+                in2: NO_TENSOR,
+                out: 7,
+                m: 8,
+                n: 8,
+                off1: 0,
+                off2: 0,
+                off_out: 0,
+                shift: fp::shift_to_bits(8, 8) as u8,
+                in1_bits: 32,
+                in2_bits: 0,
+                out_bits: 8,
+                pos: 0,
+            }),
+            PrimOp::Vec(VecOp {
+                kind: VecKind::Sub,
+                in1: 3,
+                in2: 7,
+                out: 7,
+                m: 8,
+                n: 8,
+                off1: 0,
+                off2: 0,
+                off_out: 0,
+                shift: 0,
+                in1_bits: 8,
+                in2_bits: 8,
+                out_bits: 8,
+                pos: 0,
+            }),
+        ]);
+        let p = Program {
+            model: "sub".into(),
+            seed: 7,
+            tensors,
+            ops,
+            input: 0,
+            output: 7,
+        };
+        let got = run(&p).expect("runs");
+        let x8 = stream_x8(&p);
+        // Ops: 0 mm, 1 SS, 2 Extend, 3 mm, 4 SS, 5 Sub — the second
+        // matmul's draw is seeded by op 3.
+        let c1 = naive_mm(&x8, 8, &weight_draw(&p, 3, 8, 8, Precision::Int8), 8, 8, 8);
+        let q = fp::shift_to_bits(8, 8);
+        let y8: Vec<i32> = c1.iter().map(|v| fp::scale_shift(*v, q, 0, 8)).collect();
+        let want: Vec<i32> = (0..64).map(|i| fp::sub8(x8[i], y8[i])).collect();
+        assert_eq!(got, want);
+    }
+
+    /// Scale (doc §2.2): in place on the Int8-in-C stream, factor
+    /// u = 200 (~1.5625x, clamps) and u = 1 (the GDN decay image: floor
+    /// of x/128, the arithmetic shift's negative-fraction behavior).
+    #[test]
+    fn scale_matches_naive() {
+        for u in [200u8, 1] {
+            let (tensors, mut ops) = stream_prefix();
+            ops.push(PrimOp::Vec(VecOp {
+                kind: VecKind::Scale,
+                in1: 4,
+                in2: NO_TENSOR,
+                out: 4,
+                m: 8,
+                n: 8,
+                off1: 0,
+                off2: 0,
+                off_out: 0,
+                shift: u,
+                in1_bits: 8,
+                in2_bits: 0,
+                out_bits: 8,
+                pos: 0,
+            }));
+            let p = Program {
+                model: "scale".into(),
+                seed: 7,
+                tensors,
+                ops,
+                input: 0,
+                output: 4,
+            };
+            let got = run(&p).expect("runs");
+            let x8c = stream_x8(&p);
+            let want: Vec<i32> = x8c.iter().map(|v| fp::scale8(*v, u)).collect();
+            assert_eq!(got, want, "u = {u}");
+        }
+    }
+
+    /// Conv1D (doc §2.2): K=4 depthwise causal over the m axis of the
+    /// Int8-in-C stream, weights a W tensor (4x8) drawn from the conv op's
+    /// seed (the first consumer); K=1 in place on the same stream.
+    #[test]
+    fn conv1d_matches_naive() {
+        for (k, in_place) in [(4u32, false), (1u32, true)] {
+            let (mut tensors, mut ops) = stream_prefix();
+            let out = if in_place { 4 } else { 6 };
+            tensors.push(Tensor::new(5, "wcv", k, 8, 8, Domain::W));
+            if !in_place {
+                tensors.push(Tensor::new(6, "yc", 8, 8, 8, Domain::C));
+            }
+            ops.push(PrimOp::Vec(VecOp {
+                kind: VecKind::Conv1D,
+                in1: 4,
+                in2: 5,
+                out,
+                m: 8,
+                n: 8,
+                off1: 0,
+                off2: 0,
+                off_out: 0,
+                shift: k as u8,
+                in1_bits: 8,
+                in2_bits: 8,
+                out_bits: 8,
+                pos: 0,
+            }));
+            let p = Program {
+                model: "conv1d".into(),
+                seed: 7,
+                tensors,
+                ops,
+                input: 0,
+                output: out,
+            };
+            let got = run(&p).expect("runs");
+            let x8c = stream_x8(&p);
+            // Ops: 0 mm, 1 SS, 2 Extend, 3 Conv1D — the weight draw is
+            // seeded by the conv op index.
+            let w = weight_draw(&p, 3, k, 8, Precision::Int8);
+            let want = fp::conv1d(&x8c, 8, 8, &w, k);
+            assert_eq!(got, want, "K = {k}, in_place = {in_place}");
+        }
     }
 }

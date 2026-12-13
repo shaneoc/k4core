@@ -325,6 +325,47 @@ pub fn vec_fit(kind: VecKind, m: u32, n: u32, cfg: &HwConfig) -> Result<()> {
                 strip(true)?;
             }
         }
+        // The exact Add mirror (two-bank A read, A write on dst).
+        VecKind::Sub => {
+            if n <= cfg.pe_rows && m <= a_depth {
+                a_rw(m, n)?;
+            } else {
+                strip(true)?;
+            }
+        }
+        // C read (Int8) -> C write (Int8), in place; the scale factor rides
+        // the uop's `scale_u` slot. Same bank geometry as Silu.
+        VecKind::Scale => strip(false)?,
+        // C read (x, `src` bank) + C write (y, `dst` bank) over the m axis,
+        // depthwise K taps (K = the uop `shift`, 1..=4 — validated by the
+        // scheduler/verify, not the fit): the `K x n` weight rows preload
+        // into the A bank mirrored on the `src` C bank, so `n <= pe_rows`
+        // (one A slice per column); `n <= pe_cols` for the C read. The
+        // delay state is per column (it cannot cross a uop launch), so the
+        // m rows must fit one C sweep; a region beyond the bank widths
+        // n-strips like the element-wise ops (the columns are independent).
+        VecKind::Conv1D => {
+            if m > c_depth {
+                bail!(
+                    "Conv1D: region rows m={m} exceed the C slice depth {c_depth} — \
+                     the per-column delay state is pipe-local (re-cleared at every \
+                     uop launch), so the m rows must fit one C sweep"
+                );
+            }
+            if n <= cfg.pe_cols && n <= cfg.pe_rows {
+                c_read(m, n)?;
+            } else if n > cfg.pe_cols {
+                strip(true)?;
+            } else {
+                bail!(
+                    "Conv1D: n={n} fits the C row (pe_cols={}) but not the A weight \
+                     row (pe_rows={}) — the weights need one A slice per column and \
+                     the bank-only C input cannot be strip-loaded",
+                    cfg.pe_cols,
+                    cfg.pe_rows
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -523,6 +564,16 @@ mod tests {
         assert!(vec_fit(VecKind::SwiGLU, 8, 512, &c).is_ok(), "strips");
         assert!(vec_fit(VecKind::Extend, 8, 512, &c).is_ok(), "strips");
         assert!(vec_fit(VecKind::Extend, 8, 8, &c).is_ok());
+        // Sub mirrors Add (A-bank geometry: n <= pe_rows single-shot).
+        assert!(vec_fit(VecKind::Sub, 8, 8, &c).is_ok());
+        assert!(vec_fit(VecKind::Sub, 8, 512, &c).is_ok(), "strips");
+        // Scale is a C-read element-wise op (strips any width).
+        assert!(vec_fit(VecKind::Scale, 8, 8, &c).is_ok());
+        assert!(vec_fit(VecKind::Scale, 8, 512, &c).is_ok(), "strips");
+        // Conv1D: the weights occupy K A rows (K <= 4 <= a_depth), so the
+        // fit is the C read width + the A row width (n <= pe_rows).
+        assert!(vec_fit(VecKind::Conv1D, 8, 8, &c).is_ok());
+        assert!(vec_fit(VecKind::Conv1D, 8, 32, &c).is_ok(), "n-strips");
 
         // Wider config: the narrow (single-uop) Softmax path needs n to fit
         // both bank widths; beyond that the wide-strip path takes over.

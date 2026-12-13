@@ -283,6 +283,61 @@ pub fn add8(a: i32, b: i32) -> i32 {
     clamp_to(clamp_to(a, 8) + clamp_to(b, 8), 8)
 }
 
+/// Element-wise Int8 subtract: `clamp8(a − b)` (the `add8` mirror; the
+/// GDN state-update `S ← S − err·kᵀ` correction, `err = pred − v`).
+pub fn sub8(a: i32, b: i32) -> i32 {
+    clamp_to(clamp_to(a, 8) - clamp_to(b, 8), 8)
+}
+
+/// Element-wise Int8 scale by an unsigned 8-bit factor:
+/// `y = clamp8(x · u >> 7)` with the arithmetic (toward −∞) shift, so the
+/// value is `x · u/128` in [−2·128, 2·128) before the Int8 clamp. `x` is
+/// clamped to the Int8 domain first, like every other C-read op; `u == 128`
+/// is the identity, `u == 0` zeros the region. The RTL lane mirrors this
+/// exactly: `clamp8(ashr(sext(x8) · zext(u), 7))`.
+pub fn scale8(x: i32, u: u8) -> i32 {
+    let x8 = clamp_to(x, 8) as i64;
+    clamp_to(((x8 * u as i64) >> 7) as i32, 8)
+}
+
+/// Depthwise causal 1-D convolution over the m (row) axis of an `m×n`
+/// Int8 region, `K` taps (1..=4): `y[m][c] = clamp8(Σ_{j<K} w[j][c] ·
+/// x[m−j][c])` with the input zero-padded below row 0 (rows `m−j < 0`
+/// contribute 0). Each column is independent; `w` is the `K×n` weight
+/// region (row-major, `w[j][c] = w[j·n + c]`). All values are clamped to
+/// the Int8 domain first; `|acc| ≤ 4·127² < 2^31`.
+pub fn conv1d(x: &[i32], m: u32, n: u32, w: &[i32], k: u32) -> Vec<i32> {
+    assert!(
+        (m * n) as usize == x.len(),
+        "conv1d: input length {} != m*n ({m}x{n})",
+        x.len()
+    );
+    assert!((1..=4).contains(&k), "conv1d: K = {k} outside 1..=4");
+    assert_eq!(
+        w.len(),
+        (k * n) as usize,
+        "conv1d: weight length {} != K*n ({k}x{n})",
+        w.len()
+    );
+    let mut y = vec![0i32; (m * n) as usize];
+    for r in 0..m as usize {
+        for c in 0..n as usize {
+            let mut acc = 0i64;
+            for j in 0..k as usize {
+                let wv = clamp_to(w[(j * n as usize) + c], 8) as i64;
+                let xv = if r >= j {
+                    clamp_to(x[(r - j) * n as usize + c], 8) as i64
+                } else {
+                    0 // zero padding below row 0
+                };
+                acc += wv * xv;
+            }
+            y[r * n as usize + c] = clamp_to(acc as i32, 8);
+        }
+    }
+    y
+}
+
 /// One RoPE row (doc §2.2/§4.3): rotate each adjacent pair (2i, 2i+1) of
 /// the `head_dim` Int8 values for `2i < rope_dim` by the position angle of
 /// intra-head pair `i`, leaving `rope_dim` and above unchanged.
@@ -575,6 +630,89 @@ mod tests {
         assert_eq!(add8(100, 100), 127, "clamps high");
         assert_eq!(add8(-100, -100), -128, "clamps low");
         assert_eq!(add8(300, 1), add8(127, 1), "inputs clamp to Int8");
+    }
+
+    #[test]
+    fn sub8_values() {
+        assert_eq!(sub8(5, 2), 3);
+        assert_eq!(sub8(-5, 2), -7);
+        assert_eq!(sub8(100, -100), 127, "200 clamps high");
+        assert_eq!(sub8(-100, 100), -128, "-200 clamps low");
+        assert_eq!(sub8(127, -128), 127, "255 clamps high");
+        assert_eq!(sub8(-128, 127), -128, "-255 clamps low");
+        assert_eq!(sub8(300, 1), sub8(127, 1), "inputs clamp to Int8");
+        assert_eq!(sub8(1, -300), sub8(1, -128), "inputs clamp to Int8");
+    }
+
+    #[test]
+    fn scale8_values() {
+        // u = 128 is the identity (128 >> 7 = 1).
+        for x in [-128i32, -100, -1, 0, 1, 100, 127] {
+            assert_eq!(scale8(x, 128), x, "identity at x={x}");
+        }
+        // u = 0 zeros the region.
+        assert_eq!(scale8(127, 0), 0);
+        assert_eq!(scale8(-128, 0), 0);
+        // Arithmetic (toward -inf) shift: negative fractions round down.
+        assert_eq!(scale8(-1, 1), -1, "floor(-1/128) = -1");
+        assert_eq!(scale8(1, 1), 0, "floor(1/128) = 0");
+        assert_eq!(scale8(-1, 127), -1, "floor(-127/128) = -1");
+        assert_eq!(
+            scale8(-127, 127),
+            -127,
+            "ashr(-16129, 7) = floor(-126.008) = -127"
+        );
+        // u = 1: value x/128 in (-1, 0] -> -1 for x < 0, 0 for x >= 0.
+        assert_eq!(scale8(-64, 1), -1);
+        assert_eq!(scale8(64, 1), 0);
+        // u = 200 (~1.5625x): 127*200 = 25400 >> 7 = 198 -> clamps to 127.
+        assert_eq!(scale8(127, 200), 127);
+        assert_eq!(scale8(-128, 200), -128, "-25600 >> 7 = -200 clamps low");
+        assert_eq!(scale8(60, 200), 93, "12000 >> 7 = 93 (no clamp)");
+        // The GDN decay range: u = g8 + 128 in [0, 128) (decay < 1).
+        assert_eq!(scale8(10, 100), 7, "1000 >> 7 = 7");
+        assert_eq!(scale8(-10, 100), -8, "ashr(-1000, 7) = floor(-7.8125) = -8");
+        // The input clamps to Int8 first (out-of-domain words read as Int8).
+        assert_eq!(scale8(300, 128), scale8(127, 128));
+        assert_eq!(scale8(-300, 128), scale8(-128, 128));
+    }
+
+    #[test]
+    fn conv1d_values() {
+        // K = 1: element-wise product with the single tap.
+        let x = [1i32, 2, 3, 4];
+        let w = [2i32];
+        assert_eq!(conv1d(&x, 4, 1, &w, 1), [2, 4, 6, 8]);
+        // K = 2, m = 2, n = 2 (x row-major: row 0 = [1, 2], row 1 = [3, 4];
+        // w[0] = [10, 1], w[1] = [1, 2]), zero padding below row 0:
+        //   y[0][0] = 10*1              = 10
+        //   y[0][1] = 1*2               = 2
+        //   y[1][0] = 10*3 + 1*1        = 31
+        //   y[1][1] = 1*4 + 2*2         = 8
+        let x = [1i32, 2, 3, 4];
+        let w = [10i32, 1, 1, 2];
+        assert_eq!(conv1d(&x, 2, 2, &w, 2), [10, 2, 31, 8]);
+        // K = 4 with mixed signs, m = 4, n = 1:
+        //   x = [1, -2, 3, -4], w = [1, 2, -3, 4]
+        //   y[0] = 1*1                      = 1
+        //   y[1] = 1*(-2) + 2*1             = 0
+        //   y[2] = 1*3 + 2*(-2) + -3*1      = -4
+        //   y[3] = 1*(-4) + 2*3 + -3*(-2) + 4*1 = 12
+        let x = [1i32, -2, 3, -4];
+        let w = [1i32, 2, -3, 4];
+        assert_eq!(conv1d(&x, 4, 1, &w, 4), [1, 0, -4, 12]);
+        // Clamp saturation: 4 * 127 * 127 = 64636 -> 127; negative -> -128.
+        let x = [127i32; 4];
+        let w = [127i32; 4];
+        assert_eq!(conv1d(&x, 4, 1, &w, 4), [127, 127, 127, 127]);
+        let x = [-128i32; 4];
+        let w = [127i32; 4];
+        assert_eq!(conv1d(&x, 4, 1, &w, 4), [-128, -128, -128, -128]);
+        // Inputs/weights clamp to Int8 first: 127 * clamp8(300) = 127 * 127
+        // = 16129 -> 127.
+        let x = [300i32, 0, 0, 0];
+        let w = [127i32];
+        assert_eq!(conv1d(&x, 4, 1, &w, 1), [127, 0, 0, 0]);
     }
 
     #[test]

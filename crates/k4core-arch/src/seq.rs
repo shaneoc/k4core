@@ -100,6 +100,8 @@ pub fn build_seq(ctx: &mut Context, uop_count: u32) -> Result<()> {
     let o_vec_rowoff_a = b.output("vec_rowoff_a", 16)?;
     let o_vec_rowoff_asrc = b.output("vec_rowoff_asrc", 16)?;
     let o_vec_rowoff_c = b.output("vec_rowoff_c", 16)?;
+    // Scale factor u (the uop's w5[23:16]; 0 for every op but Scale).
+    let o_vec_scale_u = b.output("vec_scale_u", 8)?;
     let o_dma_rowoff = b.output("dma_rowoff", 16)?;
     let o_st_go = b.output("st_go", 1)?;
     let o_st_mode = b.output("st_mode", 1)?;
@@ -108,6 +110,7 @@ pub fn build_seq(ctx: &mut Context, uop_count: u32) -> Result<()> {
 
     let z1 = b.const_("z1", Word::from_u64(0, 1))?;
     let one1 = b.const_("one1", Word::from_u64(1, 1))?;
+    let z8 = b.const_("z8", Word::from_u64(0, 8))?;
     let z16 = b.const_("z16", Word::from_u64(0, 16))?;
     let z6 = b.const_("z6", Word::from_u64(0, 6))?;
     let all6 = b.const_("all6", Word::from_u64(0x3f, 6))?;
@@ -195,7 +198,24 @@ pub fn build_seq(ctx: &mut Context, uop_count: u32) -> Result<()> {
     // ---- banks touched by this uop (6-bit mask) ----
     let m_dst = bank_mask6(&mut b, "md", &d_dst)?;
     let m_src = bank_mask6(&mut b, "ms", &d_src)?;
-    let m_vec = b.or_("m_vec", &m_dst, &m_src)?;
+    let m_vec0 = b.or_("m_vec0", &m_dst, &m_src)?;
+    // Conv1D (doc §5.2) touches a third bank: the A bank mirrored on the
+    // src C bank (C0 -> A0, C1 -> A1) holds the K weight rows (the schedule
+    // A-loads them; the V_WL preamble reads them out). The uop occupies that
+    // A bank, so a still-running weight A-load blocks the conv launch — the
+    // core's `vec_mask_q` does the reverse direction while the pipe runs.
+    let is_conv = onehot(
+        &mut b,
+        "d_isconv",
+        &d_vop,
+        u32::from(k4core_ir::microcode::VecKind::Conv1D as u8),
+    )?;
+    let d_src3m = slc(&mut b, "mdsrc3", &d_src, 0, 3)?;
+    let c2s = b.const_("mdc2", Word::from_u64(2, 3))?;
+    let d_srca = b.sub_u("mdsrca", &d_src3m, &c2s)?;
+    let m_cvta = bank_mask6(&mut b, "mcva", &d_srca)?;
+    let m_conv_a = b.mux("m_conv_a", &is_conv, &m_cvta, &z6)?;
+    let m_vec = b.or_("m_vec", &m_vec0, &m_conv_a)?;
     // COMPUTE_TILE dst is a C-bank (4|5): it reads the matching A/W pair
     // and accumulates into the C bank of the same pair.
     let dst4 = onehot(&mut b, "mdst4", &d_dst, 4)?;
@@ -456,6 +476,10 @@ pub fn build_seq(ctx: &mut Context, uop_count: u32) -> Result<()> {
     // are forced to 0.
     let rope_v = onehot(&mut b, "d_isrope", &d_vop, 8)?;
     let d_ext16 = slc(&mut b, "d_ext16", &d_ext, 0, 16)?;
+    // Scale factor u: the uop's w5[23:16] (0 for every op but Scale; RoPE
+    // keeps w5 for its pos_offset, so its u is forced to 0).
+    let d_su = slc(&mut b, "d_su", &d_ext, 16, 24)?;
+    let v_su = b.mux("vsu", &rope_v, &z8, &d_su)?;
     let v_ro_a = b.mux("vroa", &rope_v, &z16, &d_kt)?;
     let v_ro_asrc = b.mux("vroas", &rope_v, &z16, &d_stride)?;
     let v_ro_c = b.mux("vroc", &rope_v, &z16, &d_ext16)?;
@@ -465,6 +489,8 @@ pub fn build_seq(ctx: &mut Context, uop_count: u32) -> Result<()> {
     let vroas_q = b.reg_finish(h_vroas, &v_ro_asrc)?;
     let h_vroc = b.reg_new("vec_rowoff_c_q", Word::from_u64(0, 16), Some(vec_launch))?;
     let vroc_q = b.reg_finish(h_vroc, &v_ro_c)?;
+    let h_vsu = b.reg_new("vec_scale_u_q", Word::from_u64(0, 8), Some(vec_launch))?;
+    let vsu_q = b.reg_finish(h_vsu, &v_su)?;
 
     let h_aroff = b.reg_new("arr_rowoff_q", Word::from_u64(0, 16), Some(arr_launch))?;
     let aroff_q = b.reg_finish(h_aroff, &d_moff)?;
@@ -545,6 +571,7 @@ pub fn build_seq(ctx: &mut Context, uop_count: u32) -> Result<()> {
     b.drive_output(o_vec_rowoff_a, &vroa_q)?;
     b.drive_output(o_vec_rowoff_asrc, &vroas_q)?;
     b.drive_output(o_vec_rowoff_c, &vroc_q)?;
+    b.drive_output(o_vec_scale_u, &vsu_q)?;
     b.drive_output(o_dma_rowoff, &droff_q)?;
     b.drive_output(o_st_go, &st_go_q)?;
     b.drive_output(o_st_mode, &smode_q)?;
@@ -567,7 +594,7 @@ fn bank_mask6(b: &mut ModuleBuilder, base: &str, id8: &Src) -> Result<Src> {
 mod tests {
     use super::*;
     use k4core_hdl::sim::CycleSim;
-    use k4core_ir::microcode::{MicroOp, UopKind, BANK_A0, BANK_C0, FLAG_ZERO_ACC};
+    use k4core_ir::microcode::{MicroOp, UopKind, VecKind, BANK_A0, BANK_C0, FLAG_ZERO_ACC};
 
     /// Drive one uop word into the ROM via the boot-load port (1 cycle).
     fn rom_write(sim: &mut CycleSim, addr: u64, uop: &MicroOp) {
@@ -707,6 +734,70 @@ mod tests {
             }
         }
         assert!(launched, "compute launched after bank freed");
+    }
+
+    #[test]
+    fn seq_conv_blocks_on_weight_dma() {
+        // Conv1D (in place on C0) after a DMA A-load into A0 (the weight
+        // tenant's bank, mirrored on the src C bank): the conv occupies that
+        // A bank, so it must wait for the DMA (we hold dma_busy/dma_mask
+        // from the test side, as the core would while the load streams).
+        let mut ctx = Context::new();
+        build_seq(&mut ctx, 4).expect("build");
+        ctx.check().expect("check");
+        let mut sim = CycleSim::new(&ctx, SEQ).expect("sim");
+        sim.set_input("clk", &Word::from_u64(1, 1)).expect("c");
+        sim.set_input("rst_n", &Word::from_u64(1, 1)).expect("r");
+        rom_write(
+            &mut sim,
+            0,
+            &MicroOp::dma_load_shape(BANK_A0, 0x1c0, 1, 8, 8),
+        );
+        rom_write(
+            &mut sim,
+            1,
+            &MicroOp::vec_post(BANK_C0, BANK_C0, VecKind::Conv1D, 1, 8, 8),
+        );
+        rom_write(&mut sim, 2, &MicroOp::nop());
+        rom_write(&mut sim, 3, &MicroOp::halt());
+
+        sim.set_input("start", &Word::from_u64(1, 1)).expect("s");
+        sim.step();
+        sim.set_input("start", &Word::from_u64(0, 1)).expect("s");
+
+        // Wait for the DMA launch, then hold dma_busy + the A0 mask: the
+        // conv must stay parked in S_WAIT.
+        let mut dma_go = false;
+        for _ in 0..32 {
+            sim.step();
+            if sim.output("dma_go").expect("g").as_u64() == 1 {
+                dma_go = true;
+                break;
+            }
+        }
+        assert!(dma_go, "dma launched");
+        sim.set_input("dma_busy", &Word::from_u64(1, 1)).expect("b");
+        sim.set_input("dma_mask", &Word::from_u64(1u64 << u64::from(BANK_A0), 6))
+            .expect("m");
+        for _ in 0..16 {
+            sim.step();
+            assert_eq!(
+                sim.output("vec_go").expect("v").as_u64(),
+                0,
+                "conv parked on the weight A bank"
+            );
+        }
+        // Release the DMA: the conv launches.
+        sim.set_input("dma_busy", &Word::from_u64(0, 1)).expect("b");
+        sim.set_input("dma_mask", &Word::from_u64(0, 6)).expect("m");
+        let mut launched = false;
+        for _ in 0..16 {
+            sim.step();
+            if sim.output("vec_go").expect("v").as_u64() == 1 {
+                launched = true;
+            }
+        }
+        assert!(launched, "conv launched after the weight DMA completed");
     }
 
     /// Boot the seq for `ctx`, boot-load `program`, start, and run to halt.
