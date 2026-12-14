@@ -327,8 +327,10 @@ fn cmd_sim(
     let mut h = k4core_arch::Harness::new(&cfg, sched.uops.len() as u32, ext_len)?;
     fill_ext(&mut h.ext, &program, &plan)?;
     h.load_program(&sched.uops)?;
+    let t0 = std::time::Instant::now();
     h.start()?;
     h.run_to_halt(cap).context("simulation did not halt")?;
+    let sim_secs = t0.elapsed().as_secs_f64();
     let stats = h.stats()?;
 
     // 5. Bit-exact output check (hard error at the first divergence).
@@ -368,6 +370,15 @@ fn cmd_sim(
     println!(
         "  total cycles: {}   ({dse_label}compiler est {})",
         stats.cycles, sched.est_cycles
+    );
+    let sim_cps = if sim_secs > 0.0 {
+        stats.cycles as f64 / sim_secs
+    } else {
+        f64::INFINITY
+    };
+    println!(
+        "  sim speed: {:.0} cycles/s   ({:.2} s wall for the run window)",
+        sim_cps, sim_secs
     );
     println!(
         "  array utilization: {:.1}%   ({} array cycles)",

@@ -13,100 +13,376 @@
 //!
 //! Registered module boundaries guarantee that a parent only sees stable
 //! child outputs — the same values a Verilator testbench samples after the
-//! positive edge. All module structure (node lists, topological orders,
-//! instance links) is resolved once at construction, so the hot path only
-//! touches precomputed vectors.
+//! positive edge.
+//!
+//! # Compiled plan
+//!
+//! The DAG is compiled once at construction into a [`Program`]: a flat list
+//! of `Copy` instructions per instance over a preallocated arena. Every
+//! signal read is a pre-resolved arena slot ([`SrcRef`]); register, SRAM
+//! `rdata`, and FIFO output state is *mirrored* into the arena at the start
+//! of each settle, so every instruction source read is a uniform arena read
+//! (no per-read cloning or slicing allocation). The clock edge is a two-phase
+//! plan/apply over preallocated plan arrays: the plan reads the settled
+//! arena (which stays frozen until the apply phase finishes), so register
+//! updates remain atomic across nodes and instances exactly like the
+//! concurrent `always_ff` evaluation they model. `step` performs no heap
+//! allocation.
 
 use crate::ir::{
-    Context, Node, Op, Src, SIG_FIFO_IN_READY, SIG_FIFO_OUT_DATA, SIG_FIFO_OUT_VALID, SIG_OUT,
-    SIG_SRAM_MBIST_RDATA, SIG_SRAM_RDATA_COMB,
+    Context, Module, Node, Op, Src, SIG_FIFO_IN_READY, SIG_FIFO_OUT_DATA, SIG_FIFO_OUT_VALID,
+    SIG_OUT, SIG_SRAM_MBIST_RDATA, SIG_SRAM_RDATA_COMB,
 };
 use crate::word::{chunks_for, width_mask, Word};
-use anyhow::{bail, Result};
+use anyhow::{bail, ensure, Result};
 use std::collections::BTreeMap;
 
-/// Per-node SRAM state (dense: empty for non-SRAM nodes).
-#[derive(Debug, Default)]
-struct SramState {
-    mem: Vec<Vec<u64>>,
-    rdata: Vec<u64>,
+// ---- compiled program (immutable after `CycleSim::new`) ----
+
+/// Sentinel arena offset ("no slot").
+const NONE: u32 = u32::MAX;
+
+/// A pre-resolved reference to an arena slot: the full signal lives at
+/// `arena[off .. off + chunks_for(w)]`; the value read is bits `[lo, hi)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SrcRef {
+    off: u32,
+    /// Full signal width in bits (bounds the slot).
+    w: u32,
+    lo: u32,
+    hi: u32,
 }
 
-/// Per-node FIFO state (dense: empty for non-FIFO nodes).
-#[derive(Debug, Default)]
-struct FifoState {
-    q: Vec<Vec<u64>>,
-    /// Wire snapshots resolved during the combinational phase.
-    in_valid: bool,
-    in_data: Vec<u64>,
-    out_ready: bool,
+impl SrcRef {
+    const DUMMY: SrcRef = SrcRef {
+        off: 0,
+        w: 0,
+        lo: 0,
+        hi: 0,
+    };
+
+    /// Number of 64-bit chunks the `[lo, hi)` slice occupies.
+    fn chunks(self) -> usize {
+        chunks_for(self.hi.saturating_sub(self.lo).max(1))
+    }
 }
 
-/// Edge actions resolved from the pre-edge state (dense per node).
-#[derive(Debug, Clone)]
-struct EdgePlan {
-    /// New value for Reg nodes (None = hold); applied unless in reset.
-    reg_new: Vec<Option<Vec<u64>>>,
-    /// (ren, raddr, wen, waddr, wdata) for SRAM nodes.
-    sram_act: Vec<(bool, u64, bool, u64, Vec<u64>)>,
-    /// (pop, push, data) for FIFO nodes.
-    fifo_act: Vec<(bool, bool, Vec<u64>)>,
-}
-
-/// How an instance's `rst_n` input is driven.
+/// One compiled instruction. `Copy` — the interpreter walks a flat slice.
 #[derive(Debug, Clone, Copy)]
-enum RstDrive {
-    /// No reset port (pure-comb module): never in reset.
-    None,
-    /// Top instance: from the simulator's primary inputs (port id).
-    Top(u32),
-    /// Child instance: driven by a parent's combinational logic.
-    Parent { pinst: usize, pnode: u32, port: u32 },
+enum Instr {
+    /// Evaluate an `Op` node: slice the (up to 3) inputs into the work
+    /// buffers and evaluate into the node's arena slot.
+    Op {
+        op: Op,
+        width: u32,
+        out: u32,
+        n_in: u8,
+        in0: SrcRef,
+        in1: SrcRef,
+        in2: SrcRef,
+    },
+    /// Combinational ROM lookup: `out = data[index]` (OOB index reads 0).
+    Rom {
+        data_off: u32,
+        data_len: u32,
+        width: u32,
+        out: u32,
+        idx: SrcRef,
+    },
+    /// Materialize the zero-latency SRAM read `mem[raddr]` into the node's
+    /// comb-read slot (OOB address reads zeros). Inserted only when some
+    /// node reads `SIG_SRAM_RDATA_COMB` of this SRAM; sits at the SRAM's
+    /// topological position (after `raddr` settles, before its consumers).
+    SramComb {
+        mem_base: u32,
+        stride: u32,
+        rows: u32,
+        raddr: SrcRef,
+        out: u32,
+    },
+    /// Drive the child instance's input ports from the parent's signals,
+    /// then run the child's instruction stream.
+    Inst {
+        child: u32,
+        conns_off: u32,
+        conns_len: u32,
+    },
 }
 
-/// One module instance (structure precomputed, state dense per node).
-#[derive(Debug)]
-struct Inst {
-    /// Topological node order for this module.
-    order: Vec<u32>,
-    /// Cloned nodes (hot path never touches the `Context`).
-    nodes: Vec<Node>,
-    /// Per child input port id: (parent instance, parent node) that drives it
-    /// (unused for the top instance).
-    port_src: Vec<(usize, usize)>,
-    /// Combinational outputs per node.
-    comb: Vec<Vec<u64>>,
-    /// Register values per node (Reg nodes only; empty otherwise).
-    regs: Vec<Vec<u64>>,
-    /// Reset values per node (parallel to `regs`).
-    resets: Vec<Vec<u64>>,
-    srams: Vec<SramState>,
-    fifos: Vec<FifoState>,
-    /// For Instance nodes: index of the child instance.
-    inst_child: Vec<Option<usize>>,
-    /// For Instance nodes: the child's output drivers (child coordinates).
-    child_out_drivers: Vec<Vec<Src>>,
-    /// For Instance nodes: driving values, indexed by child input port id.
-    child_drv: Vec<Vec<Vec<u64>>>,
-    /// For Instance nodes: resolved (port id, src) connections.
-    child_conns: Vec<Vec<(u32, Src)>>,
-    rst: RstDrive,
+/// One resolved instance connection: write the parent signal into the
+/// child's input-port arena slot (widths match — the builder enforces).
+#[derive(Debug, Clone, Copy)]
+struct Conn {
+    dst: u32,
+    sr: SrcRef,
 }
+
+/// One per-settle state mirror item: copy (or compute) a state-derived
+/// value into its arena slot before the instructions run.
+#[derive(Debug, Clone, Copy)]
+enum MirrorItem {
+    Regs {
+        st: u32,
+        ar: u32,
+        len: u32,
+    },
+    Rdata {
+        st: u32,
+        ar: u32,
+        len: u32,
+    },
+    FifoReady {
+        f: usize,
+        depth: u32,
+        ar: u32,
+    },
+    FifoValid {
+        f: usize,
+        ar: u32,
+    },
+    FifoData {
+        f: usize,
+        ring_base: u32,
+        stride: u32,
+        ar: u32,
+        len: u32,
+    },
+}
+
+/// Per-Reg edge metadata (plan/apply + reset).
+#[derive(Debug, Clone, Copy)]
+struct RegMeta {
+    inst: usize,
+    /// State region (persistent register value).
+    st: u32,
+    len: u32,
+    /// DUT input, read from the (frozen) arena at apply time.
+    input: SrcRef,
+    en: Option<SrcRef>,
+    reset_off: u32,
+}
+
+/// Per-SRAM edge metadata.
+#[derive(Debug, Clone, Copy)]
+struct SramMeta {
+    inst: usize,
+    rdata_off: u32,
+    rdata_len: u32,
+    mem_base: u32,
+    stride: u32,
+    rows: u32,
+    cols: u32,
+    wen: SrcRef,
+    waddr: SrcRef,
+    wdata: SrcRef,
+    ren: SrcRef,
+    raddr: SrcRef,
+    mbist_en: SrcRef,
+    mbist_wen: SrcRef,
+    mbist_waddr: SrcRef,
+    mbist_wdata: SrcRef,
+    mbist_raddr: SrcRef,
+}
+
+/// Per-FIFO edge metadata.
+#[derive(Debug, Clone, Copy)]
+struct FifoMeta {
+    inst: usize,
+    depth: u32,
+    in_valid: SrcRef,
+    out_ready: SrcRef,
+    in_data: SrcRef,
+    ring_base: u32,
+    stride: u32,
+}
+
+/// How a top output port resolves into [`State`] (post-edge). `Context::check`
+/// guarantees every output is driven by a registered boundary, followed
+/// through any number of instance boundaries.
+#[derive(Debug, Clone, Copy)]
+enum OutSrc {
+    Reg {
+        st: u32,
+        len: u32,
+    },
+    Rdata {
+        st: u32,
+        len: u32,
+    },
+    FifoReady {
+        f: usize,
+        depth: u32,
+    },
+    FifoValid {
+        f: usize,
+    },
+    FifoData {
+        f: usize,
+        ring_base: u32,
+        stride: u32,
+    },
+}
+
+/// Per-instance compiled data.
+#[derive(Debug)]
+struct InstProg {
+    /// Instructions in topological node order.
+    stream: Vec<Instr>,
+    /// Arena slot holding this instance's `rst_n` level; `NONE` = the module
+    /// has no reset port (never in reset).
+    rst_slot: u32,
+    /// Regs cleared by async reset: (state off, reset-values off, len).
+    resets: Vec<(u32, u32, u32)>,
+    /// SRAM `rdata` registers cleared by async reset: (state off, len).
+    rdata_clears: Vec<(u32, u32)>,
+    /// FIFO indices whose ring empties on async reset.
+    fifo_clears: Vec<usize>,
+}
+
+/// The immutable compiled program + arena/state layout.
+#[derive(Debug)]
+struct Program {
+    top: String,
+    top_idx: usize,
+    in_names: Vec<String>,
+    in_widths: Vec<u32>,
+    /// Top input arena slots (written directly by `set_input`).
+    in_slots: Vec<u32>,
+    in_idx: BTreeMap<String, u32>,
+    out_names: Vec<String>,
+    out_widths: Vec<u32>,
+    out_srcs: Vec<OutSrc>,
+    out_idx: BTreeMap<String, u32>,
+    insts: Vec<InstProg>,
+    /// Per-settle mirror items (all instances, flat).
+    mirror: Vec<MirrorItem>,
+    regs: Vec<RegMeta>,
+    srams: Vec<SramMeta>,
+    fifos: Vec<FifoMeta>,
+    conns: Vec<Conn>,
+    rom_data: Vec<u64>,
+    reset_vals: Vec<u64>,
+    /// Const pre-fill: (arena slot, const_data off, len).
+    const_fill: Vec<(u32, u32, u32)>,
+    const_data: Vec<u64>,
+    arena_len: u32,
+    regs_len: u32,
+    rdata_len: u32,
+    mem_len: u32,
+    fifo_data_len: u32,
+    /// Scratch sizing: widest signal seen (in 64-bit chunks).
+    max_chunks: usize,
+}
+
+// ---- mutable state ----
+
+/// Resolved SRAM edge action (plan phase → apply phase).
+#[derive(Debug, Clone, Copy)]
+struct SramPlan {
+    ren: bool,
+    raddr: u64,
+    wen: bool,
+    waddr: u64,
+    /// Write data — an arena slot; the arena is frozen between plan and
+    /// apply, so no copy is needed here.
+    wdata: SrcRef,
+}
+
+/// Resolved FIFO edge action.
+#[derive(Debug, Clone, Copy)]
+struct FifoPlan {
+    pop: bool,
+    push: bool,
+    /// Push data — an arena slot (frozen until apply).
+    data: SrcRef,
+}
+
+/// All mutable simulator state (arena + persistent state + plans + scratch).
+/// Everything is preallocated at construction; `step` never allocates.
+#[derive(Debug)]
+struct State {
+    /// Flat arena: combinational outputs, state mirrors, port slots.
+    arena: Vec<u64>,
+    /// Persistent register values (flat, per-`RegMeta`).
+    regs: Vec<u64>,
+    /// Persistent SRAM `rdata` registers (flat, per-`SramMeta`).
+    rdata: Vec<u64>,
+    /// Persistent SRAM memories (flat rows of `stride` chunks).
+    mem: Vec<u64>,
+    /// Persistent FIFO rings (flat, `depth * stride` per FIFO).
+    fifo_data: Vec<u64>,
+    fifo_head: Vec<u32>,
+    fifo_count: Vec<u32>,
+    /// `rst_n` level per instance (true = not in reset), refreshed after
+    /// each settle.
+    rst_level: Vec<bool>,
+    /// Regs whose enable was high at plan time.
+    reg_dirty: Vec<bool>,
+    sram_plan: Vec<SramPlan>,
+    fifo_plan: Vec<FifoPlan>,
+    /// Per-instruction-slot input scratch (op inputs are sliced here).
+    work0: Vec<u64>,
+    work1: Vec<u64>,
+    work2: Vec<u64>,
+    /// `mul` magnitude scratch.
+    mag: Vec<u64>,
+    /// `mul` accumulator scratch.
+    acc: Vec<u128>,
+}
+
+impl State {
+    fn new(p: &Program) -> State {
+        let mc = p.max_chunks;
+        let mut st = State {
+            arena: vec![0; p.arena_len as usize],
+            regs: vec![0; p.regs_len as usize],
+            rdata: vec![0; p.rdata_len as usize],
+            mem: vec![0; p.mem_len as usize],
+            fifo_data: vec![0; p.fifo_data_len as usize],
+            fifo_head: vec![0; p.fifos.len()],
+            fifo_count: vec![0; p.fifos.len()],
+            rst_level: vec![true; p.insts.len()],
+            reg_dirty: vec![false; p.regs.len()],
+            sram_plan: vec![
+                SramPlan {
+                    ren: false,
+                    raddr: 0,
+                    wen: false,
+                    waddr: 0,
+                    wdata: SrcRef::DUMMY,
+                };
+                p.srams.len()
+            ],
+            fifo_plan: vec![
+                FifoPlan {
+                    pop: false,
+                    push: false,
+                    data: SrcRef::DUMMY,
+                };
+                p.fifos.len()
+            ],
+            work0: vec![0; mc],
+            work1: vec![0; mc],
+            work2: vec![0; mc],
+            mag: vec![0; 2 * mc + 2],
+            acc: vec![0u128; 2 * mc + 2],
+        };
+        // Registers start at their reset values (async reset is asserted
+        // before the first edge, and `output` may be read before any step).
+        for m in &p.regs {
+            let (s, l, r) = (m.st as usize, m.len as usize, m.reset_off as usize);
+            st.regs[s..s + l].copy_from_slice(&p.reset_vals[r..r + l]);
+        }
+        st
+    }
+}
+
+// ---- public simulator ----
 
 /// Cycle-accurate simulator over a built [`Context`].
 pub struct CycleSim {
-    top: String,
-    insts: Vec<Inst>,
-    top_idx: usize,
-    /// Top primary input chunks, indexed by port id.
-    top_inputs: Vec<Vec<u64>>,
-    top_input_names: Vec<String>,
-    top_input_idx: BTreeMap<String, u32>,
-    top_input_widths: Vec<u32>,
-    top_output_names: Vec<String>,
-    top_out_idx: BTreeMap<String, u32>,
-    top_out_drivers: Vec<Src>,
-    top_out_widths: Vec<u32>,
+    prog: Program,
+    st: State,
 }
 
 impl CycleSim {
@@ -114,92 +390,67 @@ impl CycleSim {
     /// [`Context::check`].
     pub fn new(ctx: &Context, top: &str) -> Result<Self> {
         ctx.check()?;
-        let top_mod = ctx.require(top)?;
-        let mut insts = Vec::new();
-        let top_idx = build_inst(ctx, top, None, &mut insts)?;
-
-        let mut top_inputs = Vec::new();
-        let mut top_input_names = Vec::new();
-        let mut top_input_idx = BTreeMap::new();
-        let mut top_input_widths = Vec::new();
-        for (i, p) in top_mod.inputs.iter().enumerate() {
-            top_inputs.push(vec![0; chunks_for(p.width)]);
-            top_input_names.push(p.name.clone());
-            top_input_idx.insert(p.name.clone(), i as u32);
-            top_input_widths.push(p.width);
+        let prog = compile(ctx, top)?;
+        let mut st = State::new(&prog);
+        // Const nodes are pre-initialized once (no per-cycle work).
+        for &(slot, off, len) in &prog.const_fill {
+            let (s, o, l) = (slot as usize, off as usize, len as usize);
+            st.arena[s..s + l].copy_from_slice(&prog.const_data[o..o + l]);
         }
-        let mut top_output_names = Vec::new();
-        let mut top_out_idx = BTreeMap::new();
-        let mut top_out_drivers = Vec::new();
-        let mut top_out_widths = Vec::new();
-        for (i, p) in top_mod.outputs.iter().enumerate() {
-            top_output_names.push(p.name.clone());
-            top_out_idx.insert(p.name.clone(), i as u32);
-            top_out_drivers.push(*top_mod.output_driver(i as u32));
-            top_out_widths.push(p.width);
-        }
-
-        Ok(CycleSim {
-            top: top.into(),
-            insts,
-            top_idx,
-            top_inputs,
-            top_input_names,
-            top_input_idx,
-            top_input_widths,
-            top_output_names,
-            top_out_idx,
-            top_out_drivers,
-            top_out_widths,
-        })
+        Ok(CycleSim { prog, st })
     }
 
     pub fn top(&self) -> &str {
-        &self.top
+        &self.prog.top
     }
 
     /// Top input ports as (name, width).
     pub fn input_ports(&self) -> Vec<(String, u32)> {
-        self.top_input_widths
+        self.prog
+            .in_names
             .iter()
-            .enumerate()
-            .map(|(i, w)| (self.top_input_names[i].clone(), *w))
+            .zip(self.prog.in_widths.iter())
+            .map(|(n, w)| (n.clone(), *w))
             .collect()
     }
 
     /// Top output ports as (name, width).
     pub fn output_ports(&self) -> Vec<(String, u32)> {
-        self.top_out_widths
+        self.prog
+            .out_names
             .iter()
-            .enumerate()
-            .map(|(i, w)| (self.top_output_names[i].clone(), *w))
+            .zip(self.prog.out_widths.iter())
+            .map(|(n, w)| (n.clone(), *w))
             .collect()
     }
 
     /// Set a top primary input (truncated / zero-extended to the port width).
     pub fn set_input(&mut self, name: &str, value: &Word) -> Result<()> {
         let i = *self
-            .top_input_idx
+            .prog
+            .in_idx
             .get(name)
-            .ok_or_else(|| anyhow::anyhow!("no top input `{name}`"))?;
-        let entry = &mut self.top_inputs[i as usize];
-        for c in entry.iter_mut() {
-            *c = 0;
-        }
-        let n = entry.len().min(value.chunks.len());
-        entry[..n].copy_from_slice(&value.chunks[..n]);
+            .ok_or_else(|| anyhow::anyhow!("no top input `{name}`"))? as usize;
+        let off = self.prog.in_slots[i] as usize;
+        let n = chunks_for(self.prog.in_widths[i]);
+        let slot = &mut self.st.arena[off..off + n];
+        slot.fill(0);
+        let k = n.min(value.chunks.len());
+        slot[..k].copy_from_slice(&value.chunks[..k]);
         Ok(())
     }
 
     /// Set a top primary input from a u64 (masked to the port width).
     pub fn set_input_u64(&mut self, name: &str, value: u64) -> Result<()> {
         let i = *self
-            .top_input_idx
+            .prog
+            .in_idx
             .get(name)
-            .ok_or_else(|| anyhow::anyhow!("no top input `{name}`"))?;
-        let entry = &mut self.top_inputs[i as usize];
-        entry[0] = value & width_mask(self.top_input_widths[i as usize]);
-        for c in entry[1..].iter_mut() {
+            .ok_or_else(|| anyhow::anyhow!("no top input `{name}`"))? as usize;
+        let off = self.prog.in_slots[i] as usize;
+        let n = chunks_for(self.prog.in_widths[i]);
+        self.st.arena[off] = value & width_mask(self.prog.in_widths[i]);
+        for c in self.st.arena[off + 1..off + n].iter_mut() {
             *c = 0;
         }
         Ok(())
@@ -207,503 +458,1090 @@ impl CycleSim {
 
     /// Read a top output (registered, full width). `None` for unknown names.
     pub fn output(&self, name: &str) -> Option<Word> {
-        let i = *self.top_out_idx.get(name)? as usize;
-        let chunks = self.sig_full(self.top_idx, &self.top_out_drivers[i]);
+        let i = *self.prog.out_idx.get(name)? as usize;
+        let chunks = match self.prog.out_srcs[i] {
+            OutSrc::Reg { st, len } => {
+                self.st.regs[st as usize..st as usize + len as usize].to_vec()
+            }
+            OutSrc::Rdata { st, len } => {
+                self.st.rdata[st as usize..st as usize + len as usize].to_vec()
+            }
+            OutSrc::FifoReady { f, depth } => vec![u64::from(self.st.fifo_count[f] < depth)],
+            OutSrc::FifoValid { f } => vec![u64::from(self.st.fifo_count[f] > 0)],
+            OutSrc::FifoData {
+                f,
+                ring_base,
+                stride,
+            } => {
+                if self.st.fifo_count[f] == 0 {
+                    vec![0; stride as usize]
+                } else {
+                    let h = self.st.fifo_head[f] as usize;
+                    let b = ring_base as usize + h * stride as usize;
+                    self.st.fifo_data[b..b + stride as usize].to_vec()
+                }
+            }
+        };
         Some(Word {
             chunks,
-            width: self.top_out_widths[i],
+            width: self.prog.out_widths[i],
         })
     }
 
     /// Advance one clock cycle (see the module docs for the phase order).
     pub fn step(&mut self) {
-        self.eval_comb(self.top_idx);
-        if self.apply_reset() {
-            self.eval_comb(self.top_idx);
+        // Combinational settle (state mirrored into the arena first).
+        mirror(&self.prog, &mut self.st);
+        run_inst(&self.prog, &mut self.st, self.prog.top_idx);
+        // Async reset: instances with `rst_n` low clear their state; if any
+        // did, the network settles again (and the edge reset levels are the
+        // post-re-settle ones).
+        rst_levels(&self.prog, &mut self.st);
+        if apply_reset(&self.prog, &mut self.st) {
+            mirror(&self.prog, &mut self.st);
+            run_inst(&self.prog, &mut self.st, self.prog.top_idx);
+            rst_levels(&self.prog, &mut self.st);
         }
-        self.edge();
+        // Clock edge: two-phase plan/apply over the frozen arena.
+        edge(&self.prog, &mut self.st);
     }
+}
 
-    // ---- internals ----
+// ---- runtime phases ----
 
-    /// Evaluate the combinational network of one instance (and its children).
-    fn eval_comb(&mut self, inst: usize) {
-        let order = self.insts[inst].order.clone();
-        for node_id in order {
-            match &self.insts[inst].nodes[node_id as usize] {
-                Node::Op {
-                    op, width, inputs, ..
-                } => {
-                    let op = *op;
-                    let width = *width;
-                    let inputs: Vec<Src> = inputs.clone();
-                    let ins: Vec<Vec<u64>> = inputs.iter().map(|s| self.slice(inst, *s)).collect();
-                    let out = &mut self.insts[inst].comb[node_id as usize];
-                    eval_op(op, width, out, &ins);
-                }
-                Node::Const { value, .. } => {
-                    let value = value.clone();
-                    let out = &mut self.insts[inst].comb[node_id as usize];
-                    let n = out.len().min(value.chunks.len());
-                    out[..n].copy_from_slice(&value.chunks[..n]);
-                }
-                Node::Rom { data, index, .. } => {
-                    // Combinational: mem-less lookup, evaluated in topo order
-                    // (the index is settled before this node).
-                    let index = *index;
-                    let idx = self.slice(inst, index).first().copied().unwrap_or(0);
-                    let entry = data.get(idx as usize).copied().unwrap_or(0);
-                    let out = &mut self.insts[inst].comb[node_id as usize];
-                    for c in out.iter_mut() {
-                        *c = 0;
-                    }
-                    if !out.is_empty() {
-                        out[0] = entry;
-                    }
-                }
-                Node::StreamFifo { wires, .. } => {
-                    let wires = *wires;
-                    let in_valid = self
-                        .slice(inst, wires.in_valid)
-                        .first()
-                        .copied()
-                        .unwrap_or(0)
-                        != 0;
-                    let out_ready = self
-                        .slice(inst, wires.out_ready)
-                        .first()
-                        .copied()
-                        .unwrap_or(0)
-                        != 0;
-                    let in_data = self.slice(inst, wires.in_data);
-                    let f = &mut self.insts[inst].fifos[node_id as usize];
-                    f.in_valid = in_valid;
-                    f.out_ready = out_ready;
-                    f.in_data = in_data;
-                }
-                Node::Instance { .. } => {
-                    let conns = self.insts[inst].child_conns[node_id as usize].clone();
-                    let cinst = match self.insts[inst].inst_child[node_id as usize] {
-                        Some(c) => c,
-                        // unreachable for a checked context
-                        None => return,
-                    };
-                    for (pid, src) in &conns {
-                        let val = self.slice(inst, *src);
-                        self.insts[inst].child_drv[node_id as usize][*pid as usize] = val;
-                    }
-                    self.eval_comb(cinst);
-                }
-                Node::Reg { .. } | Node::Sram1Rw { .. } => {}
+/// Mirror state-derived values (regs, SRAM `rdata`, FIFO outputs) into the
+/// arena so every instruction source read is a uniform arena read.
+fn mirror(prog: &Program, st: &mut State) {
+    for m in &prog.mirror {
+        match *m {
+            MirrorItem::Regs { st: s, ar, len } => {
+                let (s, ar, len) = (s as usize, ar as usize, len as usize);
+                st.arena[ar..ar + len].copy_from_slice(&st.regs[s..s + len]);
             }
-        }
-    }
-
-    /// Apply async reset to every instance whose `rst_n` is low.
-    /// Returns true if any state was cleared (the comb network must settle again).
-    fn apply_reset(&mut self) -> bool {
-        let mut any = false;
-        for inst in 0..self.insts.len() {
-            if !self.rst_level(inst) {
-                any = true;
-                let i = &mut self.insts[inst];
-                for node_id in 0..i.nodes.len() {
-                    if !i.resets[node_id].is_empty() {
-                        i.regs[node_id].clone_from(&i.resets[node_id]);
-                    }
-                    if !i.srams[node_id].rdata.is_empty() {
-                        i.srams[node_id].rdata.fill(0);
-                    }
-                    if !i.fifos[node_id].q.is_empty() {
-                        i.fifos[node_id].q.clear();
-                    }
-                }
+            MirrorItem::Rdata { st: s, ar, len } => {
+                let (s, ar, len) = (s as usize, ar as usize, len as usize);
+                st.arena[ar..ar + len].copy_from_slice(&st.rdata[s..s + len]);
             }
-        }
-        any
-    }
-
-    /// Apply the clock edge to every instance.
-    ///
-    /// Two-phase: all edge actions are resolved from the pre-edge state first
-    /// (like the concurrent `always_ff` evaluation in RTL), then applied.
-    /// This keeps register updates atomic across nodes and instances.
-    fn edge(&mut self) {
-        let mut plans: Vec<EdgePlan> = Vec::with_capacity(self.insts.len());
-        for inst in 0..self.insts.len() {
-            plans.push(self.plan_edge(inst));
-        }
-        for (inst, plan) in (0..self.insts.len()).zip(plans.iter()) {
-            self.apply_edge(inst, plan.clone());
-        }
-    }
-
-    /// Resolve every edge action for one instance from the pre-edge state.
-    fn plan_edge(&self, inst: usize) -> EdgePlan {
-        let n = self.insts[inst].nodes.len();
-        let mut plan = EdgePlan {
-            reg_new: vec![None; n],
-            sram_act: vec![(false, 0, false, 0, Vec::new()); n],
-            fifo_act: vec![(false, false, Vec::new()); n],
-        };
-        for node_id in 0..n as u32 {
-            match &self.insts[inst].nodes[node_id as usize] {
-                Node::Reg { input, enable, .. } => {
-                    let en = match *enable {
-                        Some(e) => self.slice(inst, e).first().copied().unwrap_or(0) != 0,
-                        None => true,
-                    };
-                    if en {
-                        let input = *input;
-                        plan.reg_new[node_id as usize] = Some(self.slice(inst, input));
-                    }
-                }
-                Node::Sram1Rw { wires, .. } => {
-                    let wires = *wires;
-                    let wen = self.slice(inst, wires.wen).first().copied().unwrap_or(0) != 0;
-                    let ren = self.slice(inst, wires.ren).first().copied().unwrap_or(0) != 0;
-                    let mbist_en = self
-                        .slice(inst, wires.mbist_en)
-                        .first()
-                        .copied()
-                        .unwrap_or(0)
-                        != 0;
-                    let act = if mbist_en {
-                        (
-                            true,
-                            self.addr_of(inst, wires.mbist_raddr),
-                            self.slice(inst, wires.mbist_wen)
-                                .first()
-                                .copied()
-                                .unwrap_or(0)
-                                != 0,
-                            self.addr_of(inst, wires.mbist_waddr),
-                            self.slice(inst, wires.mbist_wdata),
-                        )
-                    } else {
-                        (
-                            ren,
-                            self.addr_of(inst, wires.raddr),
-                            wen,
-                            self.addr_of(inst, wires.waddr),
-                            self.slice(inst, wires.wdata),
-                        )
-                    };
-                    plan.sram_act[node_id as usize] = act;
-                }
-                Node::StreamFifo { depth, .. } => {
-                    let depth = *depth;
-                    let f = &self.insts[inst].fifos[node_id as usize];
-                    // in_ready is pre-edge occupancy (matches the RTL primitive)
-                    let in_ready = f.q.len() < depth as usize;
-                    let push = f.in_valid && in_ready;
-                    let pop = !f.q.is_empty() && f.out_ready;
-                    plan.fifo_act[node_id as usize] = (pop, push, f.in_data.clone());
-                }
-                Node::Op { .. } | Node::Const { .. } | Node::Rom { .. } | Node::Instance { .. } => {
-                }
+            MirrorItem::FifoReady { f, depth, ar } => {
+                st.arena[ar as usize] = u64::from(st.fifo_count[f] < depth);
             }
-        }
-        plan
-    }
-
-    /// Apply a resolved edge plan to one instance.
-    fn apply_edge(&mut self, inst: usize, plan: EdgePlan) {
-        let rst = self.rst_level(inst);
-        let i = &mut self.insts[inst];
-        for node_id in 0..i.nodes.len() as u32 {
-            match &i.nodes[node_id as usize] {
-                Node::Reg { .. } => {
-                    if !rst {
-                        i.regs[node_id as usize].clone_from(&i.resets[node_id as usize]);
-                    } else if let Some(v) = &plan.reg_new[node_id as usize] {
-                        i.regs[node_id as usize].clone_from(v);
-                    }
-                }
-                Node::Sram1Rw { cols, .. } => {
-                    let cols = *cols;
-                    let (ren_e, raddr, wen_e, waddr, wdata) =
-                        plan.sram_act[node_id as usize].clone();
-                    let s = &mut i.srams[node_id as usize];
-                    if !rst {
-                        s.rdata.fill(0);
-                    } else {
-                        // read (old value) before write
-                        if ren_e {
-                            s.rdata.clone_from(&s.mem[raddr as usize]);
-                        }
-                        if wen_e {
-                            s.mem[waddr as usize] = truncate(wdata, cols);
-                        }
-                    }
-                }
-                Node::StreamFifo { .. } => {
-                    let (pop, push, data) = plan.fifo_act[node_id as usize].clone();
-                    let f = &mut i.fifos[node_id as usize];
-                    if !rst {
-                        f.q.clear();
-                    } else {
-                        if pop {
-                            f.q.remove(0);
-                        }
-                        if push {
-                            f.q.push(data);
-                        }
-                    }
-                }
-                Node::Op { .. } | Node::Const { .. } | Node::Rom { .. } | Node::Instance { .. } => {
-                }
+            MirrorItem::FifoValid { f, ar } => {
+                st.arena[ar as usize] = u64::from(st.fifo_count[f] > 0);
             }
-        }
-    }
-
-    fn rst_level(&self, inst: usize) -> bool {
-        match self.insts[inst].rst {
-            RstDrive::None => true,
-            RstDrive::Top(id) => self.top_inputs[id as usize].first().copied().unwrap_or(0) != 0,
-            RstDrive::Parent { pinst, pnode, port } => {
-                self.insts[pinst].child_drv[pnode as usize]
-                    .get(port as usize)
-                    .and_then(|v| v.first())
-                    .copied()
-                    .unwrap_or(0)
-                    != 0
-            }
-        }
-    }
-
-    /// Full-width value of a signal (no slice).
-    fn sig_full(&self, inst: usize, src: &Src) -> Vec<u64> {
-        match src {
-            Src::Port { id, .. } => {
-                if inst == self.top_idx {
-                    self.top_inputs[*id as usize].clone()
+            MirrorItem::FifoData {
+                f,
+                ring_base,
+                stride,
+                ar,
+                len,
+            } => {
+                let (ar, len) = (ar as usize, len as usize);
+                if st.fifo_count[f] == 0 {
+                    st.arena[ar..ar + len].fill(0);
                 } else {
-                    let (pinst, pnode) = self.insts[inst].port_src[*id as usize];
-                    self.insts[pinst].child_drv[pnode][*id as usize].clone()
+                    let b = ring_base as usize + st.fifo_head[f] as usize * stride as usize;
+                    st.arena[ar..ar + len].copy_from_slice(&st.fifo_data[b..b + len]);
                 }
             }
-            Src::Node { id, sig, .. } => self.node_sig_full(inst, *id, *sig),
         }
     }
+}
 
-    fn node_sig_full(&self, inst: usize, node: u32, sig: u32) -> Vec<u64> {
-        let i = &self.insts[inst];
-        match &i.nodes[node as usize] {
-            Node::Op { .. } | Node::Const { .. } | Node::Rom { .. } => {
-                i.comb[node as usize].clone()
-            }
-            Node::Reg { .. } => i.regs[node as usize].clone(),
-            Node::Sram1Rw { wires, .. } => {
-                let s = &i.srams[node as usize];
-                match sig {
-                    SIG_OUT | SIG_SRAM_MBIST_RDATA => s.rdata.clone(),
-                    // Zero-latency read of the (pre-edge) memory contents.
-                    // The caller must keep `raddr` within range, exactly like
-                    // the registered read.
-                    SIG_SRAM_RDATA_COMB => {
-                        let addr = self.addr_of(inst, wires.raddr) as usize;
-                        s.mem.get(addr).cloned().unwrap_or_default()
-                    }
-                    _ => Vec::new(),
+/// Run one instance's instruction stream (recursing into child instances).
+fn run_inst(prog: &Program, st: &mut State, inst: usize) {
+    for &ins in prog.insts[inst].stream.iter() {
+        match ins {
+            Instr::Op {
+                op,
+                width,
+                out,
+                n_in,
+                in0,
+                in1,
+                in2,
+            } => {
+                // Unrolled (no loop): the input slices stored in `arr` stay
+                // borrowed across iterations otherwise, which conflicts with
+                // the mutable work-buffer writes on the next pass.
+                let mut arr: [&[u64]; 3] = [&[], &[], &[]];
+                if n_in >= 1 {
+                    let sr = in0;
+                    let n = sr.chunks();
+                    let cw = chunks_for(sr.w);
+                    let o = sr.off as usize;
+                    slice_into(&mut st.work0[..n], &st.arena[o..o + cw], sr.lo, sr.hi);
+                    arr[0] = &st.work0[..n];
                 }
-            }
-            Node::StreamFifo { depth, width, .. } => {
-                let f = &i.fifos[node as usize];
-                match sig {
-                    SIG_FIFO_IN_READY => vec![u64::from(f.q.len() < *depth as usize)],
-                    SIG_FIFO_OUT_VALID => vec![u64::from(!f.q.is_empty())],
-                    SIG_FIFO_OUT_DATA => {
-                        f.q.first()
-                            .cloned()
-                            .unwrap_or_else(|| vec![0; chunks_for(*width)])
-                    }
-                    _ => Vec::new(),
+                if n_in >= 2 {
+                    let sr = in1;
+                    let n = sr.chunks();
+                    let cw = chunks_for(sr.w);
+                    let o = sr.off as usize;
+                    slice_into(&mut st.work1[..n], &st.arena[o..o + cw], sr.lo, sr.hi);
+                    arr[1] = &st.work1[..n];
                 }
+                if n_in >= 3 {
+                    let sr = in2;
+                    let n = sr.chunks();
+                    let cw = chunks_for(sr.w);
+                    let o = sr.off as usize;
+                    slice_into(&mut st.work2[..n], &st.arena[o..o + cw], sr.lo, sr.hi);
+                    arr[2] = &st.work2[..n];
+                }
+                let o = out as usize;
+                eval_op(
+                    op,
+                    width,
+                    &mut st.arena[o..o + chunks_for(width)],
+                    &arr[..n_in as usize],
+                    &mut st.mag,
+                    &mut st.acc,
+                );
             }
-            Node::Instance { .. } => {
-                let cinst = match i.inst_child[node as usize] {
-                    Some(c) => c,
-                    // unreachable for a checked context
-                    None => return Vec::new(),
+            Instr::Rom {
+                data_off,
+                data_len,
+                width,
+                out,
+                idx,
+            } => {
+                let i = first_chunk_at(&st.arena, idx);
+                let entry = if i < u64::from(data_len) {
+                    prog.rom_data[data_off as usize + i as usize]
+                } else {
+                    0
                 };
-                let drivers = &i.child_out_drivers[node as usize];
-                let driver = &drivers[sig as usize];
-                self.sig_full(cinst, driver)
+                let o = out as usize;
+                let n = chunks_for(width);
+                let dst = &mut st.arena[o..o + n];
+                dst.fill(0);
+                if n > 0 {
+                    dst[0] = entry;
+                }
+            }
+            Instr::SramComb {
+                mem_base,
+                stride,
+                rows,
+                raddr,
+                out,
+            } => {
+                let addr = first_chunk_at(&st.arena, raddr);
+                let n = stride as usize;
+                let o = out as usize;
+                let dst = &mut st.arena[o..o + n];
+                if addr < u64::from(rows) {
+                    let b = mem_base as usize + addr as usize * n;
+                    dst.copy_from_slice(&st.mem[b..b + n]);
+                } else {
+                    dst.fill(0);
+                }
+            }
+            Instr::Inst {
+                child,
+                conns_off,
+                conns_len,
+            } => {
+                for c in
+                    prog.conns[conns_off as usize..conns_off as usize + conns_len as usize].iter()
+                {
+                    conn_write(&mut st.arena, c.dst as usize, c.sr.chunks(), c.sr);
+                }
+                run_inst(prog, st, child as usize);
             }
         }
-    }
-
-    /// Sliced value of a Src.
-    fn slice(&self, inst: usize, src: Src) -> Vec<u64> {
-        let full = self.sig_full(inst, &src);
-        slice_chunks(&full, src.lo(), src.hi())
-    }
-
-    fn addr_of(&self, inst: usize, src: Src) -> u64 {
-        self.slice(inst, src).first().copied().unwrap_or(0)
     }
 }
 
-/// Build the instance tree for `module` (recursively), appending to `insts`.
-/// The instance's own slot is reserved up front so that child instances can
-/// reference their parent by index while recursion is in flight.
-fn build_inst(
-    ctx: &Context,
-    module: &str,
-    parent: Option<(usize, u32)>,
-    insts: &mut Vec<Inst>,
-) -> Result<usize> {
-    let m = ctx.require(module)?;
-    let mut mm = m.clone();
-    let order = mm.node_order()?.to_vec();
-    let n = m.nodes.len();
-
-    let here = insts.len();
-    insts.push(Inst {
-        order: Vec::new(),
-        nodes: Vec::new(),
-        port_src: Vec::new(),
-        comb: Vec::new(),
-        regs: Vec::new(),
-        resets: Vec::new(),
-        srams: Vec::new(),
-        fifos: Vec::new(),
-        inst_child: Vec::new(),
-        child_out_drivers: Vec::new(),
-        child_drv: Vec::new(),
-        child_conns: Vec::new(),
-        rst: RstDrive::None,
-    });
-
-    let mut inst = Inst {
-        order,
-        nodes: m.nodes.clone(),
-        port_src: vec![(usize::MAX, usize::MAX); m.inputs.len()],
-        comb: Vec::with_capacity(n),
-        regs: Vec::with_capacity(n),
-        resets: Vec::with_capacity(n),
-        srams: Vec::with_capacity(n),
-        fifos: Vec::with_capacity(n),
-        inst_child: Vec::with_capacity(n),
-        child_out_drivers: Vec::with_capacity(n),
-        child_drv: Vec::with_capacity(n),
-        child_conns: Vec::with_capacity(n),
-        rst: RstDrive::None,
-    };
-
-    for (node_id, node) in m.nodes.iter().enumerate() {
-        let w = node.width();
-        inst.comb.push(vec![0; chunks_for(w.max(1))]);
-        inst.regs.push(match node {
-            Node::Reg { reset, .. } => reset.chunks.clone(),
-            _ => Vec::new(),
-        });
-        inst.resets.push(match node {
-            Node::Reg { reset, .. } => reset.chunks.clone(),
-            _ => Vec::new(),
-        });
-        inst.srams.push(match node {
-            Node::Sram1Rw { rows, cols, .. } => SramState {
-                mem: vec![vec![0; chunks_for(*cols)]; *rows as usize],
-                rdata: vec![0; chunks_for(*cols)],
-            },
-            _ => SramState::default(),
-        });
-        inst.fifos.push(match node {
-            Node::StreamFifo { width, .. } => FifoState {
-                q: Vec::new(),
-                in_valid: false,
-                in_data: vec![0; chunks_for(*width)],
-                out_ready: false,
-            },
-            _ => FifoState::default(),
-        });
-        match node {
-            Node::Instance { child, conns, .. } => {
-                let cm = ctx.require(child)?;
-                let cinst = build_inst(ctx, child, Some((here, node_id as u32)), insts)?;
-                inst.inst_child.push(Some(cinst));
-                inst.child_out_drivers.push(cm.out_driver_vec().to_vec());
-                let mut drv = Vec::with_capacity(cm.inputs.len());
-                for p in &cm.inputs {
-                    drv.push(vec![0; chunks_for(p.width)]);
-                }
-                inst.child_drv.push(drv);
-                let mut resolved = Vec::with_capacity(conns.len());
-                for (port, src) in conns {
-                    let pid = match cm.input_id(port) {
-                        Some(id) => id,
-                        None => bail!("child `{child}` has no input port `{port}`"),
-                    };
-                    resolved.push((pid, *src));
-                }
-                inst.child_conns.push(resolved);
-            }
-            _ => {
-                inst.inst_child.push(None);
-                inst.child_out_drivers.push(Vec::new());
-                inst.child_drv.push(Vec::new());
-                inst.child_conns.push(Vec::new());
-            }
-        }
+/// Refresh the per-instance `rst_n` levels (true = not in reset) from the
+/// settled arena. Call after every settle; the edge uses the latest values.
+fn rst_levels(prog: &Program, st: &mut State) {
+    for (i, ip) in prog.insts.iter().enumerate() {
+        st.rst_level[i] = if ip.rst_slot == NONE {
+            true
+        } else {
+            st.arena[ip.rst_slot as usize] != 0
+        };
     }
-
-    if let Some((pinst, pnode)) = parent {
-        for ps in inst.port_src.iter_mut() {
-            *ps = (pinst, pnode as usize);
-        }
-    }
-
-    inst.rst = match (parent, m.input_id("rst_n")) {
-        (None, Some(id)) => RstDrive::Top(id),
-        (None, None) => RstDrive::None,
-        (Some((pinst, pnode)), Some(port)) => RstDrive::Parent { pinst, pnode, port },
-        (Some(_), None) => RstDrive::None,
-    };
-
-    insts[here] = inst;
-    Ok(here)
 }
 
-fn truncate(mut v: Vec<u64>, width: u32) -> Vec<u64> {
-    let n = chunks_for(width);
-    if v.len() < n {
-        v.resize(n, 0);
+/// Apply async reset to every instance whose `rst_n` is low. Returns true
+/// if any state was cleared (the comb network must settle again).
+fn apply_reset(prog: &Program, st: &mut State) -> bool {
+    let mut any = false;
+    for (i, ip) in prog.insts.iter().enumerate() {
+        if st.rst_level[i] {
+            continue;
+        }
+        any = true;
+        for &(soff, roff, len) in &ip.resets {
+            let (s, r, l) = (soff as usize, roff as usize, len as usize);
+            st.regs[s..s + l].copy_from_slice(&prog.reset_vals[r..r + l]);
+        }
+        for &(off, len) in &ip.rdata_clears {
+            let (o, l) = (off as usize, len as usize);
+            st.rdata[o..o + l].fill(0);
+        }
+        for &f in &ip.fifo_clears {
+            st.fifo_head[f] = 0;
+            st.fifo_count[f] = 0;
+        }
     }
-    let rem = width % 64;
-    if rem != 0 {
-        v[n - 1] &= (1u64 << rem) - 1;
+    any
+}
+
+/// Apply the clock edge to every instance.
+///
+/// Two-phase: all edge actions are resolved from the pre-edge state first
+/// (like the concurrent `always_ff` evaluation in RTL), then applied. The
+/// arena is frozen between the phases, so register inputs read pre-edge
+/// values and updates stay atomic across nodes and instances.
+fn edge(prog: &Program, st: &mut State) {
+    // ---- plan phase (pre-edge state) ----
+    for (ri, m) in prog.regs.iter().enumerate() {
+        let en = match m.en {
+            Some(sr) => first_chunk_at(&st.arena, sr) != 0,
+            None => true,
+        };
+        st.reg_dirty[ri] = en;
+    }
+    for (si, m) in prog.srams.iter().enumerate() {
+        let mbist = first_chunk_at(&st.arena, m.mbist_en) != 0;
+        let (ren, raddr, wen, waddr, wdata) = if mbist {
+            (
+                true,
+                first_chunk_at(&st.arena, m.mbist_raddr),
+                first_chunk_at(&st.arena, m.mbist_wen) != 0,
+                first_chunk_at(&st.arena, m.mbist_waddr),
+                m.mbist_wdata,
+            )
+        } else {
+            (
+                first_chunk_at(&st.arena, m.ren) != 0,
+                first_chunk_at(&st.arena, m.raddr),
+                first_chunk_at(&st.arena, m.wen) != 0,
+                first_chunk_at(&st.arena, m.waddr),
+                m.wdata,
+            )
+        };
+        st.sram_plan[si] = SramPlan {
+            ren,
+            raddr,
+            wen,
+            waddr,
+            wdata,
+        };
+    }
+    for (fi, m) in prog.fifos.iter().enumerate() {
+        let in_valid = first_chunk_at(&st.arena, m.in_valid) != 0;
+        let out_ready = first_chunk_at(&st.arena, m.out_ready) != 0;
+        // in_ready is pre-edge occupancy (matches the RTL primitive)
+        let count = st.fifo_count[fi];
+        st.fifo_plan[fi] = FifoPlan {
+            pop: count > 0 && out_ready,
+            push: in_valid && count < m.depth,
+            data: m.in_data,
+        };
+    }
+    // ---- apply phase ----
+    for (ri, m) in prog.regs.iter().enumerate() {
+        let (s, l) = (m.st as usize, m.len as usize);
+        if !st.rst_level[m.inst] {
+            let r = m.reset_off as usize;
+            st.regs[s..s + l].copy_from_slice(&prog.reset_vals[r..r + l]);
+        } else if st.reg_dirty[ri] {
+            let i = m.input.off as usize;
+            st.regs[s..s + l].copy_from_slice(&st.arena[i..i + l]);
+        }
+    }
+    for (si, m) in prog.srams.iter().enumerate() {
+        let p = st.sram_plan[si];
+        let stride = m.stride as usize;
+        let ro = m.rdata_off as usize;
+        if !st.rst_level[m.inst] {
+            st.rdata[ro..ro + stride].fill(0);
+            continue;
+        }
+        // read (old value) before write; an out-of-range address panics,
+        // exactly like the old `mem[raddr]` indexing.
+        if p.ren {
+            assert!(
+                p.raddr < u64::from(m.rows),
+                "sram read address {} out of range ({} rows)",
+                p.raddr,
+                m.rows
+            );
+            let b = m.mem_base as usize + p.raddr as usize * stride;
+            st.rdata[ro..ro + stride].copy_from_slice(&st.mem[b..b + stride]);
+        }
+        if p.wen {
+            assert!(
+                p.waddr < u64::from(m.rows),
+                "sram write address {} out of range ({} rows)",
+                p.waddr,
+                m.rows
+            );
+            let b = m.mem_base as usize + p.waddr as usize * stride;
+            let w = p.wdata.off as usize;
+            for k in 0..stride {
+                st.mem[b + k] = st.arena[w + k];
+            }
+            let rem = m.cols % 64;
+            if rem != 0 {
+                st.mem[b + stride - 1] &= width_mask(rem);
+            }
+        }
+    }
+    for (fi, m) in prog.fifos.iter().enumerate() {
+        let p = st.fifo_plan[fi];
+        if !st.rst_level[m.inst] {
+            st.fifo_head[fi] = 0;
+            st.fifo_count[fi] = 0;
+            continue;
+        }
+        if p.pop {
+            st.fifo_head[fi] = (st.fifo_head[fi] + 1) % m.depth;
+            st.fifo_count[fi] -= 1;
+        }
+        if p.push {
+            let idx = (st.fifo_head[fi] + st.fifo_count[fi]) % m.depth;
+            let slot = m.ring_base as usize + idx as usize * m.stride as usize;
+            let cw = chunks_for(p.data.w);
+            let src = &st.arena[p.data.off as usize..p.data.off as usize + cw];
+            slice_into(
+                &mut st.fifo_data[slot..slot + m.stride as usize],
+                src,
+                p.data.lo,
+                p.data.hi,
+            );
+            st.fifo_count[fi] += 1;
+        }
+    }
+}
+
+// ---- arena access helpers ----
+
+/// First chunk of the `[lo, hi)` slice of `sr` within `arena` — the value
+/// `slice_chunks` would put in chunk 0 (enables, addresses, ROM index).
+fn first_chunk(src: &[u64], lo: u32, hi: u32) -> u64 {
+    let width = hi.saturating_sub(lo);
+    if src.is_empty() || width == 0 {
+        return 0;
+    }
+    let c0 = (lo / 64) as usize;
+    let b0 = lo % 64;
+    let mut v = src.get(c0).copied().unwrap_or(0) >> b0;
+    if b0 != 0 {
+        v |= src.get(c0 + 1).copied().unwrap_or(0) << (64 - b0);
+    }
+    if width < 64 {
+        v &= width_mask(width);
     }
     v
 }
 
-/// Extract bits `[lo, hi)` (hi exclusive) from a chunk vector.
-fn slice_chunks(full: &[u64], lo: u32, hi: u32) -> Vec<u64> {
+fn first_chunk_at(arena: &[u64], sr: SrcRef) -> u64 {
+    let cw = chunks_for(sr.w);
+    let o = sr.off as usize;
+    first_chunk(&arena[o..o + cw], sr.lo, sr.hi)
+}
+
+/// Extract bits `[lo, hi)` (hi exclusive) from `src` (the bounded full
+/// signal slot) into `dst` (exactly `chunks_for(hi - lo)` chunks), with the
+/// same semantics as the old `slice_chunks` (allocation-free).
+fn slice_into(dst: &mut [u64], src: &[u64], lo: u32, hi: u32) {
     let width = hi.saturating_sub(lo);
-    let n = chunks_for(width.max(1));
-    let mut out = vec![0u64; n];
-    if full.is_empty() || width == 0 {
-        return out;
+    if src.is_empty() || width == 0 {
+        dst.fill(0);
+        return;
     }
-    for k in 0..n as u32 {
-        let s0 = lo + k * 64;
+    if lo % 64 == 0 && width % 64 == 0 {
+        let c0 = (lo / 64) as usize;
+        for (k, slot) in dst.iter_mut().enumerate() {
+            *slot = src.get(c0 + k).copied().unwrap_or(0);
+        }
+        return;
+    }
+    for (k, slot) in dst.iter_mut().enumerate() {
+        let s0 = lo + k as u32 * 64;
         let c0 = (s0 / 64) as usize;
         let b0 = s0 % 64;
-        let mut v = full.get(c0).copied().unwrap_or(0) >> b0;
+        let mut v = src.get(c0).copied().unwrap_or(0) >> b0;
         if b0 != 0 {
-            v |= full.get(c0 + 1).copied().unwrap_or(0) << (64 - b0);
+            v |= src.get(c0 + 1).copied().unwrap_or(0) << (64 - b0);
         }
-        let remain = width - k * 64;
+        let remain = width - k as u32 * 64;
         if remain < 64 {
             v &= width_mask(remain);
         }
-        out[k as usize] = v;
+        *slot = v;
     }
-    out
 }
 
-// ---- op evaluation (in place; only `mul` allocates scratch products) ----
+/// Write one instance connection: slice the parent signal (arena slot `sr`)
+/// into the child's input-port slot. Element-wise indexed access keeps the
+/// arena borrow simple (dst and src slots never overlap).
+fn conn_write(ar: &mut [u64], dst: usize, n: usize, sr: SrcRef) {
+    let width = sr.hi.saturating_sub(sr.lo);
+    if width == 0 {
+        ar[dst..dst + n].fill(0);
+        return;
+    }
+    let cw = chunks_for(sr.w);
+    let s = sr.off as usize;
+    let lo = sr.lo;
+    if lo % 64 == 0 && width % 64 == 0 {
+        let c0 = (lo / 64) as usize;
+        for k in 0..n {
+            let c = c0 + k;
+            ar[dst + k] = if c < cw { ar[s + c] } else { 0 };
+        }
+    } else {
+        for k in 0..n {
+            let s0 = lo + k as u32 * 64;
+            let c0 = (s0 / 64) as usize;
+            let b0 = s0 % 64;
+            let mut v = if c0 < cw { ar[s + c0] } else { 0 } >> b0;
+            if b0 != 0 {
+                let up = if c0 + 1 < cw { ar[s + c0 + 1] } else { 0 };
+                v |= up << (64 - b0);
+            }
+            let remain = width - k as u32 * 64;
+            if remain < 64 {
+                v &= width_mask(remain);
+            }
+            ar[dst + k] = v;
+        }
+    }
+}
+
+// ---- compilation ----
+
+/// Per-node arena slot map (compiler-internal).
+#[derive(Debug, Clone, Copy)]
+struct NodeSlots {
+    /// Op/Const/Rom combinational output slot.
+    comb: u32,
+    /// Reg mirror slot.
+    reg: u32,
+    /// SRAM `rdata` mirror slot.
+    rdata: u32,
+    /// SRAM comb-read slot.
+    scomb: u32,
+    /// FIFO mirror slots.
+    fready: u32,
+    fvalid: u32,
+    fdata: u32,
+    /// Instance -> child instance index.
+    child: u32,
+    /// Reg -> state region offset.
+    reg_st: u32,
+    /// Reg -> index into the global reg meta list.
+    reg_m: u32,
+    /// Sram/Fifo -> index into the global meta lists.
+    sram_m: u32,
+    fifo_m: u32,
+    /// Rom -> (data off, len) in the flat ROM data.
+    rom_off: u32,
+    rom_len: u32,
+}
+
+impl NodeSlots {
+    const NONE_SLOT: NodeSlots = NodeSlots {
+        comb: NONE,
+        reg: NONE,
+        rdata: NONE,
+        scomb: NONE,
+        fready: NONE,
+        fvalid: NONE,
+        fdata: NONE,
+        child: NONE,
+        reg_st: NONE,
+        reg_m: NONE,
+        sram_m: NONE,
+        fifo_m: NONE,
+        rom_off: NONE,
+        rom_len: NONE,
+    };
+}
+
+/// Compile-time state: slot allocation + the program accumulators.
+#[derive(Debug, Default)]
+struct Compiler {
+    arena_len: u32,
+    insts: Vec<InstProg>,
+    /// [inst][port id] -> arena slot.
+    in_slots: Vec<Vec<u32>>,
+    /// [inst][port id] -> width.
+    in_widths: Vec<Vec<u32>>,
+    /// [inst][node id] -> slot map.
+    slots: Vec<Vec<NodeSlots>>,
+    /// Widest signal seen (bits) — sizes the scratch buffers.
+    maxw: u32,
+    zero_slot: u32,
+    mirror: Vec<MirrorItem>,
+    regs: Vec<RegMeta>,
+    srams: Vec<SramMeta>,
+    fifos: Vec<FifoMeta>,
+    conns: Vec<Conn>,
+    rom_data: Vec<u64>,
+    reset_vals: Vec<u64>,
+    const_fill: Vec<(u32, u32, u32)>,
+    const_data: Vec<u64>,
+    regs_len: u32,
+    rdata_len: u32,
+    mem_len: u32,
+    fifo_data_len: u32,
+}
+
+impl Compiler {
+    fn alloc(&mut self, n: u32) -> u32 {
+        let off = self.arena_len;
+        self.arena_len += n;
+        off
+    }
+
+    fn track(&mut self, w: u32) {
+        self.maxw = self.maxw.max(w);
+    }
+
+    /// Resolve a `Src` to its arena slot + slice (following instance
+    /// boundaries through the child's registered output drivers).
+    fn resolve(&self, ctx: &Context, m: &Module, inst: usize, src: Src) -> Result<SrcRef> {
+        match src {
+            Src::Port { id, lo, hi } => Ok(SrcRef {
+                off: self.in_slots[inst][id as usize],
+                w: self.in_widths[inst][id as usize],
+                lo,
+                hi,
+            }),
+            Src::Node { id, sig, lo, hi } => {
+                let sl = self.slots[inst][id as usize];
+                let node = m.node(id);
+                let r = match node {
+                    Node::Op { .. } | Node::Const { .. } | Node::Rom { .. } => SrcRef {
+                        off: sl.comb,
+                        w: node.width(),
+                        lo,
+                        hi,
+                    },
+                    Node::Reg { .. } => SrcRef {
+                        off: sl.reg,
+                        w: node.width(),
+                        lo,
+                        hi,
+                    },
+                    Node::Sram1Rw { cols, .. } => {
+                        let off = match sig {
+                            SIG_OUT | SIG_SRAM_MBIST_RDATA => sl.rdata,
+                            SIG_SRAM_RDATA_COMB => sl.scomb,
+                            _ => self.zero_slot,
+                        };
+                        SrcRef {
+                            off,
+                            w: if off == self.zero_slot { 0 } else { *cols },
+                            lo,
+                            hi,
+                        }
+                    }
+                    Node::StreamFifo { width, .. } => {
+                        let (off, w) = match sig {
+                            SIG_FIFO_IN_READY => (sl.fready, 1),
+                            SIG_FIFO_OUT_VALID => (sl.fvalid, 1),
+                            SIG_FIFO_OUT_DATA => (sl.fdata, *width),
+                            _ => (self.zero_slot, 0),
+                        };
+                        SrcRef { off, w, lo, hi }
+                    }
+                    Node::Instance { child, .. } => {
+                        let cm = ctx.require(child)?;
+                        let d = *cm
+                            .out_driver_vec()
+                            .get(sig as usize)
+                            .ok_or_else(|| anyhow::anyhow!("instance output port {sig} missing"))?;
+                        return self.resolve(ctx, cm, sl.child as usize, d);
+                    }
+                };
+                Ok(r)
+            }
+        }
+    }
+
+    /// Resolve a top output driver to its [`State`] region (post-edge read).
+    /// `Context::check` guarantees a registered driver at every level.
+    fn resolve_out(&self, ctx: &Context, m: &Module, inst: usize, src: Src) -> Result<OutSrc> {
+        let Src::Node { id, sig, .. } = src else {
+            bail!("output driver must be a node signal");
+        };
+        let sl = self.slots[inst][id as usize];
+        match m.node(id) {
+            Node::Reg { .. } if sig == SIG_OUT => Ok(OutSrc::Reg {
+                st: sl.reg_st,
+                len: chunks_for(m.node(id).width()) as u32,
+            }),
+            Node::Sram1Rw { .. } if matches!(sig, SIG_OUT | SIG_SRAM_MBIST_RDATA) => {
+                let sm = &self.srams[sl.sram_m as usize];
+                Ok(OutSrc::Rdata {
+                    st: sm.rdata_off,
+                    len: sm.rdata_len,
+                })
+            }
+            Node::StreamFifo { .. } => {
+                let fm = self.fifos[sl.fifo_m as usize];
+                match sig {
+                    SIG_FIFO_IN_READY => Ok(OutSrc::FifoReady {
+                        f: sl.fifo_m as usize,
+                        depth: fm.depth,
+                    }),
+                    SIG_FIFO_OUT_VALID => Ok(OutSrc::FifoValid {
+                        f: sl.fifo_m as usize,
+                    }),
+                    SIG_FIFO_OUT_DATA => Ok(OutSrc::FifoData {
+                        f: sl.fifo_m as usize,
+                        ring_base: fm.ring_base,
+                        stride: fm.stride,
+                    }),
+                    _ => bail!("unknown FIFO output signal {sig}"),
+                }
+            }
+            Node::Instance { child, .. } => {
+                let cm = ctx.require(child)?;
+                let d = *cm
+                    .out_driver_vec()
+                    .get(sig as usize)
+                    .ok_or_else(|| anyhow::anyhow!("instance output port {sig} missing"))?;
+                self.resolve_out(ctx, cm, sl.child as usize, d)
+            }
+            _ => bail!("output must be driven by a registered boundary"),
+        }
+    }
+
+    /// Build the instance tree for `module` (recursively): allocate slots,
+    /// record edge metadata, mirror items, and compile the instruction
+    /// stream. Children are built (and fully compiled) before the parent's
+    /// stream, so instance-output references resolve.
+    fn build_inst(&mut self, ctx: &Context, module: &str) -> Result<usize> {
+        let m = ctx.require(module)?;
+        // `node_order` needs `&mut Module`; compute it on a one-time clone.
+        let order: Vec<u32> = {
+            let mut mm = m.clone();
+            mm.node_order()?.clone()
+        };
+        let here = self.insts.len();
+        self.insts.push(InstProg {
+            stream: Vec::new(),
+            rst_slot: NONE,
+            resets: Vec::new(),
+            rdata_clears: Vec::new(),
+            fifo_clears: Vec::new(),
+        });
+        self.in_slots.push(vec![NONE; m.inputs.len()]);
+        self.in_widths
+            .push(m.inputs.iter().map(|p| p.width).collect());
+        self.slots.push(vec![NodeSlots::NONE_SLOT; m.nodes.len()]);
+
+        // -- pass A: port slots, node slots, edge metadata, child recursion
+        for (pid, p) in m.inputs.iter().enumerate() {
+            let off = self.alloc(chunks_for(p.width) as u32);
+            self.in_slots[here][pid] = off;
+            self.track(p.width);
+        }
+        // Which SRAM nodes have `rdata_comb` consumers (they need a
+        // SramComb instruction; the slot is allocated unconditionally).
+        let mut comb_users = vec![false; m.nodes.len()];
+        for node in &m.nodes {
+            each_src(node, &mut |s| {
+                if let Src::Node { id, sig, .. } = s {
+                    if sig == SIG_SRAM_RDATA_COMB && (id as usize) < comb_users.len() {
+                        comb_users[id as usize] = true;
+                    }
+                }
+            });
+        }
+        for (node_id, node) in m.nodes.iter().enumerate() {
+            match node {
+                Node::Const { width, value, .. } => {
+                    let n = chunks_for((*width).max(1));
+                    let slot = self.alloc(n as u32);
+                    let len = value.chunks.len().min(n);
+                    let off = self.const_data.len();
+                    self.const_data.extend_from_slice(&value.chunks[..len]);
+                    self.const_fill.push((slot, off as u32, len as u32));
+                    self.slots[here][node_id].comb = slot;
+                    self.track(*width);
+                }
+                Node::Op { width, .. } => {
+                    let slot = self.alloc(chunks_for((*width).max(1)) as u32);
+                    self.slots[here][node_id].comb = slot;
+                    self.track(*width);
+                }
+                Node::Rom { width, data, .. } => {
+                    let n = chunks_for((*width).max(1));
+                    let slot = self.alloc(n as u32);
+                    let sl = &mut self.slots[here][node_id];
+                    sl.comb = slot;
+                    sl.rom_off = self.rom_data.len() as u32;
+                    sl.rom_len = data.len() as u32;
+                    self.rom_data.extend_from_slice(data);
+                    self.track(*width);
+                }
+                Node::Reg { width, reset, .. } => {
+                    let n = chunks_for(*width);
+                    ensure!(
+                        reset.chunks.len() == n,
+                        "reg `{}`: reset value has {} chunks, expected {} for width {width}",
+                        node.name(),
+                        reset.chunks.len(),
+                        n
+                    );
+                    let slot = self.alloc(n as u32);
+                    let st_off = self.regs_len;
+                    self.regs_len += n as u32;
+                    let reset_off = self.reset_vals.len();
+                    self.reset_vals.extend_from_slice(&reset.chunks);
+                    // Wire SrcRefs are resolved in pass B: an RMW helper may
+                    // wire `input` to a node created *after* this one.
+                    let reg_idx = self.regs.len();
+                    self.regs.push(RegMeta {
+                        inst: here,
+                        st: st_off,
+                        len: n as u32,
+                        input: SrcRef::DUMMY,
+                        en: None,
+                        reset_off: reset_off as u32,
+                    });
+                    let sl = &mut self.slots[here][node_id];
+                    sl.reg = slot;
+                    sl.reg_st = st_off;
+                    sl.reg_m = reg_idx as u32;
+                    self.mirror.push(MirrorItem::Regs {
+                        st: st_off,
+                        ar: slot,
+                        len: n as u32,
+                    });
+                    self.insts[here]
+                        .resets
+                        .push((st_off, reset_off as u32, n as u32));
+                    self.track(*width);
+                }
+                Node::Sram1Rw { rows, cols, .. } => {
+                    let stride = chunks_for(*cols);
+                    let rdata_slot = self.alloc(stride as u32);
+                    let scomb_slot = self.alloc(stride as u32);
+                    let st_off = self.rdata_len;
+                    self.rdata_len += stride as u32;
+                    let mem_base = self.mem_len;
+                    let mem_add = u64::from(*rows) * stride as u64;
+                    ensure!(
+                        mem_add <= u32::MAX as u64
+                            && self.mem_len as u64 + mem_add <= u32::MAX as u64,
+                        "sram `{}`: memory too large for the flat arena",
+                        node.name()
+                    );
+                    self.mem_len += mem_add as u32;
+                    // Wire SrcRefs are resolved in pass B (an RMW helper may
+                    // wire `wdata` to a node created after this one).
+                    let sm_idx = self.srams.len();
+                    self.srams.push(SramMeta {
+                        inst: here,
+                        rdata_off: st_off,
+                        rdata_len: stride as u32,
+                        mem_base,
+                        stride: stride as u32,
+                        rows: *rows,
+                        cols: *cols,
+                        wen: SrcRef::DUMMY,
+                        waddr: SrcRef::DUMMY,
+                        wdata: SrcRef::DUMMY,
+                        ren: SrcRef::DUMMY,
+                        raddr: SrcRef::DUMMY,
+                        mbist_en: SrcRef::DUMMY,
+                        mbist_wen: SrcRef::DUMMY,
+                        mbist_waddr: SrcRef::DUMMY,
+                        mbist_wdata: SrcRef::DUMMY,
+                        mbist_raddr: SrcRef::DUMMY,
+                    });
+                    let sl = &mut self.slots[here][node_id];
+                    sl.rdata = rdata_slot;
+                    sl.scomb = scomb_slot;
+                    sl.sram_m = sm_idx as u32;
+                    self.mirror.push(MirrorItem::Rdata {
+                        st: st_off,
+                        ar: rdata_slot,
+                        len: stride as u32,
+                    });
+                    self.insts[here].rdata_clears.push((st_off, stride as u32));
+                    self.track(*cols);
+                }
+                Node::StreamFifo { depth, width, .. } => {
+                    let stride = chunks_for(*width);
+                    let fready = self.alloc(1);
+                    let fvalid = self.alloc(1);
+                    let fdata = self.alloc(stride as u32);
+                    let ring_base = self.fifo_data_len;
+                    let ring_add = u64::from(*depth) * stride as u64;
+                    ensure!(
+                        ring_add <= u32::MAX as u64
+                            && self.fifo_data_len as u64 + ring_add <= u32::MAX as u64,
+                        "fifo `{}`: ring too large for the flat arena",
+                        node.name()
+                    );
+                    self.fifo_data_len += ring_add as u32;
+                    // Wire SrcRefs are resolved in pass B.
+                    let f = self.fifos.len();
+                    self.fifos.push(FifoMeta {
+                        inst: here,
+                        depth: *depth,
+                        in_valid: SrcRef::DUMMY,
+                        out_ready: SrcRef::DUMMY,
+                        in_data: SrcRef::DUMMY,
+                        ring_base,
+                        stride: stride as u32,
+                    });
+                    let sl = &mut self.slots[here][node_id];
+                    sl.fready = fready;
+                    sl.fvalid = fvalid;
+                    sl.fdata = fdata;
+                    sl.fifo_m = f as u32;
+                    self.mirror.push(MirrorItem::FifoReady {
+                        f,
+                        depth: *depth,
+                        ar: fready,
+                    });
+                    self.mirror.push(MirrorItem::FifoValid { f, ar: fvalid });
+                    self.mirror.push(MirrorItem::FifoData {
+                        f,
+                        ring_base,
+                        stride: stride as u32,
+                        ar: fdata,
+                        len: stride as u32,
+                    });
+                    self.insts[here].fifo_clears.push(f);
+                    self.track(*width);
+                }
+                Node::Instance { child, .. } => {
+                    let cinst = self.build_inst(ctx, child)?;
+                    self.slots[here][node_id].child = cinst as u32;
+                }
+            }
+        }
+
+        // `rst_n` level: this instance's input-port slot (the top instance's
+        // is written by `set_input`, a child's by the parent's connection).
+        self.insts[here].rst_slot = m
+            .input_id("rst_n")
+            .map_or(NONE, |id| self.in_slots[here][id as usize]);
+
+        // -- pass B: the instruction stream (topological order)
+        let mut stream = Vec::with_capacity(order.len());
+        for &node_id in order.iter() {
+            let node = &m.nodes[node_id as usize];
+            let sl = self.slots[here][node_id as usize];
+            match node {
+                Node::Op {
+                    op, width, inputs, ..
+                } => {
+                    ensure!(
+                        inputs.len() <= 3,
+                        "op `{}`: at most 3 inputs are supported",
+                        node.name()
+                    );
+                    let mut refs = [SrcRef::DUMMY; 3];
+                    for (k, s) in inputs.iter().enumerate() {
+                        refs[k] = self.resolve(ctx, m, here, *s)?;
+                    }
+                    stream.push(Instr::Op {
+                        op: *op,
+                        width: *width,
+                        out: sl.comb,
+                        n_in: inputs.len() as u8,
+                        in0: refs[0],
+                        in1: refs[1],
+                        in2: refs[2],
+                    });
+                }
+                Node::Rom { width, index, .. } => {
+                    let idx = self.resolve(ctx, m, here, *index)?;
+                    stream.push(Instr::Rom {
+                        data_off: sl.rom_off,
+                        data_len: sl.rom_len,
+                        width: *width,
+                        out: sl.comb,
+                        idx,
+                    });
+                }
+                Node::Sram1Rw { rows, wires, .. } => {
+                    // Resolve every edge wire now: pass A deferred them
+                    // because an RMW helper may wire `wdata` to a node
+                    // created after the SRAM.
+                    let wen = self.resolve(ctx, m, here, wires.wen)?;
+                    let waddr = self.resolve(ctx, m, here, wires.waddr)?;
+                    let wdata = self.resolve(ctx, m, here, wires.wdata)?;
+                    let ren = self.resolve(ctx, m, here, wires.ren)?;
+                    let raddr = self.resolve(ctx, m, here, wires.raddr)?;
+                    let mbist_en = self.resolve(ctx, m, here, wires.mbist_en)?;
+                    let mbist_wen = self.resolve(ctx, m, here, wires.mbist_wen)?;
+                    let mbist_waddr = self.resolve(ctx, m, here, wires.mbist_waddr)?;
+                    let mbist_wdata = self.resolve(ctx, m, here, wires.mbist_wdata)?;
+                    let mbist_raddr = self.resolve(ctx, m, here, wires.mbist_raddr)?;
+                    let sm = &mut self.srams[sl.sram_m as usize];
+                    sm.wen = wen;
+                    sm.waddr = waddr;
+                    sm.wdata = wdata;
+                    sm.ren = ren;
+                    sm.raddr = raddr;
+                    sm.mbist_en = mbist_en;
+                    sm.mbist_wen = mbist_wen;
+                    sm.mbist_waddr = mbist_waddr;
+                    sm.mbist_wdata = mbist_wdata;
+                    sm.mbist_raddr = mbist_raddr;
+                    if comb_users[node_id as usize] {
+                        stream.push(Instr::SramComb {
+                            mem_base: sm.mem_base,
+                            stride: sm.stride,
+                            rows: *rows,
+                            raddr,
+                            out: sl.scomb,
+                        });
+                    }
+                }
+                Node::Reg { input, enable, .. } => {
+                    let input_sr = self.resolve(ctx, m, here, *input)?;
+                    let en_sr = match enable {
+                        Some(e) => Some(self.resolve(ctx, m, here, *e)?),
+                        None => None,
+                    };
+                    let rm = &mut self.regs[sl.reg_m as usize];
+                    rm.input = input_sr;
+                    rm.en = en_sr;
+                }
+                Node::StreamFifo { wires, .. } => {
+                    let iv = self.resolve(ctx, m, here, wires.in_valid)?;
+                    let orr = self.resolve(ctx, m, here, wires.out_ready)?;
+                    let idata = self.resolve(ctx, m, here, wires.in_data)?;
+                    let fm = &mut self.fifos[sl.fifo_m as usize];
+                    fm.in_valid = iv;
+                    fm.out_ready = orr;
+                    fm.in_data = idata;
+                }
+                Node::Instance { child, conns, .. } => {
+                    let cm = ctx.require(child)?;
+                    let cinst = sl.child as usize;
+                    let off = self.conns.len() as u32;
+                    for (port, src) in conns {
+                        let pid = cm.input_id(port).ok_or_else(|| {
+                            anyhow::anyhow!("child `{child}` has no input port `{port}`")
+                        })?;
+                        let sr = self.resolve(ctx, m, here, *src)?;
+                        let dst = self.in_slots[cinst][pid as usize];
+                        self.conns.push(Conn { dst, sr });
+                    }
+                    stream.push(Instr::Inst {
+                        child: sl.child,
+                        conns_off: off,
+                        conns_len: self.conns.len() as u32 - off,
+                    });
+                }
+                Node::Const { .. } => {}
+            }
+        }
+        self.insts[here].stream = stream;
+        Ok(here)
+    }
+}
+
+/// Visit every `Src` of a node (for the comb-read consumer pre-scan).
+fn each_src(node: &Node, f: &mut impl FnMut(Src)) {
+    match node {
+        Node::Const { .. } => {}
+        Node::Op { inputs, .. } => inputs.iter().copied().for_each(f),
+        Node::Reg { input, enable, .. } => {
+            f(*input);
+            if let Some(e) = enable {
+                f(*e);
+            }
+        }
+        Node::Sram1Rw { wires, .. } => {
+            for s in [
+                wires.wen,
+                wires.waddr,
+                wires.wdata,
+                wires.ren,
+                wires.raddr,
+                wires.mbist_en,
+                wires.mbist_wen,
+                wires.mbist_waddr,
+                wires.mbist_wdata,
+                wires.mbist_raddr,
+            ] {
+                f(s);
+            }
+        }
+        Node::StreamFifo { wires, .. } => {
+            f(wires.in_valid);
+            f(wires.in_data);
+            f(wires.out_ready);
+        }
+        Node::Instance { conns, .. } => conns.iter().for_each(|(_, s)| f(*s)),
+        Node::Rom { index, .. } => f(*index),
+    }
+}
+
+/// Compile the instance hierarchy rooted at `top` into a [`Program`].
+fn compile(ctx: &Context, top: &str) -> Result<Program> {
+    let mut c = Compiler::default();
+    c.zero_slot = c.alloc(1);
+    let top_idx = c.build_inst(ctx, top)?;
+    let m = ctx.require(top)?;
+    let in_names: Vec<String> = m.inputs.iter().map(|p| p.name.clone()).collect();
+    let in_widths: Vec<u32> = m.inputs.iter().map(|p| p.width).collect();
+    let in_slots = c.in_slots[top_idx].clone();
+    let mut in_idx = BTreeMap::new();
+    for (i, n) in in_names.iter().enumerate() {
+        in_idx.insert(n.clone(), i as u32);
+    }
+    let mut out_names = Vec::new();
+    let mut out_widths = Vec::new();
+    let mut out_srcs = Vec::new();
+    let mut out_idx = BTreeMap::new();
+    for (i, p) in m.outputs.iter().enumerate() {
+        out_names.push(p.name.clone());
+        out_widths.push(p.width);
+        out_idx.insert(p.name.clone(), i as u32);
+        let d = *m.output_driver(i as u32);
+        out_srcs.push(c.resolve_out(ctx, m, top_idx, d)?);
+    }
+    Ok(Program {
+        top: top.into(),
+        top_idx,
+        in_names,
+        in_widths,
+        in_slots,
+        in_idx,
+        out_names,
+        out_widths,
+        out_srcs,
+        out_idx,
+        insts: std::mem::take(&mut c.insts),
+        mirror: std::mem::take(&mut c.mirror),
+        regs: std::mem::take(&mut c.regs),
+        srams: std::mem::take(&mut c.srams),
+        fifos: std::mem::take(&mut c.fifos),
+        conns: std::mem::take(&mut c.conns),
+        rom_data: std::mem::take(&mut c.rom_data),
+        reset_vals: std::mem::take(&mut c.reset_vals),
+        const_fill: std::mem::take(&mut c.const_fill),
+        const_data: std::mem::take(&mut c.const_data),
+        arena_len: c.arena_len,
+        regs_len: c.regs_len,
+        rdata_len: c.rdata_len,
+        mem_len: c.mem_len,
+        fifo_data_len: c.fifo_data_len,
+        max_chunks: (((c.maxw + 63) / 64).max(1)) as usize,
+    })
+}
+
+// ---- op evaluation (in place; `mul` uses the preallocated scratch) ----
 
 fn mask_top(out: &mut [u64], width: u32) {
     let rem = width % 64;
@@ -762,50 +1600,61 @@ fn add_sub(out: &mut [u64], a: &[u64], b: &[u64], width: u32, sub: bool) {
     mask_top(out, width);
 }
 
-fn magnitude(v: &[u64], width: u32) -> (Vec<u64>, bool) {
+/// Copy `v` into `dst`, negated in place if it is negative at `width`
+/// (the magnitude of a signed operand; positive operands copy unchanged).
+fn magnitude_into(v: &[u64], width: u32, dst: &mut [u64]) {
+    dst[..v.len()].copy_from_slice(v);
     if signed_negative(v, width) {
-        let mut m = v.to_vec();
-        negate_inplace(&mut m, width);
-        (m, true)
-    } else {
-        (v.to_vec(), false)
+        negate_inplace(&mut dst[..v.len()], width);
     }
 }
 
-fn mul(out: &mut [u64], a: &[u64], b: &[u64], width: u32, signed: bool) {
-    let (mag_a, a_neg) = if signed {
-        magnitude(a, width)
-    } else {
-        (a.to_vec(), false)
-    };
-    let (mag_b, b_neg) = if signed {
-        magnitude(b, width)
-    } else {
-        (b.to_vec(), false)
-    };
-    let mut acc = vec![0u128; mag_a.len() + mag_b.len()];
-    for (i, &av) in mag_a.iter().enumerate() {
+fn mul(
+    out: &mut [u64],
+    a: &[u64],
+    b: &[u64],
+    width: u32,
+    signed: bool,
+    mag: &mut [u64],
+    acc: &mut [u128],
+) {
+    let la = a.len();
+    let lb = b.len();
+    let a_neg = signed && signed_negative(a, width);
+    let b_neg = signed && signed_negative(b, width);
+    // Magnitudes: borrowed from the inputs when non-negative, otherwise
+    // computed into disjoint halves of the scratch.
+    let (sa, sb) = mag.split_at_mut(la);
+    if a_neg {
+        magnitude_into(a, width, &mut sa[..la]);
+    }
+    if b_neg {
+        magnitude_into(b, width, &mut sb[..lb]);
+    }
+    let ma: &[u64] = if a_neg { &sa[..la] } else { a };
+    let mb: &[u64] = if b_neg { &sb[..lb] } else { b };
+    let al = la + lb;
+    acc[..al].fill(0);
+    for (i, &av) in ma.iter().enumerate() {
         if av == 0 {
             continue;
         }
-        for (j, &bv) in mag_b.iter().enumerate() {
+        for (j, &bv) in mb.iter().enumerate() {
             if bv != 0 {
                 acc[i + j] += (av as u128) * (bv as u128);
             }
         }
     }
-    for i in 0..acc.len().saturating_sub(1) {
+    for i in 0..al.saturating_sub(1) {
         acc[i + 1] += acc[i] >> 64;
         acc[i] &= u64::MAX as u128;
     }
-    let mut prod = vec![0u64; chunks_for(width)];
-    for (i, c) in acc.iter().enumerate().take(prod.len()) {
-        prod[i] = *c as u64;
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = acc.get(i).copied().unwrap_or(0) as u64;
     }
-    if (a_neg ^ b_neg) && prod.iter().any(|&c| c != 0) {
-        negate_inplace(&mut prod, width);
+    if (a_neg ^ b_neg) && out.iter().any(|&c| c != 0) {
+        negate_inplace(out, width);
     }
-    out.copy_from_slice(&prod);
     mask_top(out, width);
 }
 
@@ -904,15 +1753,15 @@ fn binwise<F: Fn(u64, u64) -> u64>(out: &mut [u64], a: &[u64], b: &[u64], w: u32
     mask_top(out, w);
 }
 
-fn eval_op(op: Op, width: u32, out: &mut [u64], ins: &[Vec<u64>]) {
+fn eval_op(op: Op, width: u32, out: &mut [u64], ins: &[&[u64]], mag: &mut [u64], acc: &mut [u128]) {
     let w = width;
     match op {
-        Op::Add { .. } => add_sub(out, &ins[0], &ins[1], w, false),
-        Op::Sub { .. } => add_sub(out, &ins[0], &ins[1], w, true),
-        Op::Mul { signed } => mul(out, &ins[0], &ins[1], w, signed),
-        Op::And => binwise(out, &ins[0], &ins[1], w, |x, y| x & y),
-        Op::Or => binwise(out, &ins[0], &ins[1], w, |x, y| x | y),
-        Op::Xor => binwise(out, &ins[0], &ins[1], w, |x, y| x ^ y),
+        Op::Add { .. } => add_sub(out, ins[0], ins[1], w, false),
+        Op::Sub { .. } => add_sub(out, ins[0], ins[1], w, true),
+        Op::Mul { signed } => mul(out, ins[0], ins[1], w, signed, mag, acc),
+        Op::And => binwise(out, ins[0], ins[1], w, |x, y| x & y),
+        Op::Or => binwise(out, ins[0], ins[1], w, |x, y| x | y),
+        Op::Xor => binwise(out, ins[0], ins[1], w, |x, y| x ^ y),
         Op::Not => {
             for (i, slot) in out.iter_mut().enumerate() {
                 *slot = !ins[0].get(i).copied().unwrap_or(0);
@@ -921,7 +1770,7 @@ fn eval_op(op: Op, width: u32, out: &mut [u64], ins: &[Vec<u64>]) {
         }
         Op::Mux => {
             let sel = ins[0].first().copied().unwrap_or(0) & 1;
-            let src = if sel != 0 { &ins[1] } else { &ins[2] };
+            let src = if sel != 0 { ins[1] } else { ins[2] };
             for (slot, c) in out.iter_mut().zip(src.iter()) {
                 *slot = *c;
             }
@@ -939,13 +1788,13 @@ fn eval_op(op: Op, width: u32, out: &mut [u64], ins: &[Vec<u64>]) {
             out[0] = u64::from(eq);
         }
         Op::Lt { signed, ow } => {
-            out[0] = u64::from(cmp_lt(&ins[0], &ins[1], ow, signed));
+            out[0] = u64::from(cmp_lt(ins[0], ins[1], ow, signed));
         }
-        Op::Shl => shift_logical(out, &ins[0], w, ins[1].first().copied().unwrap_or(0), true),
-        Op::Shr => shift_logical(out, &ins[0], w, ins[1].first().copied().unwrap_or(0), false),
-        Op::Ashr => shift_arith(out, &ins[0], w, ins[1].first().copied().unwrap_or(0)),
+        Op::Shl => shift_logical(out, ins[0], w, ins[1].first().copied().unwrap_or(0), true),
+        Op::Shr => shift_logical(out, ins[0], w, ins[1].first().copied().unwrap_or(0), false),
+        Op::Ashr => shift_arith(out, ins[0], w, ins[1].first().copied().unwrap_or(0)),
         Op::SignExt { from } => {
-            let neg = signed_negative(&ins[0], from);
+            let neg = signed_negative(ins[0], from);
             for (i, slot) in out.iter_mut().enumerate() {
                 let lo_bit = i as u32 * 64;
                 let mut v = if i < ins[0].len() { ins[0][i] } else { 0 };
@@ -974,10 +1823,10 @@ fn eval_op(op: Op, width: u32, out: &mut [u64], ins: &[Vec<u64>]) {
             mask_top(out, w);
         }
         Op::BitSlice { lo, hi } => {
-            out.copy_from_slice(&slice_chunks(&ins[0], lo, hi));
+            slice_into(out, ins[0], lo, hi);
         }
         Op::Neg => {
-            out.copy_from_slice(&ins[0]);
+            out.copy_from_slice(ins[0]);
             if out.len() > ins[0].len() {
                 for c in out[ins[0].len()..].iter_mut() {
                     *c = 0;
@@ -986,8 +1835,8 @@ fn eval_op(op: Op, width: u32, out: &mut [u64], ins: &[Vec<u64>]) {
             negate_inplace(out, w);
         }
         Op::Abs => {
-            if signed_negative(&ins[0], w) {
-                out.copy_from_slice(&ins[0]);
+            if signed_negative(ins[0], w) {
+                out.copy_from_slice(ins[0]);
                 if out.len() > ins[0].len() {
                     for c in out[ins[0].len()..].iter_mut() {
                         *c = 0;
@@ -1003,7 +1852,6 @@ fn eval_op(op: Op, width: u32, out: &mut [u64], ins: &[Vec<u64>]) {
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

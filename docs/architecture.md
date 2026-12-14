@@ -526,26 +526,43 @@ One `.sv` file per module, written to an output dir (or string). Conventions:
 
 ### 3.4 Backend B — `CycleSim`
 
-Evaluates the *same* DAG cycle-by-cycle in pure Rust.
+Evaluates the *same* DAG cycle-by-cycle in pure Rust. The DAG is compiled
+once at construction into a flat *compiled plan*: `Copy` instructions per
+instance over a preallocated arena, with every signal read pre-resolved to
+an arena slot. Register state, SRAM `rdata`, and FIFO outputs are mirrored
+into the arena at the start of each settle, so the hot path only walks flat
+instruction slices and precomputed edge metadata — `step()` performs no heap
+allocation.
 
 Protocol (one `step()` = one rising clock edge):
 
-1. **Combinational settle** — walk the instance DAG bottom-up (children first);
-   within a module evaluate `Op` nodes in topological order, resolving `Src`s
-   from: primary inputs, child instance outputs (the child's *current* register
-   values — registered boundaries), `Reg` state, SRAM `rdata` registers, FIFO
-   handshake outputs.
-2. **Clock edge** — for every instance: `Reg`s latch (`reset` wins while
-   `rst_n == 0`), SRAMs apply writes and 1-cycle reads, FIFOs push/pop per the
-   valid/ready handshake.
+1. **Combinational settle** — mirror state into the arena, then walk the
+   instance DAG in topological node order (children first, via compiled
+   instance instructions that drive the child's input slots). Source reads
+   are uniform arena reads: primary inputs (written directly into their
+   arena slots), child instance outputs (the child's *current* register
+   values — registered boundaries), `Reg` state, SRAM `rdata` registers,
+   FIFO handshake outputs, combinational ROM lookups, and zero-latency
+   SRAM reads.
+2. **Async reset** — where `rst_n` is low, Regs take their reset value,
+   FIFOs empty, and SRAM `rdata` clears; if any instance entered reset the
+   combinational network re-settles (mirrors the `negedge rst_n`
+   sensitivity in the RTL).
+3. **Clock edge** — two-phase plan/apply over the frozen arena: all edge
+   actions (`Reg` latches with `reset` winning while `rst_n == 0`, SRAM
+   writes and 1-cycle reads, FIFO push/pop per the valid/ready handshake)
+   are resolved from the pre-edge state first, then applied — register
+   updates stay atomic across nodes and instances exactly like the
+   concurrent `always_ff` evaluation they model.
 
 `CycleSim::output(name)` returns the top's registered output values (stable
 between edges) — the same values a Verilator testbench samples after the
 positive edge. This convention is what makes the co-sim equivalence test
-well-defined.
+well-defined. Outputs resolve through precomputed state regions.
 
-State is word-chunked (`Vec<u64>`) and updated in place; no per-cycle
-allocation on the hot path.
+State is word-chunked (`Vec<u64>`) and updated in place; `step()` performs
+no allocation on the hot path (the harness's per-cycle `output()` calls
+allocate `Word`s, as the public API requires).
 
 ---
 
