@@ -9,6 +9,11 @@ license.workspace = true
 name = "k4core"
 path = "src/main.rs"
 
+[[bench]]
+name = "sim"
+harness = false
+path = "benches/sim.rs"
+
 [dependencies]
 k4core-ir = { path = "../k4core-ir" }
 k4core-hdl = { path = "../k4core-hdl" }
