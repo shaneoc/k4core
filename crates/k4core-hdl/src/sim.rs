@@ -171,7 +171,6 @@ struct SramMeta {
     mem_base: u32,
     stride: u32,
     rows: u32,
-    cols: u32,
     wen: SrcRef,
     waddr: SrcRef,
     wdata: SrcRef,
@@ -750,8 +749,17 @@ fn edge(prog: &Program, st: &mut State) {
             let r = m.reset_off as usize;
             st.regs[s..s + l].copy_from_slice(&prog.reset_vals[r..r + l]);
         } else if st.reg_dirty[ri] {
+            // Slice-aware: the input wire may be a (possibly unaligned)
+            // bit range of a wider signal — exactly the bits the RTL
+            // connection carries.
+            let cw = chunks_for(m.input.w);
             let i = m.input.off as usize;
-            st.regs[s..s + l].copy_from_slice(&st.arena[i..i + l]);
+            slice_into(
+                &mut st.regs[s..s + l],
+                &st.arena[i..i + cw],
+                m.input.lo,
+                m.input.hi,
+            );
         }
     }
     for (si, m) in prog.srams.iter().enumerate() {
@@ -782,14 +790,18 @@ fn edge(prog: &Program, st: &mut State) {
                 m.rows
             );
             let b = m.mem_base as usize + p.waddr as usize * stride;
+            let cw = chunks_for(p.wdata.w);
             let w = p.wdata.off as usize;
-            for k in 0..stride {
-                st.mem[b + k] = st.arena[w + k];
-            }
-            let rem = m.cols % 64;
-            if rem != 0 {
-                st.mem[b + stride - 1] &= width_mask(rem);
-            }
+            // Slice-aware write data (the wire may be a bit range of a
+            // wider signal); `slice_into` masks the top chunk to the wire
+            // width, which is the `truncate(wdata, cols)` the old
+            // interpreter applied.
+            slice_into(
+                &mut st.mem[b..b + stride],
+                &st.arena[w..w + cw],
+                p.wdata.lo,
+                p.wdata.hi,
+            );
         }
     }
     for (fi, m) in prog.fifos.iter().enumerate() {
@@ -1249,7 +1261,6 @@ impl Compiler {
                         mem_base,
                         stride: stride as u32,
                         rows: *rows,
-                        cols: *cols,
                         wen: SrcRef::DUMMY,
                         waddr: SrcRef::DUMMY,
                         wdata: SrcRef::DUMMY,
@@ -2183,6 +2194,91 @@ mod tests {
             sim.output("rdata").expect("rdata").as_u64(),
             0,
             "normal write was overridden by MBIST"
+        );
+    }
+
+    #[test]
+    fn edge_wires_use_slice_semantics() {
+        // Reg inputs and SRAM wdata wired to unaligned bit ranges of wider
+        // signals must latch/write exactly those bits — every edge wire
+        // resolves with slice semantics (the RTL connection carries the
+        // same slice).
+        let mut ctx = Context::new();
+        {
+            let mut b = ctx.build("slice_top");
+            b.input("clk", 1).expect("clk");
+            b.input("rst_n", 1).expect("rst");
+            let wide = b.input("wide", 128).expect("wide");
+            let wen = b.input("wen", 1).expect("wen");
+            let waddr = b.input("waddr", 4).expect("waddr");
+            let ren = b.input("ren", 1).expect("ren");
+            let raddr = b.input("raddr", 4).expect("raddr");
+            let o_reg = b.output("o_reg", 64).expect("o_reg");
+            let o_data = b.output("o_data", 64).expect("o_data");
+            let z1 = b.const_("z1", Word::from_u64(0, 1)).expect("z1");
+            let z4 = b.const_("z4", Word::from_u64(0, 4)).expect("z4");
+            let z64 = b.const_("z64", Word::from_u64(0, 64)).expect("z64");
+            let Src::Port { id, .. } = wide else {
+                panic!("input port src expected")
+            };
+            // Unaligned 64-bit slices of the 128-bit `wide` input.
+            let reg_in = Src::Port { id, lo: 32, hi: 96 };
+            let sram_wdata = Src::Port { id, lo: 16, hi: 80 };
+            let r = b
+                .reg("r", &reg_in, Word::from_u64(0, 64), None)
+                .expect("reg");
+            b.drive_output(o_reg, &r).expect("drive");
+            let h = b
+                .sram1rw(
+                    "u_sram",
+                    16,
+                    64,
+                    SramWires {
+                        wen,
+                        waddr,
+                        wdata: sram_wdata,
+                        ren,
+                        raddr,
+                        mbist_en: z1,
+                        mbist_wen: z1,
+                        mbist_waddr: z4,
+                        mbist_wdata: z64,
+                        mbist_raddr: z4,
+                    },
+                )
+                .expect("sram");
+            b.drive_output(o_data, &h.rdata()).expect("drive");
+        }
+        let mut sim = CycleSim::new(&ctx, "slice_top").expect("sim");
+        // wide chunks: c0 = 0x1111_2222_3333_4444, c1 = 0x5555_6666_7777_8888
+        let wide = Word {
+            chunks: vec![0x1111_2222_3333_4444, 0x5555_6666_7777_8888],
+            width: 128,
+        };
+        // bits [32, 96) of wide: (c0 >> 32) | (c1 << 32)
+        let exp_reg = 0x7777_8888_1111_2222u64;
+        // bits [16, 80) of wide: (c0 >> 16) | (c1 << 48)
+        let exp_wdata = 0x8888_1111_2222_3333u64;
+        sim.set_input("rst_n", &Word::from_u64(1, 1)).expect("rst");
+        sim.set_input("wide", &wide).expect("wide");
+        sim.set_input("wen", &Word::from_u64(1, 1)).expect("wen");
+        sim.set_input("waddr", &Word::from_u64(3, 4))
+            .expect("waddr");
+        sim.step(); // edge: reg latches the slice, sram writes row 3
+        assert_eq!(
+            sim.output("o_reg").expect("o_reg").as_u64(),
+            exp_reg,
+            "reg latched bits [32,96) of `wide`"
+        );
+        sim.set_input("wen", &Word::from_u64(0, 1)).expect("wen");
+        sim.set_input("ren", &Word::from_u64(1, 1)).expect("ren");
+        sim.set_input("raddr", &Word::from_u64(3, 4))
+            .expect("raddr");
+        sim.step(); // edge: registered read of row 3
+        assert_eq!(
+            sim.output("o_data").expect("o_data").as_u64(),
+            exp_wdata,
+            "sram row 3 holds the [16,80) slice written last edge"
         );
     }
 
