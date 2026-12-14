@@ -106,6 +106,27 @@ pub enum LayerSpec {
         rope_dim: u32,
         pos_offset: u32,
     },
+    /// Gated DeltaNet (linear attention) block: `d` = d_model, `heads`,
+    /// `d_head = d / heads`.
+    ///
+    /// A recurrent linear-attention layer that replaces self-attention in
+    /// the hybrid transformer blocks (Qwen3-Next / Qwen3.8). Per head, a
+    /// `d_head × d_head` Int8 state `S` (transposed, zero-initialized,
+    /// pinned in an A bank) evolves over the `m` steps:
+    /// `k̂ = L2norm(k)`; `p = S·k̂`; `e = p − v`; `S ← S − e·k̂ᵀ` (the
+    /// delta / rank-1 correction); `S ← S ⊙ γ` (the scalar gated decay,
+    /// `γ = u/128 < 1` with `u` from one seeded Int8 draw per layer, baked
+    /// into the decay `Scale` shift); `o = S·q`.
+    /// q/k/v are each projected from the input (width `d`) to `d_head`
+    /// per head. The per-step body runs in one hardware loop
+    /// (`LOOP_BEGIN(m)`); see `docs/architecture.md` §5.1.
+    GatedDeltaNet {
+        m: u32,
+        d: u32,
+        heads: u32,
+        weight: Precision,
+        act: Precision,
+    },
     /// Save the current activation to residual slot `slot` (shape-
     /// preserving; the slot is resolved against the running shape in
     /// [`ModelGraph::validate`]).
@@ -124,6 +145,7 @@ impl LayerSpec {
         match self {
             LayerSpec::MatMul { m, k, .. } => (*m, *k),
             LayerSpec::FusedAttention { m, d, .. } => (*m, *d),
+            LayerSpec::GatedDeltaNet { m, d, .. } => (*m, *d),
             LayerSpec::RmsNorm { m, n } | LayerSpec::L2Norm { m, n } => (*m, *n),
             LayerSpec::SwiGLU { m, n, .. } => (*m, 2 * n),
             LayerSpec::Softmax { m, n } => (*m, *n),
@@ -139,6 +161,7 @@ impl LayerSpec {
         match self {
             LayerSpec::MatMul { m, n, .. } => (*m, *n),
             LayerSpec::FusedAttention { m, d, .. } => (*m, *d),
+            LayerSpec::GatedDeltaNet { m, d, .. } => (*m, *d),
             LayerSpec::RmsNorm { m, n } | LayerSpec::L2Norm { m, n } => (*m, *n),
             LayerSpec::SwiGLU { m, n, .. } => (*m, *n),
             LayerSpec::Softmax { m, n } => (*m, *n),
@@ -165,6 +188,16 @@ impl LayerSpec {
                 // grouped width kv_heads·d_h; QK^T + PV at 2·m²·d.
                 let d_h = d / u64::from(*heads);
                 2 * m * d * (d + kv * d_h) + 2 * m * m * d
+            }
+            LayerSpec::GatedDeltaNet { m, d, heads, .. } => {
+                let (m, d) = (u64::from(*m), u64::from(*d));
+                let d_h = d / u64::from(*heads);
+                // Per head: the q/k/v projections (3·m·d·d_h, k = d), the
+                // per-step pred / rank-1 / out matmuls (3·d_h² each over m
+                // steps -> 3·m·d_h²), and the output projection
+                // (m·d·d_h, k = d_h). Over all heads (heads·d_h = d):
+                // 3·m·d² + 3·m·d·d_h + m·d² = m·d·(4·d + 3·d_h).
+                m * d * (4 * d + 3 * d_h)
             }
             LayerSpec::SwiGLU { m, n, .. } => {
                 let (m, n) = (u64::from(*m), u64::from(*n));
@@ -235,6 +268,22 @@ impl LayerSpec {
                 check_act(*act)?;
                 Ok(())
             }
+            LayerSpec::GatedDeltaNet {
+                m,
+                d,
+                heads,
+                weight: _,
+                act,
+            } => {
+                check("m", *m)?;
+                check("d", *d)?;
+                check("heads", *heads)?;
+                if d % heads != 0 {
+                    bail!("GatedDeltaNet: d ({d}) must be divisible by heads ({heads})");
+                }
+                check_act(*act)?;
+                Ok(())
+            }
             LayerSpec::RmsNorm { m, n }
             | LayerSpec::L2Norm { m, n }
             | LayerSpec::Softmax { m, n } => {
@@ -287,6 +336,7 @@ impl LayerSpec {
         match self {
             LayerSpec::MatMul { .. } => "MatMul",
             LayerSpec::FusedAttention { .. } => "FusedAttention",
+            LayerSpec::GatedDeltaNet { .. } => "GatedDeltaNet",
             LayerSpec::RmsNorm { .. } => "RmsNorm",
             LayerSpec::L2Norm { .. } => "L2Norm",
             LayerSpec::SwiGLU { .. } => "SwiGLU",

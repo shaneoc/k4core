@@ -415,6 +415,14 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let vroa_q = h_vroa.out();
     let vroas_q = h_vroas.out();
     let vroc_q = h_vroc.out();
+    // The launch-cycle row-0 read latches on the launch edge itself, but the
+    // offset registers above settle only at that edge — so the launch-cycle
+    // addresses must mux the inputs in, exactly like `dst_now`/`src_now`
+    // (a stale offset from the previous vec uop would misplace row 0's read
+    // while every later row, read after the edge, lands correctly).
+    let roa_now = b.mux("v_roa_now", &vec_launch, &vec_rowoff_a, &vroa_q)?;
+    let roas_now = b.mux("v_roas_now", &vec_launch, &vec_rowoff_asrc, &vroas_q)?;
+    let roc_now = b.mux("v_roc_now", &vec_launch, &vec_rowoff_c, &vroc_q)?;
 
     let h_vrow = b.reg_new("v_row", Word::from_u64(0, 16), None)?;
     let h_vch = b.reg_new("v_ch", Word::from_u64(0, 16), None)?;
@@ -1202,8 +1210,8 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let t168 = b.mux("v_craddr16b", &op_tr_now, &v_row, &rowp1)?;
     // C row offset (tenant co-location): the C read/write base is
     // `row + vroc_q`; at launch the first row addressed is the offset itself.
-    let t168o = b.add_u("v_craddr16o", &t168, &vroc_q)?;
-    let vec_craddr16 = b.mux("v_craddr16", &vec_launch, &vroc_q, &t168o)?;
+    let t168o = b.add_u("v_craddr16o", &t168, &roc_now)?;
+    let vec_craddr16 = b.mux("v_craddr16", &vec_launch, &roc_now, &t168o)?;
     let vec_craddr = addr_w(&mut b, "v_craddr", &vec_craddr16, ab_c)?;
     let op_swi_in = onehot(&mut b, "v_swiin", &vec_op, OP_SWI)?;
     let op_ext_in = onehot(&mut b, "v_exin", &vec_op, OP_EXT)?;
@@ -1252,7 +1260,7 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     // row counter (t164 is 0 at launch; it would drift to rowp1 in the
     // later V_WL cycles).
     let t_var0 = b.mux("v_var0", &op_conv_q, &v_ch, &t164)?;
-    let vawrow16 = b.add_u("v_awrow16", &v_row, &vroa_q)?;
+    let vawrow16 = b.add_u("v_awrow16", &v_row, &roa_now)?;
     let t159 = b.and_("v_aw3", &ch_last, &dst_is_a)?;
     let t160 = b.and_("v_aw2", &st_p3, &op_smx_q)?;
     let t161 = b.or_("v_aw1c", &op_ss_q, &op_swi_q)?;
@@ -1928,7 +1936,7 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
         // Conv1D: dst is a C bank, so both A banks take the src offset — the
         // weight tenant's row base in the mirrored bank (the non-mirrored
         // bank's read data is ignored).
-        let t_vro = b.mux(&format!("varoff{bb}"), &t_vdsg, &vroa_q, &vroas_q)?;
+        let t_vro = b.mux(&format!("varoff{bb}"), &t_vdsg, &roa_now, &roas_now)?;
         let t_var = b.add_u(&format!("varaddr{bb}"), &t_var0, &t_vro)?;
         let varr_w = addr_w(&mut b, &format!("varrw{bb}"), &t_var, ab_a)?;
         for k in 0..rows {
@@ -2279,8 +2287,8 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let dr_wrow_c = addr_w(&mut b, "dr_wrow_c", &dr_wrow_off, ab_c)?;
     // Vec C write row offsets (tenant co-location): the in-place C write
     // (`v_row`) and the transpose write (`v_te`) both ride `v_roc`.
-    let vcwrow16 = b.add_u("vc_wrow16", &v_row, &vroc_q)?;
-    let vterow16 = b.add_u("vte_wrow16", &v_te, &vroc_q)?;
+    let vcwrow16 = b.add_u("vc_wrow16", &v_row, &roc_now)?;
+    let vterow16 = b.add_u("vte_wrow16", &v_te, &roc_now)?;
     for bb in 0..2u32 {
         let mut bank_s = Vec::with_capacity(cols as usize);
         let mut bank_wen = Vec::with_capacity(cols as usize);
@@ -4448,6 +4456,173 @@ mod tests {
                     a_val(i, k) as u8,
                     "roundtrip [{i}][{k}]"
                 );
+            }
+        }
+    }
+
+    // =================================================================
+    // Bisection: the GDN body's first uses of two small-shape paths
+    // (doc §5.2 loop body; the pre-existing suites cover k >= 4 and
+    // zero row offsets only)
+    // =================================================================
+
+    /// DMA-load a `rows x cols` block from `addr` into `bank`, with the
+    /// tenant row offset, waiting for the transfer to complete.
+    #[allow(clippy::too_many_arguments)] // one per DMA port driven
+    fn v_dma_load_shape_ro(
+        sim: &mut CycleSim,
+        ext: &mut Ext,
+        bus: u32,
+        bank: u64,
+        addr: u64,
+        rows: u64,
+        cols: u64,
+        rowoff: u64,
+    ) {
+        sim.set_input_u64("dma_go", 1).expect("dma_go");
+        sim.set_input_u64("dma_op", 0).expect("dma_op");
+        sim.set_input_u64("dma_bank", bank).expect("dma_bank");
+        sim.set_input_u64("dma_ext", addr).expect("dma_ext");
+        sim.set_input_u64("dma_rows", rows).expect("dma_rows");
+        sim.set_input_u64("dma_cols", cols).expect("dma_cols");
+        sim.set_input_u64("dma_rowoff", rowoff).expect("dma_rowoff");
+        ext.step(sim, bus);
+        sim.set_input_u64("dma_go", 0).expect("dma_go");
+        sim.set_input_u64("dma_rowoff", 0).expect("dma_rowoff");
+        ext.run_until(sim, bus, |s| s.output("dma_busy").expect("b").as_u64() == 1);
+        ext.run_until(sim, bus, |s| s.output("dma_busy").expect("b").as_u64() == 0);
+    }
+
+    /// Launch one compute tile with an explicit shape and wait for done.
+    #[allow(clippy::too_many_arguments)] // one per array port driven
+    fn v_compute_shape(
+        sim: &mut CycleSim,
+        ext: &mut Ext,
+        bus: u32,
+        kt: u64,
+        mt: u64,
+        nt: u64,
+        bank: u64,
+        zero: u64,
+    ) {
+        sim.set_input_u64("arr_go", 1).expect("arr_go");
+        sim.set_input_u64("arr_kt", kt).expect("arr_kt");
+        sim.set_input_u64("arr_mt", mt).expect("arr_mt");
+        sim.set_input_u64("arr_nt", nt).expect("arr_nt");
+        sim.set_input_u64("arr_zero", zero).expect("arr_zero");
+        sim.set_input_u64("arr_bank", bank).expect("arr_bank");
+        sim.set_input_u64("arr_pe_test", 0).expect("arr_pe_test");
+        ext.step(sim, bus); // launch edge
+        sim.set_input_u64("arr_go", 0).expect("arr_go");
+        ext.run_until(sim, bus, |s| s.output("arr_busy").expect("b").as_u64() == 1);
+        ext.run_until(sim, bus, |s| s.output("arr_busy").expect("b").as_u64() == 0);
+    }
+
+    /// Launch one vector uop with the tenant row offsets and wait for IDLE.
+    #[allow(clippy::too_many_arguments)] // one per vector-pipe port driven
+    fn v_run_vec_ro(
+        sim: &mut CycleSim,
+        ext: &mut Ext,
+        bus: u32,
+        op: u64,
+        m: u64,
+        n: u64,
+        dst: u64,
+        src: u64,
+        roa: u64,
+        roas: u64,
+    ) {
+        sim.set_input_u64("vec_go", 1).expect("vec_go");
+        sim.set_input_u64("vec_op", op).expect("vec_op");
+        sim.set_input_u64("vec_shift", 0).expect("vec_shift");
+        sim.set_input_u64("vec_m", m).expect("vec_m");
+        sim.set_input_u64("vec_n", n).expect("vec_n");
+        sim.set_input_u64("vec_dst", dst).expect("vec_dst");
+        sim.set_input_u64("vec_src", src).expect("vec_src");
+        sim.set_input_u64("vec_rowoff_a", roa)
+            .expect("vec_rowoff_a");
+        sim.set_input_u64("vec_rowoff_asrc", roas)
+            .expect("vec_rowoff_asrc");
+        sim.set_input_u64("vec_rowoff_c", 0).expect("vec_rowoff_c");
+        ext.step(sim, bus); // launch edge
+        sim.set_input_u64("vec_go", 0).expect("vec_go");
+        sim.set_input_u64("vec_rowoff_a", 0).expect("vec_rowoff_a");
+        sim.set_input_u64("vec_rowoff_asrc", 0)
+            .expect("vec_rowoff_asrc");
+        ext.run_until(sim, bus, |s| s.output("vec_busy").expect("b").as_u64() == 1);
+        ext.run_until(sim, bus, |s| s.output("vec_busy").expect("b").as_u64() == 0);
+    }
+
+    /// The GDN body's in-place Sub with the src tenant co-located above the
+    /// dst (`in1` at A rows 4..8, `in2`/out at A rows 0..4, n = 1): the
+    /// launch-cycle row-0 read must use the *new* src offset (the offset
+    /// registers load on the launch edge, one edge after the read latch).
+    #[test]
+    fn core_vec_sub_row_offset() {
+        let cfg = test_cfg();
+        let bus = cfg.dma_bus_bits;
+        let mut ctx = Context::new();
+        build_core(&mut ctx, &cfg).expect("build");
+        ctx.check().expect("check");
+        let mut sim = CycleSim::new(&ctx, CORE).expect("sim");
+        let mut ext = Ext::new(64);
+        v_reset(&mut sim, &mut ext, bus);
+        // in1 (A0 rows 4..8, one byte per row): [21, 2, 8, 3]
+        ext.mem[0..4].copy_from_slice(&[21u8, 2, 8, 3]);
+        v_dma_load_shape_ro(&mut sim, &mut ext, bus, 2, 0, 4, 1, 4);
+        // Sub: out/in2 = A1 rows 0..4 (offset 0), in1 = A0 rows 4..8 (offset 4).
+        v_run_vec_ro(&mut sim, &mut ext, bus, 11 /* SUB */, 4, 1, 3, 2, 0, 4);
+        for i in 0..4u32 {
+            let row = v_a_row(&mut sim, &mut ext, bus, 1, i as u64);
+            let want = [21i8, 2, 8, 3][i as usize];
+            assert_eq!(row[0], want, "A1 row {i} col 0");
+        }
+    }
+
+    /// A rank-1 (k = 1) matmul on the 8x8 array: C[i][j] = A[i][0] * B[0][j].
+    /// The first GDN correction matmul is the first tile ever run with
+    /// k_t = 1 (and m_t < rows, n_t < cols).
+    #[test]
+    fn core_mm_k1_rank1() {
+        let cfg = test_cfg();
+        let bus = cfg.dma_bus_bits;
+        let mut ctx = Context::new();
+        build_core(&mut ctx, &cfg).expect("build");
+        ctx.check().expect("check");
+        let mut sim = CycleSim::new(&ctx, CORE).expect("sim");
+        let mut ext = Ext::new(80);
+        v_reset(&mut sim, &mut ext, bus);
+        let cols_q = cfg.pe_cols;
+        let pcols_q = cfg.phys_cols();
+        let cbw_q = k4core_hdl::build::addr_bits(pcols_q);
+        let mut colinv_val = 0u64;
+        for jp in 0..pcols_q {
+            let val = if jp < cols_q { jp } else { cols_q };
+            colinv_val |= (val as u64) << (cbw_q * jp);
+        }
+        sim.set_input_u64("colinv", colinv_val).expect("colinv");
+        // A (transposed: A[i][0] in slice 0, row i): [1, 2, 3, 4]
+        for i in 0..8u32 {
+            ext.mem[i as usize * 8..(i as usize * 8 + 8)].copy_from_slice(&[0u8; 8]);
+            if i < 4 {
+                ext.mem[i as usize * 8] = [1u8, 2, 3, 4][i as usize];
+            }
+        }
+        // B (W row 0, slices 0..3): [5, 6, 7, 8]
+        ext.mem[64..72].copy_from_slice(&[5u8, 6, 7, 8, 0, 0, 0, 0]);
+        v_dma_load_shape(&mut sim, &mut ext, bus, 2, 0, 8, 8); // A -> A0
+        v_dma_load_shape(&mut sim, &mut ext, bus, 0, 64, 1, 8); // B -> W0
+        v_compute_shape(&mut sim, &mut ext, bus, 1, 4, 4, 0, 1);
+        let mut c = [[0i32; 4]; 4];
+        for (i, crow) in c.iter_mut().enumerate() {
+            let row = v_c_row(&mut sim, &mut ext, bus, 0, i as u64);
+            crow.copy_from_slice(&row[..4]);
+        }
+        for i in 0..4u32 {
+            for j in 0..4u32 {
+                let a = [1i32, 2, 3, 4][i as usize];
+                let w = [5i32, 6, 7, 8][j as usize];
+                assert_eq!(c[i as usize][j as usize], a * w, "C[{i}][{j}] = {:?}", c);
             }
         }
     }

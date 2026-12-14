@@ -41,6 +41,7 @@ use anyhow::{bail, Result};
 use k4core_ir::fp;
 use k4core_ir::microcode::VecKind;
 use k4core_ir::model::LayerSpec;
+use k4core_ir::rng::XorShift64;
 use k4core_ir::{ModelGraph, Precision};
 
 use crate::program::{Domain, MatMul, PrimOp, Program, Tensor, VecOp, NO_TENSOR};
@@ -254,6 +255,26 @@ pub fn lower(graph: &ModelGraph) -> Result<Program> {
                     weight: *weight,
                     kv_heads: *kv_heads,
                     rope_dim: *rope_dim,
+                },
+            )?,
+            LayerSpec::GatedDeltaNet {
+                m,
+                d,
+                heads,
+                weight,
+                act: _,
+            } => lower_gdn(
+                &mut tensors,
+                &mut ops,
+                li,
+                cur,
+                cur_k,
+                graph.seed,
+                GdnLayer {
+                    m: *m,
+                    d: *d,
+                    heads: *heads,
+                    weight: *weight,
                 },
             )?,
             LayerSpec::Relu2FFN {
@@ -884,6 +905,277 @@ fn lower_attention(
     // Final quantization of the accumulated Y (Int32 -> Int8 output).
     let y8 = Tensor::intern(tensors, &format!("y8{li}"), m, d, 8, Domain::A8);
     ops.push(PrimOp::Vec(scale_shift_op(y, y8, m, d, qkv_shift)));
+    Ok((y8, None))
+}
+
+// ---- gated delta net ------------------------------------------------------
+
+/// GatedDeltaNet{m,d,heads} -> per-head weight-sliced Q/K/V projections +
+/// the per-step recurrence loop (doc §5.1). Per head `h`, with
+/// `d_h = d/heads`:
+///
+/// - `Q_h/K_h/V_h = X·W{q,k,v}[:,h]` (m, d_h, k=d), each quantized by a
+///   `ScaleShift` (`shift_to_bits(d, 8)`);
+/// - `k̂ = L2norm(k)`: `Extend` k8 -> k8c (Int8-in-C), `L2Norm` in place,
+///   `ScaleShift(0)` k8c -> k8n (the doc §5.1 "norm the quantized Int8"
+///   convention);
+/// - a `PrimOp::Loop` over the `m` steps with the stream tensors
+///   q8/k8n/v8/o8 (iteration row `t` is the step's row of each (m, d_h)
+///   region) and the d_h x d_h state `S` (zero-initialized: an unproduced
+///   body read). The body, per step:
+///   `p32 = S·k̂` (d_h,1,d_h); `p8 = SS(p32, shift_to_bits(d_h,8))`;
+///   `p8 ← v8 − p8` (that is −e, in place); `corr32 = p8·k̂ᵀ` (d_h,d_h,1);
+///   `corr8 = SS(corr32, shift_to_bits(1,8))`; `S ← S + corr8` (the delta
+///   update `S ← S − e·k̂ᵀ`, in place); `S_C = Extend(S)`;
+///   `S_C ← scale8(S_C, u)` (the gated decay, `u = (g8 + 128) & 0x7F < 128`
+///   from the layer's one seeded Int8 draw); `S = SS(S_C, 0)`;
+///   `o32 = S·q` (d_h,1,d_h); `o8[t] = SS(o32, shift_to_bits(d_h,8))` (the
+///   stream write-back);
+/// - pass B per head: `Y += o8_h·Wo[:,h]` (m, d, k=d_h) into one shared C
+///   tensor (3D-tiled; the scheduler C-load/C-store-strips the running sum
+///   between heads when d > pe_cols). The final `ScaleShift` quantizes Y
+///   to the A8 output.
+struct GdnLayer {
+    m: u32,
+    d: u32,
+    heads: u32,
+    weight: Precision,
+}
+
+fn lower_gdn(
+    tensors: &mut Vec<Tensor>,
+    ops: &mut Vec<PrimOp>,
+    li: usize,
+    x: u32,
+    cur_k: Option<u32>,
+    seed: u64,
+    gdn: GdnLayer,
+) -> Result<(u32, Option<u32>)> {
+    let GdnLayer {
+        m,
+        d,
+        heads,
+        weight,
+    } = gdn;
+    if d % heads != 0 {
+        bail!("GatedDeltaNet: d={d} must be divisible by heads={heads}");
+    }
+    let x = ensure_a8(tensors, ops, x, cur_k, &format!("ax{li}"))?;
+    let d_h = d / heads;
+    let wq = Tensor::intern(tensors, &format!("wq{li}"), d, d, 8, Domain::W);
+    let wk = Tensor::intern(tensors, &format!("wk{li}"), d, d, 8, Domain::W);
+    let wv = Tensor::intern(tensors, &format!("wv{li}"), d, d, 8, Domain::W);
+    let wo = Tensor::intern(tensors, &format!("wo{li}"), d, d, 8, Domain::W);
+    let y = Tensor::intern(tensors, &format!("y{li}"), m, d, 32, Domain::C);
+    let proj_shift = fp::shift_to_bits(d, 8);
+    let body_shift = fp::shift_to_bits(d_h, 8);
+    // One seeded Int8 draw per layer (doc §5.1): the decay gate
+    // u = (g8 + 128) & 0x7F lies in [0, 127] (a strict contraction). The
+    // salt 2^32 + li can never coincide with a flattened matmul op index,
+    // so the draw is independent of every weight draw.
+    let g8 = XorShift64::new(XorShift64::weight_seed(
+        seed,
+        (1u64 << 32).wrapping_add(li as u64),
+    ))
+    .int8();
+    let u = ((g8 + 128) & 0x7F) as u8;
+
+    let mut o8_by_head: Vec<u32> = Vec::new();
+    for h in 0..heads {
+        let tag = format!("{li}_{h}");
+        let q32 = Tensor::intern(tensors, &format!("q32{tag}"), m, d_h, 32, Domain::C);
+        let q8 = Tensor::intern(tensors, &format!("q8{tag}"), m, d_h, 8, Domain::A8);
+        let k32 = Tensor::intern(tensors, &format!("k32{tag}"), m, d_h, 32, Domain::C);
+        let k8 = Tensor::intern(tensors, &format!("k8{tag}"), m, d_h, 8, Domain::A8);
+        let k8c = Tensor::intern(tensors, &format!("k8c{tag}"), m, d_h, 8, Domain::C);
+        let k8n = Tensor::intern(tensors, &format!("k8n{tag}"), m, d_h, 8, Domain::A8);
+        let v32 = Tensor::intern(tensors, &format!("v32{tag}"), m, d_h, 32, Domain::C);
+        let v8 = Tensor::intern(tensors, &format!("v8{tag}"), m, d_h, 8, Domain::A8);
+        // Per-step body tensors: the d_h x d_h state S (unproduced — the
+        // zero state) and the body-only intermediates (never staged).
+        let s = Tensor::intern(tensors, &format!("s{tag}"), d_h, d_h, 8, Domain::A8);
+        let o8 = Tensor::intern(tensors, &format!("o8{tag}"), m, d_h, 8, Domain::A8);
+        let p32 = Tensor::intern(tensors, &format!("p32{tag}"), d_h, 1, 32, Domain::C);
+        let p8 = Tensor::intern(tensors, &format!("p8{tag}"), d_h, 1, 8, Domain::A8);
+        let corr32 = Tensor::intern(tensors, &format!("corr32{tag}"), d_h, d_h, 32, Domain::C);
+        let corr8 = Tensor::intern(tensors, &format!("corr8{tag}"), d_h, d_h, 8, Domain::A8);
+        let sc = Tensor::intern(tensors, &format!("sc{tag}"), d_h, d_h, 32, Domain::C);
+        let o32 = Tensor::intern(tensors, &format!("o32{tag}"), d_h, 1, 32, Domain::C);
+
+        // Q_h / K_h (+ the L2-normalized k̂) / V_h projections.
+        ops.push(PrimOp::MatMul(MatMul {
+            a: x,
+            b: wq,
+            c: q32,
+            m,
+            n: d_h,
+            k: d,
+            a_off: 0,
+            b_off: h * d_h,
+            c_off: 0,
+            weight,
+        }));
+        ops.push(PrimOp::Vec(scale_shift_op(q32, q8, m, d_h, proj_shift)));
+        ops.push(PrimOp::MatMul(MatMul {
+            a: x,
+            b: wk,
+            c: k32,
+            m,
+            n: d_h,
+            k: d,
+            a_off: 0,
+            b_off: h * d_h,
+            c_off: 0,
+            weight,
+        }));
+        ops.push(PrimOp::Vec(scale_shift_op(k32, k8, m, d_h, proj_shift)));
+        // k̂ on the quantized Int8 values (doc §5.1): Int8-in-C, in place.
+        ops.push(PrimOp::Vec(vec_op(VecOpSpec {
+            kind: VecKind::Extend,
+            in1: k8,
+            out: k8c,
+            m,
+            n: d_h,
+            shift: 0,
+            in1_bits: 8,
+            out_bits: 8,
+        })));
+        ops.push(PrimOp::Vec(vec_op(VecOpSpec {
+            kind: VecKind::L2Norm,
+            in1: k8c,
+            out: k8c,
+            m,
+            n: d_h,
+            shift: 0,
+            in1_bits: 8,
+            out_bits: 8,
+        })));
+        ops.push(PrimOp::Vec(scale_shift_op(k8c, k8n, m, d_h, 0)));
+        ops.push(PrimOp::MatMul(MatMul {
+            a: x,
+            b: wv,
+            c: v32,
+            m,
+            n: d_h,
+            k: d,
+            a_off: 0,
+            b_off: h * d_h,
+            c_off: 0,
+            weight,
+        }));
+        ops.push(PrimOp::Vec(scale_shift_op(v32, v8, m, d_h, proj_shift)));
+
+        // The per-step recurrence: one hardware loop over the m steps. The
+        // body matmuls' C outputs are fresh every iteration (the
+        // zero-accumulation contract, doc §5.1); S carries across.
+        let bmm = |a: u32, b: u32, c: u32, n: u32, k: u32| {
+            PrimOp::MatMul(MatMul {
+                a,
+                b,
+                c,
+                m: d_h,
+                n,
+                k,
+                a_off: 0,
+                b_off: 0,
+                c_off: 0,
+                weight,
+            })
+        };
+        let body = vec![
+            bmm(s, k8n, p32, 1, d_h), // p = S·k̂
+            PrimOp::Vec(scale_shift_op(p32, p8, d_h, 1, body_shift)),
+            PrimOp::Vec(VecOp {
+                kind: VecKind::Sub,
+                in1: v8,
+                in2: p8,
+                out: p8,
+                m: d_h,
+                n: 1,
+                off1: 0,
+                off2: 0,
+                off_out: 0,
+                shift: 0,
+                in1_bits: 8,
+                in2_bits: 8,
+                out_bits: 8,
+                pos: 0,
+            }), // p8 ← v − p = −e, in place
+            bmm(p8, k8n, corr32, d_h, 1), // e′·k̂ᵀ (rank 1)
+            PrimOp::Vec(scale_shift_op(
+                corr32,
+                corr8,
+                d_h,
+                d_h,
+                fp::shift_to_bits(1, 8),
+            )),
+            PrimOp::Vec(VecOp {
+                kind: VecKind::Add,
+                in1: corr8,
+                in2: s,
+                out: s,
+                m: d_h,
+                n: d_h,
+                off1: 0,
+                off2: 0,
+                off_out: 0,
+                shift: 0,
+                in1_bits: 8,
+                in2_bits: 8,
+                out_bits: 8,
+                pos: 0,
+            }), // S ← S − e·k̂ᵀ (the delta update), in place
+            PrimOp::Vec(vec_op(VecOpSpec {
+                kind: VecKind::Extend,
+                in1: s,
+                out: sc,
+                m: d_h,
+                n: d_h,
+                shift: 0,
+                in1_bits: 8,
+                out_bits: 8,
+            })),
+            PrimOp::Vec(vec_op(VecOpSpec {
+                kind: VecKind::Scale,
+                in1: sc,
+                out: sc,
+                m: d_h,
+                n: d_h,
+                shift: u as u32,
+                in1_bits: 32,
+                out_bits: 32,
+            })), // S ← S ⊙ (u/128), the gated decay, in place
+            PrimOp::Vec(scale_shift_op(sc, s, d_h, d_h, 0)),
+            bmm(s, q8, o32, 1, d_h), // o = S·q
+            PrimOp::Vec(scale_shift_op(o32, o8, d_h, 1, body_shift)), // o8[t] = o (stream)
+        ];
+        ops.push(PrimOp::Loop {
+            count: m,
+            streams: vec![q8, k8n, v8, o8],
+            body,
+        });
+        o8_by_head.push(o8);
+    }
+
+    // Pass B: Y = sum_h o8_h·Wo[:,h]  (m, d, k=d_h), accumulated in one C
+    // tensor — the same protocol as FusedAttention pass B (the o8 regions
+    // are staged off-chip by the loop's per-iteration A-stores).
+    for (h, o8) in o8_by_head.iter().enumerate() {
+        ops.push(PrimOp::MatMul(MatMul {
+            a: *o8,
+            b: wo,
+            c: y,
+            m,
+            n: d,
+            k: d_h,
+            a_off: 0,
+            b_off: (h as u32) * d_h,
+            c_off: 0,
+            weight,
+        }));
+    }
+    let y8 = Tensor::intern(tensors, &format!("y8{li}"), m, d, 8, Domain::A8);
+    ops.push(PrimOp::Vec(scale_shift_op(y, y8, m, d, proj_shift)));
     Ok((y8, None))
 }
 

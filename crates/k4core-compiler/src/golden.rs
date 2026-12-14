@@ -15,14 +15,14 @@
 //!   off-chip block — or a computed A8 region (the FusedAttention A->W
 //!   re-packs), taken from the program data.
 
-use anyhow::{bail, Result};
+use anyhow::{bail, ensure, Result};
 use k4core_ir::fp;
 use k4core_ir::microcode::VecKind;
 use k4core_ir::rng::XorShift64;
 use k4core_ir::Precision;
 
 use crate::plan::TensorPlan;
-use crate::program::{Domain, PrimOp, Program};
+use crate::program::{flatten_ops, Domain, PrimOp, Program, VecOp};
 
 /// Run the program and return the output tensor's values (row-major i32).
 pub fn run(program: &Program) -> Result<Vec<i32>> {
@@ -104,154 +104,7 @@ pub fn run_all(program: &Program) -> Result<Vec<Option<Vec<i32>>>> {
                 let in2 = (v.in2 != crate::program::NO_TENSOR)
                     .then(|| data[v.in2 as usize].as_ref())
                     .flatten();
-                let mut o = vec![0i32; (v.m * v.n) as usize];
-                if v.kind == VecKind::Conv1D {
-                    // Depthwise causal over the m axis: the per-column
-                    // delay state spans rows, so the golden computes the
-                    // whole m x n region at once. The weights are a
-                    // W-domain tensor drawn from the first consumer's
-                    // seed (the same draw [`fill_ext`] stages).
-                    let w = vec_weight_draw(program, v.in2)?;
-                    o.copy_from_slice(&fp::conv1d(
-                        &in1[..(v.m * v.n) as usize],
-                        v.m,
-                        v.n,
-                        &w,
-                        u32::from(v.shift),
-                    ));
-                } else {
-                    for r in 0..v.m {
-                        match v.kind {
-                            VecKind::ScaleShift => {
-                                for j in 0..v.n {
-                                    o[r as usize * v.n as usize + j as usize] = fp::scale_shift(
-                                        in1[r as usize * v.n as usize + j as usize],
-                                        u32::from(v.shift),
-                                        0,
-                                        v.out_bits,
-                                    );
-                                }
-                            }
-                            // Sign-extension is the identity on the stored value.
-                            VecKind::Extend => {
-                                for j in 0..v.n {
-                                    o[r as usize * v.n as usize + j as usize] =
-                                        in1[r as usize * v.n as usize + j as usize];
-                                }
-                            }
-                            VecKind::Silu => {
-                                for j in 0..v.n {
-                                    o[r as usize * v.n as usize + j as usize] =
-                                        fp::silu16(in1[r as usize * v.n as usize + j as usize]);
-                                }
-                            }
-                            VecKind::RmsNorm => {
-                                let row: Vec<i32> = (0..v.n)
-                                    .map(|j| in1[r as usize * v.n as usize + j as usize])
-                                    .collect();
-                                let y = fp::rmsnorm_row(&row);
-                                for j in 0..v.n {
-                                    o[r as usize * v.n as usize + j as usize] = y[j as usize];
-                                }
-                            }
-                            VecKind::L2Norm => {
-                                let row: Vec<i32> = (0..v.n)
-                                    .map(|j| in1[r as usize * v.n as usize + j as usize])
-                                    .collect();
-                                let y = fp::l2norm_row(&row);
-                                for j in 0..v.n {
-                                    o[r as usize * v.n as usize + j as usize] = y[j as usize];
-                                }
-                            }
-                            VecKind::Softmax => {
-                                let row: Vec<i32> = (0..v.n)
-                                    .map(|j| in1[r as usize * v.n as usize + j as usize])
-                                    .collect();
-                                let y = fp::softmax_row(&row, u32::from(v.shift));
-                                for j in 0..v.n {
-                                    o[r as usize * v.n as usize + j as usize] = y[j as usize];
-                                }
-                            }
-                            VecKind::Transpose => {
-                                for j in 0..v.n {
-                                    o[j as usize * v.m as usize + r as usize] =
-                                        in1[r as usize * v.n as usize + j as usize];
-                                }
-                            }
-                            VecKind::SwiGLU => {
-                                let in2 = in2.ok_or_else(|| {
-                                    anyhow::anyhow!("op {i}: SwiGLU in2 tensor not produced")
-                                })?;
-                                for j in 0..v.n {
-                                    o[r as usize * v.n as usize + j as usize] = fp::swiglu(
-                                        in1[r as usize * v.n as usize + j as usize],
-                                        in2[r as usize * v.n as usize + j as usize],
-                                    );
-                                }
-                            }
-                            // Squared ReLU, in place on the Int8-in-C region.
-                            VecKind::Relu2 => {
-                                for j in 0..v.n {
-                                    o[r as usize * v.n as usize + j as usize] = fp::relu2(
-                                        in1[r as usize * v.n as usize + j as usize],
-                                        u32::from(v.shift),
-                                    );
-                                }
-                            }
-                            // Rotary embedding, in place: the region is the
-                            // tensor's columns off1..off1+d_h (off1 == 0 for
-                            // the per-head attention tensors), position =
-                            // row + pos.
-                            VecKind::RoPE => {
-                                let cols = in1.len() / v.m as usize;
-                                let row: Vec<i32> = (0..v.n)
-                                    .map(|j| in1[r as usize * cols + v.off1 as usize + j as usize])
-                                    .collect();
-                                let y = fp::rope_row(&row, r + v.pos, v.n, v.off2);
-                                for j in 0..v.n {
-                                    o[r as usize * v.n as usize + j as usize] = y[j as usize];
-                                }
-                            }
-                            // Residual add: out == in2, in1 from its own A bank.
-                            VecKind::Add => {
-                                let in2 = in2.ok_or_else(|| {
-                                    anyhow::anyhow!("op {i}: Add in2 tensor not produced")
-                                })?;
-                                for j in 0..v.n {
-                                    o[r as usize * v.n as usize + j as usize] = fp::add8(
-                                        in1[r as usize * v.n as usize + j as usize],
-                                        in2[r as usize * v.n as usize + j as usize],
-                                    );
-                                }
-                            }
-                            // Residual subtract: the exact Add mirror
-                            // (y = in1 - in2, out == in2).
-                            VecKind::Sub => {
-                                let in2 = in2.ok_or_else(|| {
-                                    anyhow::anyhow!("op {i}: Sub in2 tensor not produced")
-                                })?;
-                                for j in 0..v.n {
-                                    o[r as usize * v.n as usize + j as usize] = fp::sub8(
-                                        in1[r as usize * v.n as usize + j as usize],
-                                        in2[r as usize * v.n as usize + j as usize],
-                                    );
-                                }
-                            }
-                            // In-place Int8 scale (the GDN decay image).
-                            VecKind::Scale => {
-                                for j in 0..v.n {
-                                    o[r as usize * v.n as usize + j as usize] = fp::scale8(
-                                        in1[r as usize * v.n as usize + j as usize],
-                                        v.shift,
-                                    );
-                                }
-                            }
-                            // Conv1D is handled above the row loop (its
-                            // per-column delay state spans rows).
-                            VecKind::Conv1D => {}
-                        }
-                    }
-                }
+                let o = vec_compute(program, i, v, in1, in2.map(Vec::as_slice))?;
                 // In-place RoPE over a sub-view of a wider tensor: write
                 // the region back into a copy of the full tensor's data
                 // (every other op's output is exactly the region).
@@ -269,10 +122,304 @@ pub fn run_all(program: &Program) -> Result<Vec<Option<Vec<i32>>>> {
                     data[v.out as usize] = Some(o);
                 }
             }
+            PrimOp::Loop {
+                count,
+                streams,
+                body,
+            } => {
+                // The body matmul's C outputs are fresh every iteration
+                // (the zero-acc contract: the scheduler zero-accumulates a
+                // body matmul on every iteration — there is no C zero-init
+                // between iterations, doc §5.1/§5.2); every other tensor
+                // (the unproduced state, the streams) carries across
+                // iterations.
+                let c_reset: Vec<(u32, usize)> = body
+                    .iter()
+                    .filter_map(|op| match op {
+                        PrimOp::MatMul(mm) => Some((mm.c, (mm.m * mm.n) as usize)),
+                        _ => None,
+                    })
+                    .collect();
+                for t in 0..*count {
+                    for (c, size) in &c_reset {
+                        data[*c as usize] = Some(vec![0i32; *size]);
+                    }
+                    for (j, bop) in body.iter().enumerate() {
+                        run_body_op(program, &mut data, i, j, bop, streams, t)?;
+                    }
+                }
+            }
         }
     }
 
     Ok(data)
+}
+
+/// The `m x n` values of one loop-body vec op (doc §5.1): the exact
+/// element-wise formulas of the top-level `Vec` arm, over already-resolved
+/// operand views (a body op resolves them itself — streams at the
+/// iteration's row, unproduced reads as zero).
+fn vec_compute(
+    program: &Program,
+    i: usize,
+    v: &VecOp,
+    in1: &[i32],
+    in2: Option<&[i32]>,
+) -> Result<Vec<i32>> {
+    let mut o = vec![0i32; (v.m * v.n) as usize];
+    if v.kind == VecKind::Conv1D {
+        // Depthwise causal over the m axis: the per-column delay state
+        // spans rows, so the golden computes the whole m x n region at
+        // once. The weights are a W-domain tensor drawn from the first
+        // consumer's seed (the same draw [`fill_ext`] stages).
+        let w = vec_weight_draw(program, v.in2)?;
+        o.copy_from_slice(&fp::conv1d(in1, v.m, v.n, &w, u32::from(v.shift)));
+    } else {
+        for r in 0..v.m {
+            match v.kind {
+                VecKind::ScaleShift => {
+                    for j in 0..v.n {
+                        o[r as usize * v.n as usize + j as usize] = fp::scale_shift(
+                            in1[r as usize * v.n as usize + j as usize],
+                            u32::from(v.shift),
+                            0,
+                            v.out_bits,
+                        );
+                    }
+                }
+                // Sign-extension is the identity on the stored value.
+                VecKind::Extend => {
+                    for j in 0..v.n {
+                        o[r as usize * v.n as usize + j as usize] =
+                            in1[r as usize * v.n as usize + j as usize];
+                    }
+                }
+                VecKind::Silu => {
+                    for j in 0..v.n {
+                        o[r as usize * v.n as usize + j as usize] =
+                            fp::silu16(in1[r as usize * v.n as usize + j as usize]);
+                    }
+                }
+                VecKind::RmsNorm => {
+                    let row: Vec<i32> = (0..v.n)
+                        .map(|j| in1[r as usize * v.n as usize + j as usize])
+                        .collect();
+                    let y = fp::rmsnorm_row(&row);
+                    for j in 0..v.n {
+                        o[r as usize * v.n as usize + j as usize] = y[j as usize];
+                    }
+                }
+                VecKind::L2Norm => {
+                    let row: Vec<i32> = (0..v.n)
+                        .map(|j| in1[r as usize * v.n as usize + j as usize])
+                        .collect();
+                    let y = fp::l2norm_row(&row);
+                    for j in 0..v.n {
+                        o[r as usize * v.n as usize + j as usize] = y[j as usize];
+                    }
+                }
+                VecKind::Softmax => {
+                    let row: Vec<i32> = (0..v.n)
+                        .map(|j| in1[r as usize * v.n as usize + j as usize])
+                        .collect();
+                    let y = fp::softmax_row(&row, u32::from(v.shift));
+                    for j in 0..v.n {
+                        o[r as usize * v.n as usize + j as usize] = y[j as usize];
+                    }
+                }
+                VecKind::Transpose => {
+                    for j in 0..v.n {
+                        o[j as usize * v.m as usize + r as usize] =
+                            in1[r as usize * v.n as usize + j as usize];
+                    }
+                }
+                VecKind::SwiGLU => {
+                    let in2 = in2
+                        .ok_or_else(|| anyhow::anyhow!("op {i}: SwiGLU in2 tensor not produced"))?;
+                    for j in 0..v.n {
+                        o[r as usize * v.n as usize + j as usize] = fp::swiglu(
+                            in1[r as usize * v.n as usize + j as usize],
+                            in2[r as usize * v.n as usize + j as usize],
+                        );
+                    }
+                }
+                // Squared ReLU, in place on the Int8-in-C region.
+                VecKind::Relu2 => {
+                    for j in 0..v.n {
+                        o[r as usize * v.n as usize + j as usize] = fp::relu2(
+                            in1[r as usize * v.n as usize + j as usize],
+                            u32::from(v.shift),
+                        );
+                    }
+                }
+                // Rotary embedding, in place: the region is the
+                // tensor's columns off1..off1+d_h (off1 == 0 for
+                // the per-head attention tensors), position =
+                // row + pos.
+                VecKind::RoPE => {
+                    let cols = in1.len() / v.m as usize;
+                    let row: Vec<i32> = (0..v.n)
+                        .map(|j| in1[r as usize * cols + v.off1 as usize + j as usize])
+                        .collect();
+                    let y = fp::rope_row(&row, r + v.pos, v.n, v.off2);
+                    for j in 0..v.n {
+                        o[r as usize * v.n as usize + j as usize] = y[j as usize];
+                    }
+                }
+                // Residual add: out == in2, in1 from its own A bank.
+                VecKind::Add => {
+                    let in2 =
+                        in2.ok_or_else(|| anyhow::anyhow!("op {i}: Add in2 tensor not produced"))?;
+                    for j in 0..v.n {
+                        o[r as usize * v.n as usize + j as usize] = fp::add8(
+                            in1[r as usize * v.n as usize + j as usize],
+                            in2[r as usize * v.n as usize + j as usize],
+                        );
+                    }
+                }
+                // Residual subtract: the exact Add mirror
+                // (y = in1 - in2, out == in2).
+                VecKind::Sub => {
+                    let in2 =
+                        in2.ok_or_else(|| anyhow::anyhow!("op {i}: Sub in2 tensor not produced"))?;
+                    for j in 0..v.n {
+                        o[r as usize * v.n as usize + j as usize] = fp::sub8(
+                            in1[r as usize * v.n as usize + j as usize],
+                            in2[r as usize * v.n as usize + j as usize],
+                        );
+                    }
+                }
+                // In-place Int8 scale (the GDN decay image).
+                VecKind::Scale => {
+                    for j in 0..v.n {
+                        o[r as usize * v.n as usize + j as usize] =
+                            fp::scale8(in1[r as usize * v.n as usize + j as usize], v.shift);
+                    }
+                }
+                // Conv1D is handled above the row loop (its
+                // per-column delay state spans rows).
+                VecKind::Conv1D => {}
+            }
+        }
+    }
+    Ok(o)
+}
+
+/// The flat (m, n)-re-shaped values of one loop-body operand at iteration
+/// `t` (doc §5.1): a stream tensor's row-`t` slice, the whole tensor for a
+/// non-stream operand, or zero when the tensor was never produced (the
+/// scheduler's one-time zero A-load of the loop state, doc §5.2).
+#[allow(clippy::too_many_arguments)] // one parameter per body-operand field
+fn body_view(
+    program: &Program,
+    data: &[Option<Vec<i32>>],
+    streams: &[u32],
+    t: u32,
+    tensor: u32,
+    m: u32,
+    n: u32,
+    what: &str,
+) -> Result<Vec<i32>> {
+    if streams.iter().any(|&s| s == tensor) {
+        let region = program.tensor(tensor)?;
+        ensure!(
+            m * n == region.cols,
+            "loop {what} stream tensor `{}` ({:?}) re-shaped to ({m} x {n}): the \
+             region's {cols}-wide row holds the op's m·n = {mn} elements",
+            region.name,
+            region.domain,
+            cols = region.cols,
+            mn = m * n
+        );
+        let d = data[tensor as usize]
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("loop stream tensor {} not produced", tensor))?;
+        let base = t as usize * region.cols as usize;
+        Ok(d[base..base + (m * n) as usize].to_vec())
+    } else {
+        // An unproduced body read is zero (the zero-initialized loop state:
+        // the scheduler A-loads the tensor's zero region once, and the
+        // off-chip fill leaves A/CSlot regions zero).
+        Ok(data[tensor as usize]
+            .clone()
+            .unwrap_or_else(|| vec![0i32; (m * n) as usize]))
+    }
+}
+
+/// Execute one op of a loop body at iteration `t` (doc §5.1): the exact
+/// value flow of the top-level `MatMul`/`Vec` arms over the body operand
+/// views (`body_view`), with the stream write-back for a stream `out`.
+/// `i`/`j` are the (loop op, body position) of error messages.
+fn run_body_op(
+    program: &Program,
+    data: &mut [Option<Vec<i32>>],
+    i: usize,
+    j: usize,
+    op: &PrimOp,
+    streams: &[u32],
+    t: u32,
+) -> Result<()> {
+    match op {
+        PrimOp::MatMul(mm) => {
+            ensure!(
+                !streams.iter().any(|&s| s == mm.c),
+                "loop op {i}.{j}: a body matmul's C output cannot be a stream"
+            );
+            let a = body_view(program, data, streams, t, mm.a, mm.m, mm.k, "matmul A")?;
+            let b = if program.tensor(mm.b)?.domain == Domain::W {
+                // The off-chip block is staged by the first consumer in
+                // flattened order (the same draw [`fill_ext`] writes).
+                let filler = first_b_consumer(program, mm.b, mm.b_off)?;
+                weight_draw(program, filler, mm.k, mm.n, mm.weight)
+            } else {
+                body_view(program, data, streams, t, mm.b, mm.k, mm.n, "matmul B")?
+            };
+            // A body matmul with a non-stream C is fresh every iteration
+            // (the Loop arm resets it at the iteration start); a second
+            // body matmul onto the same C within one iteration
+            // accumulates onto the first's result.
+            let c_old = data[mm.c as usize].clone().unwrap_or_default();
+            let mut c = vec![0i32; (mm.m * mm.n) as usize];
+            for r in 0..mm.m {
+                for col in 0..mm.n {
+                    let mut acc: i64 = 0;
+                    for k in 0..mm.k {
+                        acc += i64::from(a[r as usize * mm.k as usize + k as usize])
+                            * i64::from(b[k as usize * mm.n as usize + col as usize]);
+                    }
+                    let base = c_old
+                        .get(r as usize * mm.n as usize + col as usize)
+                        .copied()
+                        .unwrap_or(0);
+                    c[r as usize * mm.n as usize + col as usize] = (i64::from(base) + acc) as i32;
+                }
+            }
+            data[mm.c as usize] = Some(c);
+        }
+        PrimOp::Vec(v) => {
+            let in1 = body_view(program, data, streams, t, v.in1, v.m, v.n, "vec in1")?;
+            let in2 = (v.in2 != crate::program::NO_TENSOR)
+                .then(|| body_view(program, data, streams, t, v.in2, v.m, v.n, "vec in2"))
+                .transpose()?;
+            let o = vec_compute(program, i, v, &in1, in2.as_deref())?;
+            if streams.iter().any(|&s| s == v.out) {
+                // Stream write-back: the row-`t` slice of the region (the
+                // region starts zero — the off-chip A/CSlot fill — and the
+                // loop stores every row).
+                let region = program.tensor(v.out)?;
+                let d = data[v.out as usize]
+                    .get_or_insert_with(|| vec![0i32; (region.rows * region.cols) as usize]);
+                let base = t as usize * region.cols as usize;
+                d[base..base + o.len()].copy_from_slice(&o);
+            } else {
+                data[v.out as usize] = Some(o);
+            }
+        }
+        PrimOp::Loop { .. } => {
+            bail!("loop op {i}.{j}: nested loops are not executable here")
+        }
+    }
+    Ok(())
 }
 
 /// Draw the B block of matmul op `i`: `k * n` values, row-major, from the
@@ -310,7 +457,9 @@ pub fn fill_ext(ext: &mut [u8], program: &Program, plan: &TensorPlan) -> Result<
     }
 
     let mut filled: Vec<(u32, u32)> = Vec::new(); // (tensor, b_off) blocks
-    for (i, op) in program.ops.iter().enumerate() {
+                                                  // Flattened pre-order: matmuls nested in loop bodies stage their W
+                                                  // blocks with their flattened (first-consumer) index.
+    for (i, op) in flatten_ops(&program.ops).iter().enumerate() {
         if let PrimOp::MatMul(mm) = op {
             let b_t = program.tensor(mm.b)?;
             if b_t.domain != Domain::W || filled.contains(&(mm.b, mm.b_off)) {
@@ -337,7 +486,7 @@ pub fn fill_ext(ext: &mut [u8], program: &Program, plan: &TensorPlan) -> Result<
     // Conv1D weights: a W tensor consumed only by vec ops is staged by
     // its first consumer (the same draw the golden interpreter uses).
     let mut vec_filled: Vec<u32> = Vec::new();
-    for op in program.ops.iter() {
+    for op in flatten_ops(&program.ops).iter() {
         let v = match op {
             PrimOp::Vec(v) if v.kind == VecKind::Conv1D => v,
             _ => continue,
@@ -364,10 +513,11 @@ pub fn fill_ext(ext: &mut [u8], program: &Program, plan: &TensorPlan) -> Result<
     Ok(())
 }
 
-/// The op index that stages the off-chip block `(tensor, b_off)`: the first
-/// matmul referencing it (its `weight_draw` is what `fill_ext` writes).
+/// The flattened op index that stages the off-chip block `(tensor, b_off)`:
+/// the first matmul referencing it in DFS pre-order (its `weight_draw` is
+/// what `fill_ext` writes).
 fn first_b_consumer(program: &Program, tensor: u32, b_off: u32) -> Result<usize> {
-    for (i, op) in program.ops.iter().enumerate() {
+    for (i, op) in flatten_ops(&program.ops).iter().enumerate() {
         if let PrimOp::MatMul(mm) = op {
             if mm.b == tensor && mm.b_off == b_off && program.tensor(mm.b)?.domain == Domain::W {
                 return Ok(i);
@@ -385,7 +535,7 @@ fn first_b_consumer(program: &Program, tensor: u32, b_off: u32) -> Result<usize>
 fn vec_weight_draw(program: &Program, tensor: u32) -> Result<Vec<i32>> {
     let w_t = program.tensor(tensor)?;
     let mut first_vec: Option<usize> = None;
-    for (i, op) in program.ops.iter().enumerate() {
+    for (i, op) in flatten_ops(&program.ops).iter().enumerate() {
         match op {
             PrimOp::MatMul(mm) if mm.b == tensor => bail!(
                 "weight tensor {tensor}: consumed by both a matmul (op {i}) \
@@ -765,5 +915,122 @@ mod tests {
             let want = fp::conv1d(&x8c, 8, 8, &w, k);
             assert_eq!(got, want, "K = {k}, in_place = {in_place}");
         }
+    }
+
+    /// Gated DeltaNet (doc §5.1): recompute the per-step recurrence from
+    /// the draws — the per-head q/k/v projections, the L2-normalized keys,
+    /// and the zero-init `d_h x d_h` state with the per-step update
+    /// `S <- scale8(S + SS(S·k̂ᵀ mirror) , u)` spelled out as the body's
+    /// exact ops (`p = SS(S·k̂)`, `S <- add8(SS(p8·k̂ᵀ), S)` with
+    /// `p8 = sub8(v, p)`, then `S <- scale8(S, u)`), the per-step output
+    /// `o8[t] = SS(S·q_t)`, and the pass-B accumulation
+    /// `Y = Σ_h o8_h·Wo[:,h]` with the final quantization. The loop's
+    /// golden must match this naive recurrence bit-for-bit.
+    #[test]
+    fn gdn_matches_naive() {
+        let (m, d, heads) = (8u32, 8u32, 2u32);
+        let p = lower(&graph(vec![LayerSpec::GatedDeltaNet {
+            m,
+            d,
+            heads,
+            weight: Precision::Int8,
+            act: Precision::Int8,
+        }]))
+        .expect("lowers");
+        let got = run(&p).expect("runs");
+        let d_h = d / heads;
+        let x = input_draws(&p, m, d);
+        let proj_shift = fp::shift_to_bits(d, 8);
+        let body_shift = fp::shift_to_bits(d_h, 8);
+        // The decay gate: the layer's one seeded draw (li = 0, salt 2^32).
+        let g8 = XorShift64::new(XorShift64::weight_seed(p.seed, 1u64 << 32)).int8();
+        let u = ((g8 + 128) & 0x7F) as u8;
+        // The flattened index of the first matmul that stages each weight
+        // block (the same draw `fill_ext` writes).
+        let flat = flatten_ops(&p.ops);
+        let first_idx = |bname: &str, b_off: u32| -> usize {
+            flat.iter()
+                .enumerate()
+                .find_map(|(i, op)| match op {
+                    PrimOp::MatMul(mm)
+                        if p.tensor(mm.b).expect("tensor").name.as_str() == bname
+                            && mm.b_off == b_off =>
+                    {
+                        Some(i)
+                    }
+                    _ => None,
+                })
+                .expect("weight block consumer")
+        };
+        let ss = |vals: Vec<i32>, shift: u32| -> Vec<i32> {
+            vals.iter()
+                .map(|v| fp::scale_shift(*v, shift, 0, 8))
+                .collect()
+        };
+        let mut y32 = vec![0i32; (m * d) as usize];
+        for h in 0..heads {
+            let b_off = h * d_h;
+            let wq = weight_draw(&p, first_idx("wq0", b_off), d, d_h, Precision::Int8);
+            let wk = weight_draw(&p, first_idx("wk0", b_off), d, d_h, Precision::Int8);
+            let wv = weight_draw(&p, first_idx("wv0", b_off), d, d_h, Precision::Int8);
+            let wo = weight_draw(&p, first_idx("wo0", b_off), d_h, d, Precision::Int8);
+            let q8 = ss(naive_mm(&x, d, &wq, m, d_h, d), proj_shift);
+            let k8 = ss(naive_mm(&x, d, &wk, m, d_h, d), proj_shift);
+            // k̂ on the quantized Int8 values (per step).
+            let kn: Vec<i32> = (0..m)
+                .flat_map(|t| {
+                    fp::l2norm_row(&k8[t as usize * d_h as usize..(t + 1) as usize * d_h as usize])
+                })
+                .collect();
+            let v8 = ss(naive_mm(&x, d, &wv, m, d_h, d), proj_shift);
+            // The per-step recurrence on the zero-init state.
+            let mut s = vec![0i32; (d_h * d_h) as usize];
+            for t in 0..m {
+                let krow = &kn[t as usize * d_h as usize..(t + 1) as usize * d_h as usize];
+                // p8 = v - p with p = SS(S·k̂).
+                let mut p8 = vec![0i32; d_h as usize];
+                for i in 0..d_h {
+                    let mut acc: i64 = 0;
+                    for j in 0..d_h {
+                        acc += i64::from(s[i as usize * d_h as usize + j as usize])
+                            * i64::from(krow[j as usize]);
+                    }
+                    p8[i as usize] = fp::sub8(
+                        v8[t as usize * d_h as usize + i as usize],
+                        fp::scale_shift(acc as i32, body_shift, 0, 8),
+                    );
+                }
+                // S <- S + p8·k̂ᵀ (rank 1, per-element quantized)...
+                for i in 0..d_h {
+                    for j in 0..d_h {
+                        let c = (i64::from(p8[i as usize]) * i64::from(krow[j as usize])) as i32;
+                        s[i as usize * d_h as usize + j as usize] = fp::add8(
+                            fp::scale_shift(c, fp::shift_to_bits(1, 8), 0, 8),
+                            s[i as usize * d_h as usize + j as usize],
+                        );
+                    }
+                }
+                // ... then the gated decay S <- scale8(S, u).
+                for v in s.iter_mut().take((d_h * d_h) as usize) {
+                    *v = fp::scale_shift(fp::scale8(*v, u), 0, 0, 8);
+                }
+                // o8[t] = SS(S·q_t); Y += o8[t]·Wo[:,h].
+                for i in 0..d_h {
+                    let mut acc: i64 = 0;
+                    for j in 0..d_h {
+                        acc += i64::from(s[i as usize * d_h as usize + j as usize])
+                            * i64::from(q8[t as usize * d_h as usize + j as usize]);
+                    }
+                    let o = fp::scale_shift(acc as i32, body_shift, 0, 8);
+                    for c in 0..d {
+                        y32[t as usize * d as usize + c as usize] = y32
+                            [t as usize * d as usize + c as usize]
+                            .wrapping_add(o * wo[i as usize * d as usize + c as usize]);
+                    }
+                }
+            }
+        }
+        let want = ss(y32, proj_shift);
+        assert_eq!(got, want);
     }
 }

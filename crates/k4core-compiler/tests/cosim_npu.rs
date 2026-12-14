@@ -416,3 +416,13 @@ fn cosim_pre_norm_block_8x8_bit_exact() {
 fn cosim_llama_block_bit_exact() {
     cosim_model("model_llama_block.toml", "llama", Precision::Int8);
 }
+
+/// The 32x64 Qwen3.8-style hybrid reference model (GQA attention + partial
+/// RoPE, then a Gated DeltaNet sub-layer instead of the FFN) on the 32x32
+/// config — the first co-sim of a `PrimOp::Loop` frame (the per-head GDN
+/// recurrence, doc §5.2) and of the vec-pipe row-offset launch latching
+/// (the Sub's stream operand is co-located above the loop-live state).
+#[test]
+fn cosim_qwen38_hybrid_block_bit_exact() {
+    cosim_model("model_qwen38_hybrid_block.toml", "hybrid", Precision::Int8);
+}

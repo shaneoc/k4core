@@ -8,7 +8,7 @@
 //! running the scheduler (the DSE must not depend on `k4core-compiler`), and
 //! without counting in-chip re-pack traffic (documented approximation).
 
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use k4core_ir::microcode::{VecKind, VEC_DIV_STEPS, VEC_ISQ_STEPS, VEC_SMX_DIV_STEPS};
 use k4core_ir::model::{LayerSpec, ModelGraph};
 use k4core_ir::tiling::{attention_fit, matmul_tiles, vec_fit, MatMulTiles};
@@ -27,6 +27,7 @@ pub fn model_precision(model: &ModelGraph) -> Precision {
         let p = match layer {
             LayerSpec::MatMul { weight, .. }
             | LayerSpec::FusedAttention { weight, .. }
+            | LayerSpec::GatedDeltaNet { weight, .. }
             | LayerSpec::SwiGLU { weight, .. }
             | LayerSpec::Relu2FFN { weight, .. } => *weight,
             LayerSpec::RmsNorm { .. }
@@ -356,6 +357,76 @@ pub fn layer_row(
                 compute,
                 bytes,
                 *heads * (3 * subs + 11) + 3 + y_c_nops + nops_extra - (heads - kv_heads) * kvu,
+            ))
+        }
+        LayerSpec::GatedDeltaNet { m, d, heads, .. } => {
+            let d_h = *d / heads;
+            // The loop body pins the d_h x d_h state in an A bank row range
+            // and A-loads the v stream above it (doc §5.2): the A slice
+            // must hold both (2*d_h rows).
+            ensure!(
+                2 * d_h <= cfg.a_slice_depth(),
+                "GatedDeltaNet: 2*d_head ({}) exceeds the A slice depth ({}) — \
+                 the state and the v stream load cannot co-locate",
+                2 * d_h,
+                cfg.a_slice_depth()
+            );
+            // Per head: the q/k/v projections (m, d_h, d) each.
+            let tp = matmul_tiles(*m, d_h, *d, cfg)?;
+            let proj = 3 * u64::from(*heads) * sum_tiles(*m, d_h, &tp, cfg);
+            // The quantization/normalization chain per head: SS q8, SS k8,
+            // Extend k8c, L2Norm (in place), SS k8n, SS v8 — six m x d_h
+            // pipe passes plus the L2Norm row cost (a wide d_h runs the
+            // per-strip protocol, as RmsNorm).
+            vec_fit(VecKind::L2Norm, *m, d_h, cfg)?;
+            let l2c = if d_h > cfg.pe_cols {
+                chunks(d_h, cfg.pe_cols.min(cfg.pe_rows))
+            } else {
+                chunks(d_h, lanes)
+            };
+            let chain = u64::from(*heads)
+                * u64::from(*m)
+                * (5 * chunks(d_h, lanes) + 2 * l2c + u64::from(VEC_DIV_STEPS + VEC_ISQ_STEPS));
+            // The per-step loop body per head (m steps): the pred
+            // (d_h,1,d_h) and out (d_h,1,d_h) matmuls, the rank-1
+            // (d_h,d_h,1) matmul, and the five d_h-wide pipe passes
+            // (SS p8, Sub, SS corr8, Add, Extend, Scale, SS S, SS o8 —
+            // the two (d_h x 1) passes at chunk 1).
+            let tpred = matmul_tiles(d_h, 1, d_h, cfg)?;
+            let tr1 = matmul_tiles(d_h, d_h, 1, cfg)?;
+            let step = 2 * sum_tiles(d_h, 1, &tpred, cfg) // pred + out
+                + sum_tiles(d_h, d_h, &tr1, cfg) // rank-1
+                + 5 * u64::from(d_h) * chunks(d_h, lanes)
+                + 3 * u64::from(d_h);
+            let loopc = u64::from(*m) * u64::from(*heads) * step;
+            // Pass B per head: Y += o8_h·Wo[:,h] (m, d, k=d_h).
+            let tw = matmul_tiles(*m, *d, d_h, cfg)?;
+            let wo = u64::from(*heads) * sum_tiles(*m, *d, &tw, cfg);
+            let compute = proj + chain + loopc + wo + u64::from(*m) * chunks(*d, lanes);
+            let bytes = 3 * u64::from(*heads) * u64::from(*m) * u64::from(*d) // A input, q/k/v per head
+                + 4 * u64::from(*d) * u64::from(*d) // wq/wk/wv/wo (d x d each)
+                + 5 * u64::from(*m) * u64::from(*d) // loop streams: v, k x2, q, o per step
+                + u64::from(*m) * u64::from(*d); // final y8 output
+                                                 // nops per head: the three projection matmuls (A/W/compute per
+                                                 // sub-tile) + the six chain pipe uops + the loop prelude (the
+                                                 // three stream A-stores + the state zero A-load) + the rolled
+                                                 // body (5 DMAs + 3 computes + 8 vec = 16 uops per step) + the
+                                                 // LOOP_BEGIN/END frame + the pass-B matmul. Wide Y (d >
+                                                 // pe_cols) strip-stores the running sum: (2*heads-1) C DMA
+                                                 // uops over the (m,n) tiles, as FusedAttention.
+            let psub = tp.m_tiles * tp.n_tiles * tp.k_tiles;
+            let wsub = tw.m_tiles * tw.n_tiles * tw.k_tiles;
+            let y_c_nops = if *d > cfg.pe_cols {
+                (2 * *heads - 1) * tw.m_tiles * tw.n_tiles
+            } else {
+                0
+            };
+            Ok(row(
+                "GatedDeltaNet",
+                format!("m={} d={} h={}", m, d, heads),
+                compute,
+                bytes,
+                *heads * (9 * psub + 6 + 4 + 16 * *m + 2 + 3 * wsub) + y_c_nops + 1,
             ))
         }
         LayerSpec::Relu2FFN { m, n, k, .. } => {

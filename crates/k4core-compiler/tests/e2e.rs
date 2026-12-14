@@ -244,6 +244,51 @@ fn e2e_attention_bit_exact() -> Result<()> {
     check_output(&h, &p, &cfg(), &golden)
 }
 
+#[test]
+fn e2e_gdn_bit_exact() -> Result<()> {
+    let (h, p, s) = run_model(vec![LayerSpec::GatedDeltaNet {
+        m: 8,
+        d: 8,
+        heads: 2,
+        weight: Precision::Int8,
+        act: Precision::Int8,
+    }])?;
+    // One hardware loop frame per head over the 8 steps; the frame's
+    // per-iteration delta is the stream region's byte pitch.
+    let lbs: Vec<usize> = (0..s.uops.len())
+        .filter(|&i| s.uops[i].kind == UopKind::LoopBegin)
+        .collect();
+    assert_eq!(lbs.len(), 2, "one loop frame per head");
+    for &lb in &lbs {
+        assert_eq!(s.uops[lb].len, 8, "the loop runs over the m steps");
+        assert_eq!(
+            s.uops[lb].ext_addr, 8,
+            "delta = beat_pad(d_h) on a 64-bit bus"
+        );
+    }
+    // The rolled body: 5 DMAs + 3 computes + 8 vector ops = 16 uops.
+    let le = s
+        .uops
+        .iter()
+        .position(|u| u.kind == UopKind::LoopEnd)
+        .expect("the loop frame closes");
+    let body = &s.uops[lbs[0] + 1..le];
+    assert_eq!(
+        (
+            body.iter().filter(|u| u.kind == UopKind::DmaLoad).count(),
+            body.iter().filter(|u| u.kind == UopKind::DmaStore).count(),
+            body.iter()
+                .filter(|u| u.kind == UopKind::ComputeTile)
+                .count(),
+            body.iter().filter(|u| u.kind == UopKind::VecPost).count(),
+        ),
+        (4, 1, 3, 8),
+        "the rolled GDN body is 5 DMAs + 3 computes + 8 vec uops: {body:?}"
+    );
+    let golden = golden_run(&p)?;
+    check_output(&h, &p, &cfg(), &golden)
+}
+
 /// Wide attention on 8x8 (doc §5.1 pass B): d=16 > pe_cols=8, so the Y
 /// output (8x16) stages its two (m,n) strips in a CSlot region. Each head
 /// runs its own (8, 16, k=4) Y matmul: head 0 computes the strips and

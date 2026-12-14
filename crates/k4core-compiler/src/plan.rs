@@ -272,7 +272,7 @@ pub fn build_plan(program: &Program, cfg: &HwConfig) -> Result<TensorPlan> {
 /// `Dense` otherwise.
 fn weight_layout(program: &Program, id: u32) -> RegionLayout {
     let mut consumers: Vec<(u32, u32, u32)> = Vec::new(); // (b_off, k, n)
-    for op in &program.ops {
+    for op in crate::program::flatten_ops(&program.ops) {
         if let crate::program::PrimOp::MatMul(mm) = op {
             if mm.b == id {
                 consumers.push((mm.b_off, mm.k, mm.n));

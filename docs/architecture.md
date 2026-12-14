@@ -22,6 +22,7 @@ microcode schedule, and end-to-end bit-exact + cycle-accurate verification.
 k4core/
 ├── Cargo.toml                  # virtual workspace (resolver = "2")
 ├── AGENTS.md                   # build/test/clippy/verilator commands
+├── tech.toml                   # default PDK (sky130-small, 4.0 mm² budget)
 ├── docs/architecture.md        # this file
 ├── crates/
 │   ├── k4core-ir/               # IR types + fixed-point spec + microcode encoding
@@ -30,11 +31,11 @@ k4core/
 │   ├── k4core-compiler/         # lowering, tiler, microcode scheduler, golden model
 │   ├── k4core-dse/              # roofline + area-budget DSE, JSON/MD reports
 │   └── k4core-cli/              # `k4core` binary (dse / gen / sim)
-└── examples/
-    ├── tech_sky130_small.toml      # 4.0 mm² budget
-    ├── tech_asap7_edge.toml        # 16.0 mm² budget
-    ├── model_transformer_block.toml   # m=32, d=64  (Int8 + Ternary graphs)
-    └── model_transformer_medium.toml  # m=256, d=512, 4 layers (Int8 + Ternary)
+├── model_transformer_block.toml     # m=32, d=64  (Int8 + Ternary graphs)
+├── model_transformer_medium.toml    # m=256, d=512, 4 layers (Int8 + Ternary)
+├── model_llama_block.toml           # m=32, d=64, GQA + partial RoPE + SwiGLU
+├── model_bitnet_block.toml          # m=32, d=64, ternary + squared-ReLU FFN
+└── model_qwen38_hybrid_block.toml   # m=32, d=64, GQA + RoPE + GatedDeltaNet
 ```
 
 Dependency order (strict):
@@ -80,6 +81,10 @@ pub enum LayerSpec {
         m: u32, d: u32, heads: u32, weight: Precision, act: Precision,
         kv_heads: Option<u32>, rope_dim: Option<u32>,
     },
+    // Gated DeltaNet (d_head = d/heads): per head, q/k/v projections, a
+    // per-step recurrence over the m steps on a d_head x d_head Int8 state
+    // S (the Gated Delta Rule), then an output projection (doc §5.1).
+    GatedDeltaNet { m: u32, d: u32, heads: u32, weight: Precision, act: Precision },
     RmsNorm { m: u32, n: u32 },
     // Row-wise L2 normalization (in: m x n, out: m x n, Int8 domain):
     // each row scaled to unit L2 length (the coarse Int8 image of x / ||x||).
@@ -749,9 +754,15 @@ one op per uop (`ScaleShift`/`SiLU`/`RmsNorm`/`L2Norm`/`Softmax`/
   latched at launch: the dst A bank reads/writes at `v_row + row_off_a`
   (and, for Add, its `in1` from the src A bank at `v_row + row_off_asrc`),
   the C banks at `row + row_off_c` (reads and writes, including the
-  transpose write). Conv1D's dst is a C bank, so both A banks take the
-  src offset — the mirrored A bank serves the weight rows at
-  `tap + row_off_asrc` during the V_WL preamble (the non-mirrored bank's
+  transpose write). The row-0 read latches **on the launch edge itself**
+  (the banks' zero-latency `rdata_comb` is captured in the same edge that
+  loads the offset registers), so the launch-cycle addresses mux the
+  *inputs* in (`row_off_a`/`row_off_asrc`/`row_off_c` are launch-muxed
+  exactly like `dst_now`/`src_now`); every later row, read after the edge,
+  takes the settled registers — a stale offset from the previous vec uop
+  would misplace only row 0's read. Conv1D's dst is a C bank, so both A
+  banks take the src offset — the mirrored A bank serves the weight rows
+  at `tap + row_off_asrc` during the V_WL preamble (the non-mirrored bank's
   read data is ignored). RoPE launches carry 0 — the sequencer forces
   every row offset to 0 on RoPE uops (their `w1`/`w5` slots are the FREQ
   class / `rope_dim` / `pos`), so an in-bank RoPE requires a row-0
@@ -956,7 +967,8 @@ pub struct Tensor { id, name, rows, cols, bits /*8|16|32*/, domain }
 pub enum PrimOp {
     MatMul { a, b, c, m, n, k, a_off, b_off, c_off, weight: Precision },
     Vec { kind: VecKind, in1, in2, out, m, n, off1, off2, off_out,
-          shift, in1_bits, in2_bits, out_bits },
+          shift, in1_bits, in2_bits, out_bits, pos },
+    Loop { count: u32, streams: Vec<u32>, body: Vec<PrimOp> },
 }
 pub struct Program { model: String, seed: u64, tensors: Vec<Tensor>,
                      ops: Vec<PrimOp>, input: u32, output: u32 }
@@ -1017,6 +1029,48 @@ evictions). In-place ops use `out == in1`. Lowerings:
   a narrow Y accumulates in its C bank with zero C traffic. A final
   `ScaleShift(shift_to_bits(d,8))` quantizes `Y` to the Int8 `y8` output
   (strip-scheduled for wide d).
+- `GatedDeltaNet{m,d,heads,weight,act}` (d_h = d/heads) -> a **two-pass,
+  per-head** expansion around one hardware `Loop`. **Pass A** (per head
+  `h`, single-shot, before the loop): `Q_h = X·Wq[:, h·d_h..]`,
+  `K_h = X·Wk[...]`, `V_h = X·Wv[...]` (each m×d_h, k=d, `b_off = h·d_h`),
+  each followed by `ScaleShift(shift_to_bits(d,8))` -> Int8 `q8`/`k8`/`v8`;
+  the quantized key is L2-normalized **in place** (`Extend` A->C,
+  `L2Norm` on the Int8-in-C region, `ScaleShift(0)` back to A) producing
+  `k8n` (the normalized `k̂`, doc §2.2's row-wise `l2norm_row`). **The
+  recurrence** is one `Loop { count: m, streams: [q8, k8n, v8, o8], body }`
+  per head — an 11-op body (`m = d_h` rows, `n` per op):
+  `p32 = S·k̂n` (d_h×1×d_h; the `c` output is fresh every iteration),
+  `ScaleShift(p32, shift_to_bits(d_h,8))` -> `p8`,
+  `Sub(v8 − p8)` -> `p8` in place (`p8 = −e`, the delta error),
+  `corr32 = p8·k̂nᵀ` (d_h×d_h×**1** — a rank-1 outer product, the first
+  k = 1 tile the array runs),
+  `ScaleShift(corr32, shift_to_bits(1,8)=0)` -> `corr8`,
+  `Add(corr8)` into `S` in place (`S ← S − e·k̂ᵀ`),
+  `Extend(S)` -> Int32 `sc`, `Scale(sc, u)` in place (`S ← S ⊙ u/128`,
+  the gated decay; `u` is one seeded Int8 draw per layer, `(g8+128)&0x7F` ∈
+  [0,127], salt `2^32 + li` — never a matmul op index, so it cannot
+  collide with a weight draw, doc §2.4),
+  `ScaleShift(sc, 0)` back to A -> `S` (the decayed, quantized state,
+  in place), `o32 = S·q8` (d_h×1×d_h), `ScaleShift(o32,
+  shift_to_bits(d_h,8))` -> `o8` (the output stream, A-stored every
+  iteration). The `d_h×d_h` Int8 state `S` is **unproduced** (the zero
+  state): a body read of a tensor no op produces resolves to zero, and
+  the scheduler one-time zero-loads the state region (doc §5.2). **Pass
+  B** (per head): `Y += o8_h·Wo[:, h·d_h..]` into one shared Int32 C
+  tensor `Y` (m×d, k=d_h) — the same protocol as FusedAttention pass B
+  (the o8 regions are staged off-chip by the loop's per-iteration
+  A-stores); a final `ScaleShift(shift_to_bits(d,8))` quantizes `Y` to
+  the Int8 `y8` output. `PrimOp::Loop` stream semantics: each stream
+  tensor is a `count × cols` A8 region whose row `t` is a flat `cols`-
+  element slice, re-shaped by the consuming body op (a body `MatMul`
+  operand re-shapes to `m·k`/`k·n`; a body `Vec` operand requires
+  `m·n == cols`); a body `MatMul` `c` can never be a stream (the C write
+  addresses bank (0,0) and cannot advance per iteration); a body `MatMul`
+  with a non-stream `c` is fresh every iteration (zero-accumulation,
+  doc §5.2). `Program::flatten_ops` (DFS pre-order: a `Loop` op, then its
+  body, recursively) is the op-index basis for `golden::weight_draw`,
+  `golden::fill_ext`, and `plan::weight_layout`, so matmuls nested in
+  loop bodies get deterministic, reproducible seeds.
 - `Relu2FFN{m,n,k}` (BitNet-style; in: m×k, out: m×k) -> 5 ops:
   `H32 = X·W_up` (m×n×k), `ScaleShift(shift_to_bits(k,8))` -> Int8 `h8`
   (in place on C), `Vec Relu2` in place on the same C region (the
@@ -1237,6 +1291,54 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
   width-limited per strip (`rows = m_rows`, `cols = n_t'` words) into
   its slot at `(m_off, n_off)` (row pitch = the region stride); a
   narrow live C intermediate is never stored (it stays in its bank).
+- *loop op* (`PrimOp::Loop`, doc §5.1) — the v1 scheduler supports a
+   **single loop level** (nested loops are rejected here; the golden runs
+   them recursively). **Body class:** every body op is single-tile and
+   in-bank — a body `MatMul` is one m/n/k tile at zero offsets with a
+   C-domain `c` that is **narrow** (`n ≤ pe_cols`), non-stream, and unique
+   per body matmul (the body zero-accumulates every matmul; cross-matmul
+   C accumulation is inexpressible between iterations), with an A8 `a`
+   and a **stream** `b` (a W-domain B would need a static W-load, an A8
+   re-pack B an in-frame A-load); a body `Vec` is `ScaleShift`/`Add`/
+   `Sub`/`Extend`/`Scale` only (the strip-scheduled kinds are unrollable
+   only outside a frame) and `vec_fit`-bounded. **Pre-loop one-shots**
+   (first-use order): each stream read is staged (an A-store of a resident
+   tenant, if any) and its bank copy dropped — a bank-resident row cannot
+   advance with the frame; the per-iteration stream DMAs read the region.
+   **State detection:** a body `A8` READ that is produced nowhere — not a
+   top-level input/output, not a stream, and not written by an *earlier*
+   body op (body order — a tensor the body re-writes in place, like the
+   decayed state, still counts, its first use being the read) — is the
+   **loop state** (unproduced ⇒ the golden resolves it to zero). Each
+   state must fit `rows ≤ a_depth` and `rows + cols ≤ a_depth` (its stream
+   co-location) and is A-loaded **once** into a bank **row-0 full tenant**
+   before the frame (`loop_live`, so it never evicts mid-body). Because
+   both the state (row 0 of one A-bank, stream above) and the body
+   intermediates (row 0 of the other) need row 0, the scheduler first
+   frees the state's row-0 window `[0, rows+cols)` in **both** A-banks
+   (an `evict_a_range`): a live, full, *unstaged* tenant blocking it (a
+   pinned residual, or the loop's own input — full at wide geometries,
+   partial and non-blocking at narrow ones) is A-stored off-chip and
+   re-loaded by its later consumers; staged/partial/dead tenants clear
+   store-free. **Body
+   emission** (iteration-0 addresses): a body `MatMul` uses its A tenant
+   directly at row 0 in the A bank's own compute pair, W-loads the stream
+   B row per iteration (one region row re-shaped to (k, n): bank row `i`
+   takes bytes `[i·n, i·n+n)` — stride `n`), and zero-accumulates the C
+   (fresh every iteration); a body `ScaleShift` reads the src C bank and
+   writes the A dst — an A tenant of the same tensor already resident is
+   **overwritten in place** (the state's decay write-back) with no new
+   placement, and a *stream* out is always a partial tenant A-stored per
+   iteration (its bank rows packed into region row `t`); `Add`/`Sub` are
+   in place (`out == in2`, the resident state) with `in1` either a stream
+   (A-loaded per iteration into the src A bank, co-located *above* the
+   dst tenant — the two A banks must differ) or a body-produced bank
+   tenant read in place; `Extend` (resident A8 → C) and `Scale` (in place
+   on C) are the single-shot forms. **Framing:** with `count ≥ 2` the body
+   rolls into one `LOOP_BEGIN(count, delta)` / `LOOP_END` frame only when
+   **every** body DMA steps by the same per-iteration byte `delta`
+   (`Body::uniform_delta`; the GDN body's stream DMAs all share
+   `beat_pad(d_h)`); `count == 1` emits the body unframed.
 - *placement & evictions* — a new `rows`-row A tenant is placed in five
   tiers that mirror the legacy single-tenant eviction preference
   *exactly* (so every pre-existing schedule is byte-identical) before the
@@ -1295,7 +1397,21 @@ intermediates). Inputs and weights are drawn from `ir::rng` by tensor id /
 Program op index — `golden::run(&Program) -> Vec<i32>` (the output tensor's
 i32 words) is what every e2e test compares against bit-for-bit, and
 `golden::fill_ext` writes the input/weight regions into offchip memory at
-the plan's offsets for the simulator.
+the plan's offsets for the simulator. A `PrimOp::Loop` runs its `body`
+`count` times, re-shaping each stream tensor's region row `t` (a flat
+`cols`-element slice) into the consuming op's view (a body `MatMul`
+operand to `m·k`/`k·n`, a body `Vec` operand to `m·n`, both required to
+equal `cols`). Two loop rules keep the golden in lock-step with the
+scheduler's frame: (1) a body `MatMul` with a **non-stream** `c` is
+**fresh every iteration** — the interpreter resets the C output before
+each iteration's body (the zero-accumulation contract, doc §5.2; the
+hardware zero-accumulates the body C at iteration 0's launch and the
+frame's per-iteration relaunch), so accumulation is only *within* one
+iteration; and (2) a body READ of a tensor **produced nowhere** (the loop
+state) resolves to **zero** — the golden zero-fills such operands
+(`body_view`), mirroring the scheduler's one-shot zero A-load of the state
+region. Nested loops are executed recursively (the v1 scheduler rejects
+them, doc §5.2).
 
 ---
 
@@ -1344,6 +1460,9 @@ dma_bytes: MatMul n_tiles·m·k + m_tiles·k·n + 4·m·n
                # head, K/V per KV group; wide-Y CSlot strip traffic
                # (head 0 C-stores, later heads C-load the running sum;
                # §5.1 pass B);
+           GatedDeltaNet 3·heads·m·d + 4·d² + 5·m·d + m·d
+               # A input (q/k/v per head), Wq/Wk/Wv/Wo (d×d each), the
+               # loop streams (v, k×2, q, o per step), the final y8;
            Relu2FFN m·k + 2·n·k + m·k;   # X, W_up + W_down, Y
            RmsNorm/L2Norm/Softmax 0  (in-chip re-pack traffic is not counted)
            RoPE/Residual* 0  (in-bank passes)
@@ -1361,6 +1480,13 @@ sum for heads after the first), plus inline RoPE `heads + kv_heads`
 `kvn = 2·sub_tq + 8` uops each of the `heads − kv_heads` group followers
 skips (the K/V matmul uops + the re-pack/quant chain); Relu2FFN:
 `3·sub_u + 3·sub_d + 5` (the two matmuls + the Relu2/SS chain);
+GatedDeltaNet: `heads·(9·psub + 6 + 4 + 16·m + 2 + 3·wsub) + y_c_nops + 1`
+(the three projection matmuls at `3·psub` each — `9·psub`, the six
+quantization/normalization chain uops, the loop prelude: three stream
+A-stores + the state zero A-load = `4`, the rolled body `16·m` (5 DMAs +
+3 computes + 8 vec per step), the `LOOP_BEGIN`/`END` frame = `2`, the
+pass-B matmul `3·wsub`, the wide-Y C-strip `y_c_nops = (2·heads−1)·m_tiles·n_tiles`
+when `d > pe_cols`, and the final `y8` SS = `1`);
 standalone RoPE: `3·heads`; ResidualAdd: `3` (A-load both, add,
 A-store); ResidualSave: `0`) — A-load/W-load/compute per sub-tile,
 plus the program frame). The model total is `Σ over layers`;

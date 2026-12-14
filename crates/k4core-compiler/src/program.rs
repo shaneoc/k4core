@@ -103,11 +103,41 @@ pub struct VecOp {
     pub pos: u32,
 }
 
-/// A primitive program op.
+/// A loop: run `body` `count` times, with the `streams` tensors addressed
+/// at iteration row `t` inside the body (doc §5.1).
+///
+/// The loop mirrors the hardware `LOOP_BEGIN`/`LOOP_END` frame 1:1: the
+/// scheduler rolls the body into one frame only when every body DMA steps
+/// by the same per-iteration byte delta (the frame's `delta`); the golden
+/// runs the body `count` times with the stream views below. Stream
+/// semantics (the stream tensor is a `count × cols` A8 region whose row
+/// `t` is a flat `cols`-element slice, re-shaped by the consuming op):
+///
+/// - a body `MatMul` `a`/`b` operand: `A[i][j] = slice[i·k + j]` /
+///   `B[i][j] = slice[i·n + j]` (`m·k`/`k·n` must equal the region's
+///   `cols`); the `c` output can never be a stream (the C write addresses
+///   bank (0,0) and cannot advance per iteration);
+/// - a body `Vec` `in1`/`in2`/`out` operand: the op's `m·n` region is the
+///   slice (`m·n` must equal `cols`);
+/// - a body `MatMul` with a non-stream `c` is fresh every iteration (base
+///   0, zero-accumulate); accumulation is only within one iteration
+///   (there is no C zero-init between iterations, doc §5.2);
+/// - a body read of a tensor that no op produces resolves to zero (the
+///   scheduler's one-time zero A-load of the state region, doc §5.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrimOp {
     MatMul(MatMul),
     Vec(VecOp),
+    Loop {
+        /// Trip count (`m` steps for the GDN recurrence).
+        count: u32,
+        /// The A8 tensors addressed at iteration row `t` in the body.
+        streams: Vec<u32>,
+        /// The body ops (a flat list of `MatMul`/`Vec`; nested loops are
+        /// legal in the Program — the golden executes them recursively —
+        /// but the scheduler supports a single loop level, doc §5.2).
+        body: Vec<PrimOp>,
+    },
 }
 
 /// A lowered model: the tensor list, the flat op list, and the model's
@@ -134,3 +164,19 @@ impl Program {
 
 /// The "unset" id for `VecOp::in2` on single-input ops.
 pub const NO_TENSOR: u32 = u32::MAX;
+
+/// Flatten an op list to its DFS pre-order (a `Loop` op, then its body,
+/// recursively). This ordering is the program's op-index basis for
+/// anything that seeds or stages off-chip data (`golden::weight_draw`,
+/// `golden::fill_ext`, `plan::weight_layout`), so matmuls nested in loop
+/// bodies get deterministic, reproducible seeds.
+pub fn flatten_ops(ops: &[PrimOp]) -> Vec<&PrimOp> {
+    let mut out = Vec::with_capacity(ops.len());
+    for op in ops {
+        out.push(op);
+        if let PrimOp::Loop { body, .. } = op {
+            out.extend(flatten_ops(body));
+        }
+    }
+    out
+}

@@ -1,6 +1,8 @@
 //! Schedule-only coverage for the repo's 32x64 reference models
-//! (`model_llama_block.toml`: GQA + partial RoPE + residuals + SwiGLU, and
-//! `model_bitnet_block.toml`: Ternary + Relu2FFN + residuals).
+//! (`model_llama_block.toml`: GQA + partial RoPE + residuals + SwiGLU,
+//! `model_bitnet_block.toml`: Ternary + Relu2FFN + residuals, and
+//! `model_qwen38_hybrid_block.toml`: GQA + partial RoPE + a Gated DeltaNet
+//! sub-layer + residuals).
 //!
 //! These shapes are too slow for the Rust CycleSim as a routine CI gate
 //! (doc §9: full-size simulation is deep verification, not a gate); the
@@ -106,4 +108,13 @@ fn llama_block_schedules() {
 #[test]
 fn bitnet_block_schedules() {
     schedule_both("model_bitnet_block.toml", Precision::Ternary);
+}
+
+/// The Gated DeltaNet hybrid: the loop-state A-bank co-location (2·d_h = 32
+/// array rows) is exactly at the test-scale A-bank array-row budget, so this
+/// is the placement gate the full RTL co-sim (cosim_npu) exercises only
+/// impractically fast.
+#[test]
+fn qwen38_hybrid_block_schedules() {
+    schedule_both("model_qwen38_hybrid_block.toml", Precision::Int8);
 }
