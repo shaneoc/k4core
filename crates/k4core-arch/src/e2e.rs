@@ -3,7 +3,7 @@
 //! and bit-exact verification against the golden model (doc §9.3).
 
 use k4core_hdl::word::Word;
-use k4core_ir::microcode::{BANK_A0, BANK_C0, BANK_W0, MicroOp};
+use k4core_ir::microcode::{BANK_A0, BANK_C0, BANK_W0, DMA_PACK_TERNARY, MicroOp};
 use k4core_ir::{HwConfig, Precision};
 
 use crate::harness::Harness;
@@ -91,7 +91,9 @@ fn golden_c_ternary() -> [[i32; 8]; 8] {
     c
 }
 
-/// Fill ext with the standard A@0 layout and the ternary W@64 layout.
+/// Fill ext with the standard A@0 layout and the *packed* ternary W@64
+/// layout: 4 trits/byte (the canonical little-endian packing, 2 bits per
+/// weight), so an 8-column row is 4 bytes.
 fn fill_ext_ternary(h: &mut Harness) {
     for i in 0..8u32 {
         for k in 0..8u32 {
@@ -99,9 +101,15 @@ fn fill_ext_ternary(h: &mut Harness) {
         }
     }
     for k in 0..8u32 {
-        for j in 0..8u32 {
-            h.ext[64 + k as usize * 8 + j as usize] = w3_val(k, j) as u8;
-        }
+        let row: Vec<i32> = (0..8u32).map(|j| i32::from(w3_val(k, j))).collect();
+        k4core_ir::pack_weights(
+            &mut h.ext[64 + k as usize * 4..],
+            1,
+            &row,
+            8,
+            Precision::Ternary,
+        )
+        .expect("packs");
     }
 }
 
@@ -148,10 +156,12 @@ fn top_matmul_roundtrip_via_uops() {
 
 /// Ternary precision end-to-end (doc §9.6): the same 8x8x8 matmul with
 /// `precision = Ternary`. The ternary PE replaces the multiplier with a
-/// conditional add/subtract (`b==1 -> +a`, `b==0 -> 0`, `b==-1 -> -a`), which
-/// is bit-exact against the golden's `a*b` for `b in {-1,0,1}`. The weight
-/// bytes are laid out identically to Int8 (8 bits each: 0xFF = -1), so the
-/// uop program and DMA shapes are unchanged.
+/// conditional add/subtract (`b==1 -> +a`, `b==0 -> 0`, else `-> -a`), which
+/// is bit-exact against the golden's `a*b` for `b in {-1,0,1}`. The weights
+/// are stored natively bit-packed (4 trits/byte, the canonical 2-bit
+/// codes `0b00`/`0b01`/`0b11`), loaded with the `DMA_PACK_TERNARY` mode:
+/// the DMA unpacker sign-extends each crumb to the array's 2-bit weight
+/// width.
 #[test]
 fn top_ternary_matmul_e2e() {
     let cfg = HwConfig {
@@ -163,7 +173,9 @@ fn top_ternary_matmul_e2e() {
 
     let uops = [
         MicroOp::dma_load_shape(BANK_A0, 0, 8, 8, 8),
-        MicroOp::dma_load_shape(BANK_W0, 64, 8, 8, 8),
+        // Packed ternary W-load: 4 trits/byte (flags = DMA_PACK_TERNARY),
+        // 4 packed bytes per 8-column row.
+        MicroOp::dma_load_shape_packed(BANK_W0, 64, 8, 8, 4, DMA_PACK_TERNARY),
         MicroOp::compute(BANK_C0, true, 0, 0, 0, 8, 8, 8),
         MicroOp::dma_store_shape(BANK_C0, 128, 8, 8, 32),
         MicroOp::halt(),

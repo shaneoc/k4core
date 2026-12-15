@@ -4,9 +4,12 @@
 //! through their regions. Layouts mirror the width-limited strided DMA
 //! stores (doc §4.2):
 //!
-//! - `Dense`: row-major, `stride = cols` bytes/row — model inputs and
-//!   plain (single-consumer) weights (the given format; the strided
-//!   DMA load reads sub-tiles of it);
+//! - `Dense`: row-major, `stride = cols` bytes/row for the byte-domain
+//!   tensors (the model inputs) — and `stride = packed_row_bytes(cols,
+//!   precision)` for the weight tensors, whose rows are bit-packed at the
+//!   consuming matmul's weight precision (Int8 = 1 byte/element, Int4 =
+//!   2/byte, Ternary = 4/byte; the strided DMA load reads sub-tiles of it,
+//!   unpacking sub-byte elements on the fly);
 //! - `ASlot`: one A-store row per region row — `stride` is the
 //!   beat-padded row pitch (`ceil(cols/bbytes) * bbytes`): the A-store
 //!   writes `cols` data bytes plus zero padding to the beat width
@@ -18,19 +21,22 @@
 //!   slot per n-strip (the C-domain final output and any wide C
 //!   intermediate, `cols > pe_cols` — those are C-loaded back per strip
 //!   by the strip-scheduled vector ops);
-//! - `HeadSliced`: `heads` blocks of `block_rows × block_cols` bytes
-//!   (per-head weight slices of FusedAttention; block `b_off/off_step`).
+//! - `HeadSliced`: `heads` blocks of `block_rows` rows ×
+//!   `packed_row_bytes(block_cols, precision)` bytes (per-head weight
+//!   slices of FusedAttention; block `b_off/off_step`).
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 
-use k4core_ir::HwConfig;
+use k4core_ir::Precision;
+use k4core_ir::{HwConfig, packed_row_bytes};
 
 use crate::program::Program;
 
 /// One off-chip region (4-byte-aligned `ext_addr`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegionLayout {
-    /// Row-major, `stride = cols` bytes/row.
+    /// Row-major; `stride` is the per-row byte pitch (packed for the
+    /// weight tensors).
     Dense,
     /// A-store rows, beat-padded row pitch (the width-limited A-store
     /// writes `cols` bytes per row plus zero padding to the beat width).
@@ -99,12 +105,13 @@ impl Region {
         match self.layout {
             RegionLayout::HeadSliced {
                 block_rows,
-                block_cols,
                 off_step,
                 ..
             } => {
                 let block = b_off / off_step;
-                let off = block as u64 * u64::from(block_rows) * u64::from(block_cols);
+                // The block pitch is the packed row stride (a Dense region's
+                // `stride` is the per-row byte count for every layout).
+                let off = block as u64 * u64::from(block_rows) * u64::from(self.stride);
                 self.ext_addr + off as u32
             }
             _ => self.ext_addr,
@@ -155,6 +162,7 @@ impl TensorPlan {
 pub fn build_plan(program: &Program, cfg: &HwConfig) -> Result<TensorPlan> {
     let mut regions: Vec<Region> = Vec::new();
     let mut total: u64 = 0;
+    let w_precisions = weight_precisions(program)?;
     let push = |regions: &mut Vec<Region>, total: &mut u64, region: Region| -> Result<()> {
         *total = (*total + 3) & !3;
         let mut r = region;
@@ -184,7 +192,13 @@ pub fn build_plan(program: &Program, cfg: &HwConfig) -> Result<TensorPlan> {
             }
             (false, crate::program::Domain::W, _) => {
                 let layout = weight_layout(program, t.id);
-                let (rows, stride) = match layout {
+                // The off-chip weight packing: a matmul-consumed weight is
+                // bit-packed at its precision's width (Int8 = 1 byte,
+                // Int4 = 2/byte, Ternary = 4/byte per row); a W tensor with
+                // no matmul consumer (the Conv1D weight rows, always Int8)
+                // keeps the raw byte layout.
+                let precision = w_precisions.get(t.id as usize).copied().unwrap_or_default();
+                let (rows, cols) = match layout {
                     RegionLayout::HeadSliced {
                         block_rows,
                         block_cols,
@@ -200,7 +214,7 @@ pub fn build_plan(program: &Program, cfg: &HwConfig) -> Result<TensorPlan> {
                         ext_addr: 0,
                         rows,
                         cols: t.cols,
-                        stride,
+                        stride: packed_row_bytes(cols, precision),
                         layout,
                     },
                 )?;
@@ -299,4 +313,45 @@ fn weight_layout(program: &Program, id: u32) -> RegionLayout {
         block_cols: n,
         off_step,
     }
+}
+
+/// The off-chip packing precision of every weight tensor a matmul consumes,
+/// indexed by tensor id (a W tensor no matmul consumes — the Conv1D weight
+/// rows — is absent and keeps the raw Int8 byte layout). A tensor consumed
+/// by two matmuls of different precision is a contradiction: the one
+/// off-chip block could only hold one packing.
+pub fn weight_precisions(program: &Program) -> Result<Vec<Precision>> {
+    let mut out = vec![Precision::Int8; program.tensors.len()];
+    for op in crate::program::flatten_ops(&program.ops) {
+        if let crate::program::PrimOp::MatMul(mm) = op {
+            let slot = out
+                .get_mut(mm.b as usize)
+                .ok_or_else(|| anyhow::anyhow!("weight tensor {} out of range", mm.b))?;
+            if *slot != Precision::Int8 && *slot != mm.weight {
+                bail!(
+                    "weight tensor {}: consumed at both {} and {} precision — \
+                     the off-chip block holds one packing",
+                    mm.b,
+                    slot.name(),
+                    mm.weight.name()
+                );
+            }
+            *slot = mm.weight;
+        }
+    }
+    Ok(out)
+}
+
+/// The off-chip byte offset of column `col` within a packed weight row:
+/// `col * weight_bits / 8`. The column must start on an element boundary
+/// (a sub-tile whose column offset splits a packed byte would misalign the
+/// DMA unpacker), so a non-multiple-of-the-packing width is an error.
+pub fn packed_col_byte_off(col: u32, precision: Precision) -> Result<u32> {
+    let bits = u64::from(col) * u64::from(precision.weight_bits());
+    ensure!(
+        bits % 8 == 0,
+        "packed weight column {col} is not byte-aligned at {} bits/element",
+        precision.weight_bits()
+    );
+    Ok((bits / 8) as u32)
 }

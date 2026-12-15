@@ -67,8 +67,13 @@ k4core-ir  <-  k4core-hdl  <-  k4core-arch  <-  k4core-cli
 
 ```rust
 pub enum Precision { Int8, Int4, Ternary }
-// weight_bits: Int8 -> 8, Int4 -> 4, Ternary -> 8 (stored packed; ternary is
-// multiplierless in silicon: add/sub/skip on the activation).
+// weight_bits (the canonical *packed* width): Int8 -> 8, Int4 -> 4,
+// Ternary -> 2. Weights are stored bit-packed off-chip and in the W
+// banks: Int4 = 2 weights/byte (sign-extended nibbles), Ternary =
+// 4 trits/byte with codes 0b00 = 0, 0b01 = +1, 0b11 = -1 (0b10 is never
+// produced; the PE's `b != 0 && b != 1 -> -a` rule decodes it to -1 like
+// any non-0/1 code). Ternary is multiplierless in silicon: add/sub/skip
+// on the activation.
 
 pub enum LayerSpec {
     MatMul { m: u32, n: u32, k: u32, weight: Precision, act: Precision },
@@ -172,6 +177,24 @@ All vector post-processing operates on the **Int32 acc domain** and emits
 **Int8** (the activation domain), so the PE array is precision-uniform.
 Quantization of a raw value `v` to `b` signed bits:
 `q = clamp(round(v), -(2^(b-1)), 2^(b-1)-1)`.
+
+**Packed weight storage.** Sub-byte weights are stored bit-packed both
+off-chip and in the W banks, at their canonical `weight_bits` width
+(Int8 = 8, Int4 = 4, Ternary = 2). The layout (canonical little-endian,
+`ir::model::pack_weights` / `unpack_weights`) is row-major: within each
+row the element of column `j` sits at bits `[j * weight_bits,
+(j+1) * weight_bits)` (for Int4 the low nibble holds the lower column;
+for Ternary the low crumb), and the trailing sub-byte padding of a
+ragged row (`cols % 2` for Int4, `cols % 4` for Ternary) is
+zero-filled. A packed row of `cols` elements is
+`packed_row_bytes = ceil(cols * weight_bits / 8)` bytes. The W bank
+stores one slice per column at exactly `weight_bits` (a Ternary array
+therefore has 4x the slice depth of the same SRAM budget at Int8); the
+DMA unpacker sign-extends each sub-byte source element to the array's
+weight width, so a mixed-precision model (Int8 array + Int4/Ternary
+layers) keeps the 2x/4x DMA bandwidth savings — the element code written
+to the slice is the packed code itself (0xFF -> 0b11 for Ternary, a
+nibble -> Int4).
 
 LUTs (built at runtime by `ir::fp::build_*`; the golden and the SV emitter call
 the *same* Rust functions, so constants agree bit-for-bit; the emitter inlines
@@ -336,7 +359,15 @@ shares the `k_off` bit slot (`w1[16:32]`), which it is mutually exclusive
 with by op kind. `stride == 0` selects the natural contiguous layout
 (§4.2); a nonzero `stride` strides a wider region (a sub-tile
 load/store). `len = rows·cols` is bookkeeping only; the hardware derives
-everything else from the shape fields.
+everything else from the shape fields. A W-bank load's `flags[1:0]` carry
+the source off-chip **packing mode** (`DMA_PACK_INT8/INT4/TERNARY` =
+0/1/2): `n_off` stays the *logical* element count, the packed row is
+`ceil(n_off / E)` bytes (`E` = 1/2/4 elements/byte), and `stride` is the
+region's packed row pitch; the DMA unpacker sign-extends each element to
+the array's weight width (§4.2). Every other op (and every store) keeps
+`flags` as documented per kind — `Schedule::verify` rejects a nonzero
+packing mode anywhere but a W load. The 4-byte `ext_addr` alignment rule
+exempts W-bank loads (a packed stream is byte-granular).
 
 Bank ids are in the **microcode space and unified across every unit** (DMA,
 `COMPUTE_TILE`, and the vector pipe's `dst`/`src`): 0=W0, 1=W1, 2=A0, 3=A1,
@@ -700,7 +731,25 @@ in:  dma_rdata[dma_bus_bits-1:0]      # 1-cycle read latency
     W sub-tiles (`rows=k_t'`, `cols=n_t'`), and full-region re-load loads
     (`cols = region stride`, the extra slot-padding bytes land in bank
     slices the consumer never reads — A-bank writes are one-hot masked to
-    the slice count, W writes gated to `cols`).
+    the slice count, W writes gated to `cols`). A W load additionally
+    carries the source **packing mode** in the uop's `flags[1:0]`
+    (`DMA_PACK_INT8`/`INT4`/`TERNARY` = 0/1/2, `ir::microcode`): `cols`
+    stays the *logical* element count, the row is
+    `ceil(cols / E)` packed bytes (`E` = 1/2/4 elements per byte), and the
+    unpacker sign-extends element (k mod E) of the incoming byte
+    (k / E) to the array's weight width into beat slot k — mode 0 is the
+    raw Int8 byte stream (byte-identical to the legacy path), mode 1
+    sign-extends nibbles (Int4), mode 2 sign-extends 2-bit crumbs (the
+    undefined Ternary code 0b10 decodes like any non-0/1 code, to -1).
+    The ragged row's trailing sub-byte padding elements land in slices
+    whose W write-enable (`jp < d_cols`) is gated off. The scheduler only
+    emits a nonzero mode on a W-bank load (`Schedule::verify` rejects it
+    elsewhere and on any store), and the packed source width must fit the
+    array's weight width (an Int4/Ternary stream loads into an Int8/Int4
+    array; a wider source would overflow the W slices). A W load's
+    off-chip address is byte-granular (a packed row stride and a
+    sub-tile's column byte offset are not multiples of 4), so the
+    microcode 4-byte `ext_addr` alignment rule exempts W-bank loads only.
   - **Load** (C): the byte stream is gathered into 32-bit words: a word
     accumulator shifts in one stream byte per cycle (little-endian: stream
     byte 0 lands in the word's low byte) and the word writes its C-bank
@@ -1134,7 +1183,11 @@ byte layout, regions assigned in tensor-id order (deterministic
 addresses): the model input (`Dense`, row-major `stride = cols` bytes),
 every weight (`Dense` for a single consumer, `HeadSliced` when several
 matmuls consume head slices of it — FusedAttention: `heads` blocks of
-`k × d_h` bytes, block `b_off/off_step`), every other A8 intermediate
+`k × d_h` elements, block `b_off/off_step`), bit-packed at the consuming
+matmul's weight precision (a weight row of `cols` elements is
+`packed_row_bytes(cols, precision)` bytes — Int8 = 1 byte/element, Int4 =
+2/byte, Ternary = 4/byte; a W tensor no matmul consumes — the Conv1D
+weight rows — keeps the raw Int8 byte layout), every other A8 intermediate
 (`ASlot`: one A-store row per region row; the row pitch is
 `beat_pad(cols)` — the width-limited A-store writes `cols` data bytes plus
 zero padding to the beat width), every wide C intermediate
@@ -1181,7 +1234,10 @@ geometry. Softmax rejects the one
 unexpressible case `pe_rows < n <= pe_cols` (bank-only C input, no A column
 offset). Transpose reads/writes whole bank rows and keeps the bank-width
 bounds (the (n,m) output fits). `attention_fit` is the
-FusedAttention-specific rule (doc §5.1's per-head lowering): the live-C
+FusedAttention-specific rule (doc §5.1's per-head lowering): it requires
+an **Int8 array** (`weight_bits >= 8`) — the Int8 A->W re-pack operands
+(K^T8/V8/O8) would be truncated into 4-/2-bit W slices on a narrower
+array; the live-C
 intermediates (Q/K/V32, S, P, O32) must fit one m/n tile each
 (`m ≤ pe_rows` and `m ≤ pe_cols` for S/P, `d_h ≤ pe_cols` for QKV);
 `d` is **unbounded** — the per-head Y matmuls (m, d, k=d_h) n/k-tile, and
@@ -1228,10 +1284,14 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
   `stride = region stride`) at bank row 0.
 - *B operand* — a weight W-loads its sub-tile per (n-tile, k-tile)
   (`rows = k_rows`, `cols = n_t'`, strided at `(k_off, n_off)` inside the
-  block; HeadSliced: block `b_off/off_step`); an A8 B (the A->W re-pack,
+  block; HeadSliced: block `b_off/off_step`), at the weight tensor's own
+  packing (`flags[1:0]`, §4.2 — the sub-tile's column byte offset is
+  `col · weight_bits / 8`); an A8 B (the A->W re-pack,
   e.g. the attention `ktr8`/`v8`) is A-stored first, then W-loaded from
   its `ASlot` (row pitch = the beat-padded slot, `cols = n_t'` data
-  bytes).
+  bytes) as a raw Int8 byte stream (the re-pack operands are Int8 and
+  must never truncate into 4-/2-bit W slices — `attention_fit` requires
+  an Int8 array for FusedAttention for exactly this reason).
 - *vec op* — an elementwise op with `n > pe_cols` (ScaleShift, SiLU,
   SwiGLU, Extend) strip-schedules over its staged region: per
   `(m_off, n_off)` strip (`m_s = min(m, c_depth[, a_depth])`,
@@ -1480,22 +1540,29 @@ without running the scheduler, which the DSE must not depend on):
 tiles: the §5.2 3D tiling (m_t/m_tiles, n_t/n_tiles, k_t/k_tiles)
 compute  = Σ over (m,n,k) sub-tiles (k_j + 2·m_j + pcols − 1)   # §4.1
            + the vec counts from §4.3
-dma_bytes: MatMul n_tiles·m·k + m_tiles·k·n + 4·m·n
+dma_bytes: MatMul n_tiles·m·k + m_tiles·k·packed_row_bytes(n, weight) + 4·m·n
            # A re-loaded per n-tile, W re-loaded per m-tile (the 3D
-           # lowering, §5.2); the C output is counted unconditionally
-           # (it is stored only for the model output — approximation);
-           SwiGLU 2·n·m + 2·(2n·n) + m·n;
-           FusedAttention m·d + 2·d·(d + kv_d) + 2·m·(d + kv_d)
+           # lowering, §5.2; the W rows are bit-packed at the layer's
+           # weight precision, §2.2); the C output is counted
+           # unconditionally (it is stored only for the model output —
+           # approximation);
+           SwiGLU 2·n·m + 2·(2n)·packed_row_bytes(n, weight) + m·n;
+           FusedAttention m·d + 2·d·(packed_row_bytes(d, weight)
+               + packed_row_bytes(kv_d, weight)) + 2·m·(d + kv_d)
                + (2·heads−1)·4·m·d if d > pe_cols
                # Wq/Wo full width, Wk/Wv at the GQA projection width
                # kv_d = kv_heads·d_h (kv_d = d without GQA); Q/Y per
                # head, K/V per KV group; wide-Y CSlot strip traffic
                # (head 0 C-stores, later heads C-load the running sum;
                # §5.1 pass B);
-           GatedDeltaNet 3·heads·m·d + 4·d² + 5·m·d + m·d
-               # A input (q/k/v per head), Wq/Wk/Wv/Wo (d×d each), the
-               # loop streams (v, k×2, q, o per step), the final y8;
-           Relu2FFN m·k + 2·n·k + m·k;   # X, W_up + W_down, Y
+           GatedDeltaNet 3·heads·m·d
+               + 4·heads·d·packed_row_bytes(d_h, weight) + 5·m·d + m·d
+               # A input (q/k/v per head), Wq/Wk/Wv/Wo (d×d_h each per
+               # head), the loop streams (v, k×2, q, o per step), the
+               # final y8;
+           Relu2FFN m·k + k·packed_row_bytes(n, weight)
+               + n·packed_row_bytes(k, weight) + m·k;
+               # X, W_up + W_down (packed), Y
            RmsNorm/L2Norm/Softmax 0  (in-chip re-pack traffic is not counted)
            RoPE/Residual* 0  (in-bank passes)
 dma      = max(⌈dma_bytes/(bus/8)⌉, ⌈dma_bytes/offchip_bytes_per_cycle⌉)
@@ -1610,8 +1677,10 @@ first diverging offset.
    compiler's uop schedule executed on the cycle-accurate harness must
    stage the same off-chip output regions as the golden — bit for bit —
    covering GQA attention, Ternary Relu2FFN, standalone full + partial
-   RoPE, residual add, and a full pre-norm block (RmsNorm + GQA/RoPE +
-   residual, RmsNorm + SwiGLU + projection + residual).
+   RoPE, residual add, a full pre-norm block (RmsNorm + GQA/RoPE +
+   residual, RmsNorm + SwiGLU + projection + residual), native packed
+   Int4/Ternary MatMuls (incl. ragged rows), and a mixed-precision
+   Int8+Int4+Ternary graph on an Int8 array.
 5. **Full-`npu_top` co-simulation** (`k4core-compiler/tests/cosim_npu.rs`):
    the emitted RTL is compiled to C++ (`verilator --cc --exe --build -O2`,
    with `OPT_FAST=-O1` via `MAKEFLAGS` — verilated.mk's default `-Os` makes

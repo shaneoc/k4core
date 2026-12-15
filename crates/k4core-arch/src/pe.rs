@@ -32,11 +32,15 @@ pub fn pe_module_name(precision: Precision) -> &'static str {
 
 /// Build the single PE module for `precision` into `ctx`.
 pub fn build_pe(ctx: &mut Context, precision: Precision) -> Result<()> {
-    let (name, weight_bits, ternary) = match precision {
-        Precision::Int8 => (PE_INT8, 8u32, false),
-        Precision::Int4 => (PE_INT4, 4u32, false),
-        Precision::Ternary => (PE_TERNARY, 8u32, true),
+    let (name, ternary) = match precision {
+        Precision::Int8 => (PE_INT8, false),
+        Precision::Int4 => (PE_INT4, false),
+        Precision::Ternary => (PE_TERNARY, true),
     };
+    // The weight input width is the canonical packed width (Int8 = 8,
+    // Int4 = 4, Ternary = 2): the W bank stores one slice per column at
+    // exactly this width.
+    let weight_bits = precision.weight_bits();
     build_pe_variant(ctx, name, weight_bits, ternary)
 }
 
@@ -59,7 +63,9 @@ fn build_pe_variant(ctx: &mut Context, name: &str, weight_bits: u32, ternary: bo
 
     // Product term (exact 8×weight_bits, sign-extended to the accumulator).
     let prod32 = if ternary {
-        // t = (b == 0) ? 0 : (b == 1) ? a : -a     (b ∈ {-1, 0, 1})
+        // t = (b == 0) ? 0 : (b == 1) ? a : -a. The 2-bit weight code is
+        // the canonical packing (0b00 = 0, 0b01 = +1, 0b11 = -1; the
+        // undefined 0b10 falls through to -a like any other non-0/1 code).
         let zero_w = b.const_("b_zero", Word::from_u64(0, weight_bits))?;
         let one_w = b.const_("b_one", Word::from_u64(1, weight_bits))?;
         let b_eq0 = b.eq("b_eq0", &b_in, &zero_w)?;

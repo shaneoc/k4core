@@ -21,5 +21,8 @@ pub mod tech;
 pub mod tiling;
 
 pub use hw_config::{DseSummary, HwConfig};
-pub use model::{LayerSpec, ModelFile, ModelGraph, ModelMeta, Precision};
+pub use model::{
+    LayerSpec, ModelFile, ModelGraph, ModelMeta, Precision, pack_weights, packed_row_bytes,
+    unpack_weights,
+};
 pub use tech::TechSpec;

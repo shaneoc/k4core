@@ -8,13 +8,18 @@
 //! w2: m_off(16) | n_off(16)    # kind-aliased (see below)
 //! w3: m_t(8) | n_t(8) | vec_op(4) | shift(5) | rsvd(7)
 //! w4: len(32)            # bytes for DMA ops; trip count for LOOP_BEGIN
-//! w5: ext_addr(32)       # 4-byte-aligned offchip address (DMA ops);
+//! w5: ext_addr(32)       # offchip address (DMA ops; 4-byte-aligned for
+//!                        # every op but a W-bank load — its packed sub-byte
+//!                        # stream is byte-granular);
 //!                        # per-iteration byte delta for LOOP_BEGIN;
 //!                        # kind-aliased (see below)
 //! ```
 //!
 //! The compiler emits these words; the `npu_top` uop sequencer consumes them.
-//! For `VEC_POST`, `m_off`/`n_off` carry the region shape (m, n).
+//! For `VEC_POST`, `m_off`/`n_off` carry the region shape (m, n). For
+//! `DmaLoad`, `flags[1:0]` carry the source off-chip packing mode (see the
+//! `DMA_PACK_*` constants); every other op keeps `flags` as documented per
+//! kind.
 //!
 //! Row-offset fields (bank-tenant co-location; doc §5.2): a bank may hold
 //! several live tenants in disjoint row ranges. The on-chip address of a
@@ -58,6 +63,33 @@ pub const BANK_A1: u8 = 3;
 pub const BANK_C0: u8 = 4;
 pub const BANK_C1: u8 = 5;
 pub const BANK_COUNT: u8 = 6;
+
+/// `DmaLoad` packing-mode flags (`flags[1:0]`): the source off-chip element
+/// packing of a W-bank load. The DMA unpacker sign-extends each packed
+/// element from its source width to the array's `weight_bits` before writing
+/// the W slices, so a mixed-precision model keeps its 2x/4x DMA bandwidth
+/// savings on a wider array. `0` is the raw Int8 byte stream — every
+/// pre-existing A-load, C-load, and Int8 W-load (and every store) keeps
+/// `flags = 0`.
+///
+/// - `0` = Int8 / raw bytes (1 element/byte),
+/// - `1` = Int4 packed (2 weights/byte, sign-extended nibbles),
+/// - `2` = Ternary packed (4 trits/byte: `0b00` = 0, `0b01` = +1,
+///   `0b11` = -1).
+pub const DMA_PACK_INT8: u8 = 0;
+pub const DMA_PACK_INT4: u8 = 1;
+pub const DMA_PACK_TERNARY: u8 = 2;
+
+/// The source element width (bits) of a `DmaLoad` packing-mode flag:
+/// `8 >> flags` for the legal flags `0..=2`.
+pub fn dma_pack_bits(flags: u8) -> Result<u32> {
+    match flags {
+        DMA_PACK_INT8 => Ok(8),
+        DMA_PACK_INT4 => Ok(4),
+        DMA_PACK_TERNARY => Ok(2),
+        other => bail!("invalid DmaLoad packing mode {other} (flags must be 0..=2)"),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -308,6 +340,25 @@ impl MicroOp {
             ..Self::nop()
         }
         .with_ext(ext_addr, u32::from(rows) * u32::from(cols))
+    }
+
+    /// [`Self::dma_load_shape`] with an explicit source packing mode (the
+    /// W-bank sub-byte loads; see the `DMA_PACK_*` constants). `cols` stays
+    /// the *logical* element count: the hardware derives the per-row byte
+    /// count `ceil(cols * pack_bits / 8)` from the mode, and `stride` is the
+    /// region's packed row pitch in bytes.
+    pub fn dma_load_shape_packed(
+        dst: u8,
+        ext_addr: u32,
+        rows: u16,
+        cols: u16,
+        stride: u16,
+        pack: u8,
+    ) -> Self {
+        MicroOp {
+            flags: pack,
+            ..Self::dma_load_shape(dst, ext_addr, rows, cols, stride)
+        }
     }
 
     /// DMA store with an explicit transfer shape (see [`Self::dma_load_shape`]).
@@ -628,7 +679,15 @@ impl MicroOp {
             bail!("uop reserved bits must be zero, got {}", w[3] >> 25);
         }
         if matches!(kind, UopKind::DmaLoad | UopKind::DmaStore) && ext_addr & 0x3 != 0 {
-            bail!("uop ext_addr {ext_addr:#x} not 4-byte aligned");
+            // W-bank loads are exempt: a packed sub-byte weight stream is
+            // byte-granular (a packed row stride and a sub-tile's column
+            // byte offset are not multiples of 4), and the off-chip memory
+            // is byte-addressed. Every other DMA op keeps the 4-byte-aligned
+            // convention.
+            let w_load = kind == UopKind::DmaLoad && dst < BANK_A0;
+            if !w_load {
+                bail!("uop ext_addr {ext_addr:#x} not 4-byte aligned");
+            }
         }
         if matches!(kind, UopKind::VecPost) && !is_rope {
             if w[5] >> 24 != 0 {
@@ -721,6 +780,33 @@ mod tests {
     }
 
     #[test]
+    fn dma_load_packing_modes() {
+        // The packing mode rides `flags[1:0]` (w0[25:24]) and round-trips
+        // through the words for every W-bank load.
+        for (bank, pack) in [
+            (BANK_W0, DMA_PACK_INT8),
+            (BANK_W0, DMA_PACK_INT4),
+            (BANK_W0, DMA_PACK_TERNARY),
+            (BANK_W1, DMA_PACK_INT4),
+            (BANK_W1, DMA_PACK_TERNARY),
+        ] {
+            let op = MicroOp::dma_load_shape_packed(bank, 0x400, 4, 8, 4, pack);
+            let back = MicroOp::from_words(op.to_words()).expect("decodes");
+            assert_eq!(op, back, "round trip for {op:?}");
+            assert_eq!(back.flags, pack);
+            assert_eq!(back.n_off, 8, "cols stay the logical element count");
+        }
+        // The plain constructor keeps flags = 0 (the Int8 byte stream).
+        let op = MicroOp::dma_load_shape(BANK_W0, 0x400, 4, 8, 8);
+        assert_eq!(op.flags, 0);
+        // Mode -> source width.
+        assert_eq!(dma_pack_bits(DMA_PACK_INT8).expect("bits"), 8);
+        assert_eq!(dma_pack_bits(DMA_PACK_INT4).expect("bits"), 4);
+        assert_eq!(dma_pack_bits(DMA_PACK_TERNARY).expect("bits"), 2);
+        assert!(dma_pack_bits(3).is_err());
+    }
+
+    #[test]
     fn word_layout_bits() {
         let op = MicroOp::compute(BANK_C0, true, 1, 2, 3, 4, 5, 6);
         let w = op.to_words();
@@ -755,6 +841,10 @@ mod tests {
         let mut w = MicroOp::dma_load(BANK_A0, 0, 8).to_words();
         w[5] = 0x1; // unaligned DMA ext addr
         assert!(MicroOp::from_words(w).is_err());
+        // A W-bank load is exempt (packed sub-byte weight streams are
+        // byte-granular): an unaligned ext addr round-trips.
+        let wl = MicroOp::dma_load_shape_packed(BANK_W0, 0x1, 4, 8, 3, DMA_PACK_TERNARY);
+        assert_eq!(MicroOp::from_words(wl.to_words()).expect("decodes"), wl);
         // A loop delta is a byte step, not an address: unaligned values are
         // legal for LOOP_BEGIN and round-trip.
         let lb = MicroOp::loop_begin(4, 0x1);

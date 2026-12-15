@@ -33,14 +33,15 @@
 
 use anyhow::{Result, anyhow, bail, ensure};
 use k4core_ir::HwConfig;
+use k4core_ir::Precision;
 use k4core_ir::microcode::{
     BANK_A0, BANK_A1, BANK_C0, BANK_C1, BANK_W0, BANK_W1, MicroOp, UopKind, VEC_DIV_STEPS,
     VEC_FLAG_ACCUM, VEC_FLAG_ACCUM_SE, VEC_FLAG_APPLY, VEC_FLAG_COMPUTE, VEC_FLAG_RESET,
-    VEC_ISQ_STEPS, VEC_SMX_DIV_STEPS, VecKind,
+    VEC_ISQ_STEPS, VEC_SMX_DIV_STEPS, VecKind, dma_pack_bits,
 };
 use k4core_ir::tiling::{matmul_tiles, vec_fit};
 
-use crate::plan::{RegionLayout, TensorPlan};
+use crate::plan::{RegionLayout, TensorPlan, packed_col_byte_off};
 use crate::program::{Domain, MatMul, NO_TENSOR, PrimOp, Program, VecOp};
 
 /// A scheduled program: the uop list + a model-estimate cycle count.
@@ -83,6 +84,28 @@ impl Schedule {
                         is_a(u.dst) || is_c(u.dst) || u.dst < BANK_A0,
                         "uop {i}: DMA load dst must be a W/A/C bank"
                     );
+                    // The source packing mode (flags[1:0]) is only legal on
+                    // a W-bank load, and the packed source width must fit
+                    // the array's weight width: the DMA unpacker sign-extends
+                    // each element to `weight_bits`, so an Int4/Ternary
+                    // stream loads into an Int8/Int4 array (the mixed-
+                    // precision 2x/4x DMA bandwidth path), but a wider
+                    // source would overflow the W slices.
+                    if u.dst < BANK_A0 {
+                        let src_bits = dma_pack_bits(u.flags)?;
+                        ensure!(
+                            src_bits <= cfg.precision.weight_bits(),
+                            "uop {i}: W-load source packing {src_bits}-bit exceeds the \
+                             array weight width {}",
+                            cfg.precision.weight_bits()
+                        );
+                    } else {
+                        ensure!(
+                            u.flags == 0,
+                            "uop {i}: only W loads carry a packing mode (flags = {})",
+                            u.flags
+                        );
+                    }
                     if is_c(u.dst) {
                         // C loads are word-width-limited (the C bank holds
                         // pe_cols words per row).
@@ -111,6 +134,11 @@ impl Schedule {
                 }
                 UopKind::DmaStore => {
                     ensure!(is_a(u.src) || is_c(u.src), "uop {i}: only A/C stores exist");
+                    ensure!(
+                        u.flags == 0,
+                        "uop {i}: stores carry no packing mode (flags = {})",
+                        u.flags
+                    );
                     ensure!(u.m_off >= 1, "uop {i}: zero-row DMA transfer");
                     let (off, depth) = if is_a(u.src) {
                         (u32::from(u.row_off_a), cfg.a_slice_depth())
@@ -1153,7 +1181,14 @@ impl<'a> Ctx<'a> {
                             a_region.stride as u16,
                         ));
                     }
-                    // W-load (k_rows x n_cols) at (k_off, n_off), strided.
+                    // W-load (k_rows x n_cols) at (k_off, n_off), strided:
+                    // the weight tensor's own packing for a W region, the
+                    // Int8 byte stream for the A->W re-pack.
+                    let w_precision = if b_t.domain == Domain::W {
+                        mm.weight
+                    } else {
+                        Precision::Int8
+                    };
                     self.w_load_sub(
                         w_bank,
                         mm.b,
@@ -1164,6 +1199,7 @@ impl<'a> Ctx<'a> {
                             col: n_off,
                             cols: n_cols,
                         },
+                        w_precision,
                         i,
                     )?;
                     // compute (m_rows x n_cols x k_rows); zero-accumulate on
@@ -1889,10 +1925,25 @@ impl<'a> Ctx<'a> {
         Ok(())
     }
 
-    /// Emit a strided W-load of a sub-tile of tensor `t` (bytes per element
-    /// == 1 for the Int8/Ternary weights and the A8 re-pack). The sub-tile is
-    /// loaded at bank (0,0); the row pitch is the region's layout stride.
-    fn w_load_sub(&mut self, w_bank: u8, t: u32, b_off: u32, st: SubTile, i: usize) -> Result<()> {
+    /// Emit a strided W-load of a sub-tile of tensor `t` at the source
+    /// packing `precision` (the weight tensor's own precision for a W
+    /// region — Int8/Int4/Ternary bit-packed rows — or Int8 for the A8
+    /// re-pack). The sub-tile is loaded at bank (0,0); the row pitch is the
+    /// region's layout stride (packed for the weight regions). The packing
+    /// mode rides the uop's `flags[1:0]` (see `DMA_PACK_*`): the DMA
+    /// unpacker sign-extends each sub-byte element to the array's weight
+    /// width, so a mixed-precision model keeps its 2x/4x DMA bandwidth
+    /// savings on a wider array. The A8 re-pack is always an Int8 byte
+    /// stream (`flags = 0`).
+    fn w_load_sub(
+        &mut self,
+        w_bank: u8,
+        t: u32,
+        b_off: u32,
+        st: SubTile,
+        precision: Precision,
+        i: usize,
+    ) -> Result<()> {
         let region = self
             .plan
             .region(t)
@@ -1910,13 +1961,15 @@ impl<'a> Ctx<'a> {
             }
             _ => bail!("op {i}: weight region of tensor {t} is not loadable"),
         };
-        let addr = base + st.row * region.stride + st.col;
-        self.uops.push(MicroOp::dma_load_shape(
+        let col_off = packed_col_byte_off(st.col, precision)?;
+        let addr = base + st.row * region.stride + col_off;
+        self.uops.push(MicroOp::dma_load_shape_packed(
             w_bank,
             addr,
             st.rows as u16,
             st.cols as u16,
             region.stride as u16,
+            precision.dma_pack_flag(),
         ));
         Ok(())
     }
@@ -3266,9 +3319,18 @@ fn uop_busy(u: &MicroOp, cfg: &HwConfig) -> u64 {
             let rows = u64::from(u.m_off);
             let cols = u64::from(u.n_off);
             let bus = u64::from(cfg.dma_bus_bits);
-            // C loads stream 32-bit words per row (4 bytes each); A/W
-            // loads stream bytes.
-            let row_bytes = if u.dst >= BANK_C0 { 4 * cols } else { cols };
+            // C loads stream 32-bit words per row (4 bytes each); A loads
+            // stream bytes; a W load streams the source's *packed* bytes
+            // (ceil(cols * pack_bits / 8) per row — the 2x/4x bandwidth
+            // saving of the Int4/Ternary loads).
+            let row_bytes = if u.dst >= BANK_C0 {
+                4 * cols
+            } else if u.dst < BANK_A0 {
+                let src_bits = u64::from(dma_pack_bits(u.flags).unwrap_or(8));
+                (cols * src_bits).div_ceil(8)
+            } else {
+                cols
+            };
             rows * row_bytes + rows * (1 + (row_bytes * 8).div_ceil(bus)) + 8
         }
         UopKind::DmaStore => {

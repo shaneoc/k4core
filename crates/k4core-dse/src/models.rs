@@ -12,7 +12,7 @@ use anyhow::{Result, ensure};
 use k4core_ir::microcode::{VEC_DIV_STEPS, VEC_ISQ_STEPS, VEC_SMX_DIV_STEPS, VecKind};
 use k4core_ir::model::{LayerSpec, ModelGraph};
 use k4core_ir::tiling::{MatMulTiles, attention_fit, matmul_tiles, vec_fit};
-use k4core_ir::{HwConfig, Precision, TechSpec};
+use k4core_ir::{HwConfig, Precision, TechSpec, packed_row_bytes};
 
 /// The model's array precision: the widest weight precision used
 /// (Int8 > Int4 > Ternary); one precision mode per build.
@@ -78,7 +78,8 @@ pub fn area(cfg: &HwConfig, tech: &TechSpec) -> AreaBreakdown {
     let vec = f64::from(cfg.vector_lanes) * tech.std_cell_area_um2 * 32.0;
 
     // One FIFO entry per stream: an A row (pe_rows bytes), a W row
-    // (phys_cols weight bytes), a C row (pe_cols words).
+    // (phys_cols weight elements at the array's weight width), a C row
+    // (pe_cols words).
     let fifo_bits = u64::from(cfg.fifo_depth)
         * (u64::from(cfg.pe_rows) * 8
             + u64::from(cfg.phys_cols()) * u64::from(cfg.precision.weight_bits())
@@ -199,14 +200,17 @@ pub fn layer_row(
             }
         };
     match layer {
-        LayerSpec::MatMul { m, n, k, .. } => {
+        LayerSpec::MatMul {
+            m, n, k, weight, ..
+        } => {
             let t = matmul_tiles(*m, *n, *k, cfg)?;
             let compute = sum_tiles(*m, *k, &t, cfg);
             // The 3D lowering reloads A per n-tile and W per m-tile; the
             // C output is counted unconditionally (documented approximation
-            // — the scheduler stores it only for the model output).
+            // — the scheduler stores it only for the model output). The W
+            // rows are bit-packed at the layer's weight precision.
             let bytes = u64::from(t.n_tiles) * u64::from(*m) * u64::from(*k)
-                + u64::from(t.m_tiles) * u64::from(*k) * u64::from(*n)
+                + u64::from(t.m_tiles) * u64::from(*k) * u64::from(packed_row_bytes(*n, *weight))
                 + 4 * u64::from(*m) * u64::from(*n);
             Ok(row(
                 "MatMul",
@@ -216,7 +220,7 @@ pub fn layer_row(
                 matmul_nops(&t, true),
             ))
         }
-        LayerSpec::SwiGLU { m, n, .. } => {
+        LayerSpec::SwiGLU { m, n, weight, .. } => {
             let t = matmul_tiles(*m, *n, 2 * *n, cfg)?;
             vec_fit(VecKind::SwiGLU, *m, *n, cfg)?;
             // Gate and up matmul: same (m, n, 2n) shape, both A/W/compute
@@ -226,7 +230,7 @@ pub fn layer_row(
             let compute =
                 2 * sum_tiles(*m, 2 * *n, &t, cfg) + u64::from(*m) * (3 * chunks(*n, lanes));
             let bytes = u64::from(*m) * 2 * u64::from(*n)
-                + 2 * u64::from(2 * *n) * u64::from(*n)
+                + 2 * u64::from(2 * *n) * u64::from(packed_row_bytes(*n, *weight))
                 + u64::from(*m) * u64::from(*n);
             Ok(row(
                 "SwiGLU",
@@ -276,6 +280,7 @@ pub fn layer_row(
             heads,
             kv_heads,
             rope_dim,
+            weight,
             ..
         } => {
             attention_fit(*m, *d, *heads, cfg)?;
@@ -336,8 +341,15 @@ pub fn layer_row(
                 0
             };
             let kv_d = u64::from(kv_heads * d_h);
+            // Wq/Wo full (d x d each), Wk/Wv grouped (d x kv_d each), at the
+            // layer's packed weight width. (The S/O/Y matmuls consume A->W
+            // re-packs, counted in the A/Q/Y terms below.)
+            let w_bytes = 2
+                * u64::from(*d)
+                * (u64::from(packed_row_bytes(*d, *weight))
+                    + u64::from(packed_row_bytes(kv_heads * d_h, *weight)));
             let bytes = u64::from(*m) * u64::from(*d)
-                + 2 * u64::from(*d) * (u64::from(*d) + kv_d) // Wq/Wo full, Wk/Wv grouped
+                + w_bytes
                 + 2 * u64::from(*m) * (u64::from(*d) + kv_d) // Q/Y per head, K/V per group
                 + y_c_bytes;
             // nops: the four matmul families (A/W/compute per sub-tile)
@@ -359,7 +371,13 @@ pub fn layer_row(
                 *heads * (3 * subs + 11) + 3 + y_c_nops + nops_extra - (heads - kv_heads) * kvu,
             ))
         }
-        LayerSpec::GatedDeltaNet { m, d, heads, .. } => {
+        LayerSpec::GatedDeltaNet {
+            m,
+            d,
+            heads,
+            weight,
+            ..
+        } => {
             let d_h = *d / heads;
             // The loop body pins the d_h x d_h state in an A bank row range
             // and A-loads the v stream above it (doc §5.2): the A slice
@@ -404,7 +422,8 @@ pub fn layer_row(
             let wo = u64::from(*heads) * sum_tiles(*m, *d, &tw, cfg);
             let compute = proj + chain + loopc + wo + u64::from(*m) * chunks(*d, lanes);
             let bytes = 3 * u64::from(*heads) * u64::from(*m) * u64::from(*d) // A input, q/k/v per head
-                + 4 * u64::from(*d) * u64::from(*d) // wq/wk/wv/wo (d x d each)
+                + 4 * u64::from(*heads) * u64::from(*d)
+                    * u64::from(packed_row_bytes(d_h, *weight)) // wq/wk/wv/wo (d x d_h each)
                 + 5 * u64::from(*m) * u64::from(*d) // loop streams: v, k x2, q, o per step
                 + u64::from(*m) * u64::from(*d); // final y8 output
             // nops per head: the three projection matmuls (A/W/compute per
@@ -429,7 +448,9 @@ pub fn layer_row(
                 *heads * (9 * psub + 6 + 4 + 16 * *m + 2 + 3 * wsub) + y_c_nops + 1,
             ))
         }
-        LayerSpec::Relu2FFN { m, n, k, .. } => {
+        LayerSpec::Relu2FFN {
+            m, n, k, weight, ..
+        } => {
             let tu = matmul_tiles(*m, *n, *k, cfg)?; // H = X·W_up (m,n,k)
             let td = matmul_tiles(*m, *k, *n, cfg)?; // Y = H·W_down (m,k,n)
             vec_fit(VecKind::Relu2, *m, *n, cfg)?;
@@ -439,7 +460,10 @@ pub fn layer_row(
                 + sum_tiles(*m, *n, &td, cfg)
                 + u64::from(*m) * chunks(*n, lanes); // Relu2 pass (SS/Extend ride along)
             let bytes = u64::from(*m) * u64::from(*k)
-                + 2 * u64::from(*n) * u64::from(*k) // W_up (k×n) + W_down (n×k)
+                // W_up (k×n) + W_down (n×k), packed at the layer's weight
+                // width.
+                + u64::from(*k) * u64::from(packed_row_bytes(*n, *weight))
+                + u64::from(*n) * u64::from(packed_row_bytes(*k, *weight))
                 + u64::from(*m) * u64::from(*k); // Y output
             Ok(row(
                 "Relu2FFN",
@@ -813,12 +837,14 @@ mod tests {
         // compute = 32·2 [up, 1 m-k tile x2 n-tiles] + 32·2 [down, 2 k-tiles]
         //          + 16 [Relu2: 8 rows x 2 chunks] = 144.
         assert_eq!(r.compute, 144);
-        // bytes = A 8·8 + W_up 8·16 + W_down 16·8 + Y 8·8 = 384.
-        assert_eq!(r.dma_bytes, 384);
+        // bytes = A 8·8 + W_up 8·packed_row_bytes(16, Ternary)=8·4 +
+        //         W_down 16·packed_row_bytes(8, Ternary)=16·2 + Y 8·8 = 192
+        // (the Ternary weights are bit-packed, 4 trits/byte).
+        assert_eq!(r.dma_bytes, 192);
         // nops = 3·2 [up] + 3·2 [down] + 5 [SS/Extend/Relu2/SS] = 17.
         assert_eq!(r.nops, 17);
-        // dma = max(384/16, ceil(384/5)) = max(24, 77) = 77.
-        assert_eq!(r.dma_cycles, 77);
+        // dma = max(192/16, ceil(192/5)) = max(12, 39) = 39.
+        assert_eq!(r.dma_cycles, 39);
         assert_eq!(r.cycles, 144 + 2 * 17);
     }
 

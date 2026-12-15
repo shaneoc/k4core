@@ -101,6 +101,7 @@ pub fn build_npu(ctx: &mut Context, cfg: &HwConfig, uop_count: u32) -> Result<()
         ("dma_rows", placeholder(&mut b, &mut ph, 16)?),
         ("dma_cols", placeholder(&mut b, &mut ph, 16)?),
         ("dma_stride", placeholder(&mut b, &mut ph, 16)?),
+        ("dma_pack", placeholder(&mut b, &mut ph, 2)?),
         // Bank row offsets (tenant co-location; doc §5.2).
         ("arr_rowoff", placeholder(&mut b, &mut ph, 16)?),
         ("vec_rowoff_a", placeholder(&mut b, &mut ph, 16)?),
@@ -229,6 +230,7 @@ pub fn build_npu(ctx: &mut Context, cfg: &HwConfig, uop_count: u32) -> Result<()
         "dma_rows",
         "dma_cols",
         "dma_stride",
+        "dma_pack",
         "dma_rowoff",
     ] {
         b.reconnect("core", p, iseq.out(p)?)?;

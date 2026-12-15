@@ -92,6 +92,11 @@ pub fn build_seq(ctx: &mut Context, uop_count: u32) -> Result<()> {
     let o_dma_rows = b.output("dma_rows", 16)?;
     let o_dma_cols = b.output("dma_cols", 16)?;
     let o_dma_stride = b.output("dma_stride", 16)?;
+    // W-load source packing mode (the uop's `flags[1:0]`; 0 = Int8 byte
+    // stream, 1 = Int4 packed, 2 = Ternary packed): forwarded to the core's
+    // DMA unpacker, which sign-extends each sub-byte element to the array's
+    // weight width.
+    let o_dma_pack = b.output("dma_pack", 2)?;
     // Bank row offsets (tenant co-location; doc §5.2): kind-aliased uop
     // slots (see the `ir::microcode` layout note) — DMA `w1[0:16]` (k_t
     // slot), COMPUTE `w2[0:16]` (m_off slot), VEC `w1[0:16]` / `w1[16:32]`
@@ -174,8 +179,9 @@ pub fn build_seq(ctx: &mut Context, uop_count: u32) -> Result<()> {
     let d_nt = slc(&mut b, "d_nt", &uop_q, 104, 112)?;
     let d_vop = slc(&mut b, "d_vop", &uop_q, 112, 116)?;
     let d_shift = slc(&mut b, "d_shift", &uop_q, 116, 121)?;
-    // w0[31:24]: the COMPUTE_TILE zero-acc flag and the VEC_POST mode flags
-    // share the `flags` field (mutually exclusive by op kind).
+    // w0[31:24]: the COMPUTE_TILE zero-acc flag, the VEC_POST mode flags,
+    // and the DmaLoad source packing mode (`flags[1:0]`) share the `flags`
+    // field (mutually exclusive by op kind).
     let d_flags = slc(&mut b, "d_flags", &uop_q, 24, 32)?;
     // w4: DMA byte length / LOOP_BEGIN trip count.
     let d_len = slc(&mut b, "d_len", &uop_q, 128, 160)?;
@@ -510,6 +516,9 @@ pub fn build_seq(ctx: &mut Context, uop_count: u32) -> Result<()> {
     let dcols_q = b.reg_finish(h_dcols, &d_noff)?;
     let h_dstride = b.reg_new("dma_stride_q", Word::from_u64(0, 16), Some(dma_launch))?;
     let dstride_q = b.reg_finish(h_dstride, &d_stride)?;
+    let h_dpack = b.reg_new("dma_pack_q", Word::from_u64(0, 2), Some(dma_launch))?;
+    let dpack_in = slc(&mut b, "d_pack2", &d_flags, 0, 2)?;
+    let dpack_q = b.reg_finish(h_dpack, &dpack_in)?;
 
     let h_smode = b.reg_new("st_mode_q", Word::from_u64(0, 1), Some(st_launch))?;
     let smode_q = b.reg_finish(h_smode, &is_hav)?;
@@ -567,6 +576,7 @@ pub fn build_seq(ctx: &mut Context, uop_count: u32) -> Result<()> {
     b.drive_output(o_dma_rows, &drows_q)?;
     b.drive_output(o_dma_cols, &dcols_q)?;
     b.drive_output(o_dma_stride, &dstride_q)?;
+    b.drive_output(o_dma_pack, &dpack_q)?;
     b.drive_output(o_arr_rowoff, &aroff_q)?;
     b.drive_output(o_vec_rowoff_a, &vroa_q)?;
     b.drive_output(o_vec_rowoff_asrc, &vroas_q)?;

@@ -125,6 +125,11 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let dma_rows = b.input("dma_rows", 16)?;
     let dma_cols = b.input("dma_cols", 16)?;
     let dma_stride = b.input("dma_stride", 16)?;
+    // W-load source packing mode (the uop's flags[1:0]): 0 = Int8/raw bytes
+    // (1 element/byte), 1 = Int4 packed (2/byte), 2 = Ternary packed
+    // (4/byte). The unpacker sign-extends each sub-byte element to the
+    // array's weight width before writing the W slices.
+    let dma_pack = b.input("dma_pack", 2)?;
     // Bank row offsets (tenant co-location; doc §5.2): the on-chip address
     // of a row-tenant is `row counter + row offset`, latched per unit on
     // launch (the sequencer drives them; 0 for self-test launches).
@@ -1438,16 +1443,21 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     // DMA FSM (off-chip engine; the bank side is wired with the banks)
     // =====================================================================
     // Shape encoding: dma_rows = row count, dma_cols = columns per row,
-    // ext_addr = off-chip base (4-byte aligned). A/W loads consume a
-    // 1-byte-per-element stream from the bus-wide shift register (issue a
+    // ext_addr = off-chip base (4-byte aligned; a W load's packed stream is
+    // byte-granular and may be unaligned). A/W loads consume a
+    // byte-per-element stream from the bus-wide shift register (issue a
     // fresh beat when one byte is left and more remains; the 1-cycle read
-    // latency is the `rwait` stall). The C load streams the same way but 4
-    // bytes per 32-bit word column (dma_cols is the word count), gathering
-    // the stream into words in `d_cword` and writing them to the C bank as
-    // they complete. The C store reads C rows combinationally and writes
-    // off-chip chunks of bus/32 words. The A store mirrors it: each A row
-    // (the full `rows`-byte row, regardless of dma_cols) streams out over
-    // `chm_a = ceil(rows*8/bus)` chunks.
+    // latency is the `rwait` stall): an A load streams 1 byte per element,
+    // a W load streams `dma_pack`-mode packed bytes (1 Int8 / 2 Int4 /
+    // 4 Ternary elements per byte; the row is `ceil(cols / elems_per_byte)`
+    // bytes and the unpacker sign-extends each element to the array's
+    // weight width into the beat buffer). The C load streams the same way
+    // but 4 bytes per 32-bit word column (dma_cols is the word count),
+    // gathering the stream into words in `d_cword` and writing them to the
+    // C bank as they complete. The C store reads C rows combinationally and
+    // writes off-chip chunks of bus/32 words. The A store mirrors it: each
+    // A row (the full `rows`-byte row, regardless of dma_cols) streams out
+    // over `chm_a = ceil(rows*8/bus)` chunks.
     let h_drun = b.reg_new("d_run", Word::from_u64(0, 1), None)?;
     let h_drow = b.reg_new("d_row", Word::from_u64(0, 16), None)?;
     let h_dcol = b.reg_new("d_col", Word::from_u64(0, 16), None)?;
@@ -1495,6 +1505,8 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
         Word::from_u64(0, 16),
         Some(&dma_launch),
     )?;
+    // W-load source packing mode (flags[1:0]): latched at launch.
+    let d_pack_q = b.reg("d_pack", &dma_pack, Word::from_u64(0, 2), Some(&dma_launch))?;
     // Tenant row offset (co-location; doc §5.2): the bank-side row base.
     // Latched at launch; applied to the SRAM addresses, not the off-chip
     // stream index (see `d_row`'s next-state note).
@@ -1526,6 +1538,22 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let t_dil1 = b.or_("d_is_ld", &d_is_w, &d_is_a_load)?;
     let d_is_load = b.or_("d_is_load", &t_dil1, &d_is_c_load)?;
 
+    // ---- W-load source packing (dma_pack; the uop's flags[1:0]) ----
+    // Mode 0 = Int8/raw bytes (1 element/byte), 1 = Int4 packed (2/byte),
+    // 2 = Ternary packed (4/byte): elements per byte E = 1 << ebit. The
+    // unpacker places element (k mod E) of the incoming byte (k >> ebit)
+    // into beat slot k, sign-extended to 8 bits; mode 0 degenerates to the
+    // legacy one-byte-per-column merge. (Only W loads consume the mode —
+    // the scheduler enforces flags = 0 on every other DMA.)
+    let d_pk1 = onehot(&mut b, "dpk1", &d_pack_q, 1)?;
+    let d_pk2 = onehot(&mut b, "dpk2", &d_pack_q, 2)?;
+    // ebit = 0 / 1 / 2 for the modes 0 / 1 / 2 (mode 2 maps to 2).
+    let dpk_two2 = b.const_("dpk_two2", Word::from_u64(2, 2))?;
+    let d_ebit = b.mux("d_ebit", &d_pk2, &dpk_two2, &d_pack_q)?;
+    // E - 1 (0 / 1 / 3): the ceiling-divide addend of ceil(cols / E).
+    let dpk_three2 = b.const_("dpk_three2", Word::from_u64(3, 2))?;
+    let d_em1 = b.mux("d_em1", &d_pk2, &dpk_three2, &d_pack_q)?;
+
     let dcol0 = h_dcol.out();
     let drem0 = h_drem.out();
     let dbc0 = h_dbc.out();
@@ -1549,14 +1577,22 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let bc_one = b.eq("bc_one", &dbc0, &one7)?;
     let bc_zero = b.eq("bc_zero", &dbc0, &z7)?;
     let not_rwait = b.not_("ie2n", &rwait0)?;
-    // Per-row byte length: A/W loads stream `d_cols_q` bytes; a C-load
-    // streams 4 bytes per 32-bit word column (`d_cols_q` words). 17 bits
-    // hold the x4 (the runtime width never exceeds the slice depth).
+    // Per-row byte length: a W load streams `ceil(d_cols_q / E)` packed
+    // bytes (E = elements per byte from the packing mode); an A load
+    // streams `d_cols_q` bytes; a C-load streams 4 bytes per 32-bit word
+    // column (`d_cols_q` words). 17 bits hold the x4 (the runtime width
+    // never exceeds the slice depth).
     let cl_dcol17 = b.zero_ext("cl_dcol17", &dcol0, 17)?;
     let cl_cols17 = b.zero_ext("cl_cols17", &d_cols_q, 17)?;
     let cl_two17 = b.const_("cl_two17", Word::from_u64(2, 17))?;
     let cl_cols_x4 = b.shl("cl_cols_x4", &cl_cols17, &cl_two17)?;
-    let cl_row_len = b.mux("cl_row_len", &d_is_c_load, &cl_cols_x4, &cl_cols17)?;
+    // W-load packed row bytes: (cols + E - 1) >> ebit.
+    let cl_eb17 = b.zero_ext("dpk_eb17", &d_ebit, 17)?;
+    let cl_em117 = b.zero_ext("dpk_em117", &d_em1, 17)?;
+    let cl_cols_pe = b.add_u("dpk_colpe", &cl_cols17, &cl_em117)?;
+    let cl_row_w17 = b.shr("dpk_roww17", &cl_cols_pe, &cl_eb17)?;
+    let cl_row_wa = b.mux("cl_row_wa", &d_is_w, &cl_row_w17, &cl_cols17)?;
+    let cl_row_len = b.mux("cl_row_len", &d_is_c_load, &cl_cols_x4, &cl_row_wa)?;
     let cl_one17 = b.const_("cl_one17", Word::from_u64(1, 17))?;
     let col_inc_c17 = b.add_u("d_col_inc_c17", &cl_dcol17, &cl_one17)?;
     // In-row next beat: the shift register is about to run empty and more
@@ -1679,10 +1715,28 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let cl_icb5 = onehot(&mut b, "d_icb5", &dma_bank, 5)?;
     let cl_icb_in = b.or_("d_icb_in", &cl_icb4, &cl_icb5)?;
     let cl_icl_in = b.and_("d_icl_in", &cl_icb_in, &cl_opl_in)?;
+    // W-load classification at launch (the latched bank/op only settle at
+    // this very edge, so the input ports classify, as above).
+    let cl_iwb0 = onehot(&mut b, "d_iwb0", &dma_bank, 0)?;
+    let cl_iwb1 = onehot(&mut b, "d_iwb1", &dma_bank, 1)?;
+    let cl_iwb_in = b.or_("d_iwb_in", &cl_iwb0, &cl_iwb1)?;
+    let cl_iwl_in = b.and_("d_iwl_in", &cl_iwb_in, &cl_opl_in)?;
     // Multiply by 4 = shift by 2 bits.
     let cl_two32 = b.const_("d_two32", Word::from_u64(2, 32))?;
     let in_cols4 = b.shl("d_ic4x", &in_cols32, &cl_two32)?;
-    let rem_unit = b.mux("d_remu", &cl_icl_in, &in_cols4, &in_cols32)?;
+    // A W load's row is `ceil(dma_cols / E)` packed bytes (the input-port
+    // packing mode: `d_pack_q` settles at this very edge).
+    let ipk2 = onehot(&mut b, "ipk2", &dma_pack, 2)?;
+    let ipk_two2 = b.const_("ipk_two2", Word::from_u64(2, 2))?;
+    let i_ebit = b.mux("i_ebit", &ipk2, &ipk_two2, &dma_pack)?;
+    let ipk_three2 = b.const_("ipk_three2", Word::from_u64(3, 2))?;
+    let i_em1 = b.mux("i_em1", &ipk2, &ipk_three2, &dma_pack)?;
+    let i_eb32 = b.zero_ext("i_eb32", &i_ebit, 32)?;
+    let i_em132 = b.zero_ext("i_em132", &i_em1, 32)?;
+    let in_cols_pe = b.add_u("d_icpe", &in_cols32, &i_em132)?;
+    let in_row_w32 = b.shr("d_icrw", &in_cols_pe, &i_eb32)?;
+    let rem_unit_a = b.mux("d_remu", &cl_iwl_in, &in_row_w32, &in_cols32)?;
+    let rem_unit = b.mux("d_remu2", &cl_icl_in, &in_cols4, &rem_unit_a)?;
     let rem_tot = b.mul_u("d_rem_tot", &in_rows32, &rem_unit)?;
     let rem_nxt2 = b.mux("d_rem_n2", &dma_launch, &rem_tot, &rem_nxt)?;
     b.reg_finish(h_drem, &rem_nxt2)?;
@@ -1702,20 +1756,51 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let bcnt_nxt2 = b.mux("d_bcnt_n3", &dma_launch, &z7, &bcnt_nxtf)?;
     b.reg_finish(h_dbc, &bcnt_nxt2)?;
 
-    // W-load beat buffer: replace byte `d_col` with the consumed byte.
+    // W-load beat buffer: the consumed byte `dcol` carries E = 1 << ebit
+    // packed elements (1 Int8 / 2 Int4 / 4 Ternary); beat slot k takes
+    // element (k mod E) of byte (k >> ebit), sign-extended to 8 bits. In
+    // mode 0 this degenerates to the legacy one-byte-per-column merge at
+    // slot dcol. The trailing sub-byte padding elements of a ragged row
+    // (slots >= d_cols_q) land in slices whose W write-enable is gated
+    // off, and the beat's stale tail is never fed.
+    let t102 = b.and_("bfken", &consume_en, &d_is_w)?;
     let mut beat_nxt = h_beat.out();
     for k in 0..cols {
-        let mk = onehot(&mut b, &format!("bmk{k}"), &dcol0, k)?;
-        let t102 = b.and_(&format!("bfken{k}"), &consume_en, &d_is_w)?;
-        let fk = b.and_(&format!("bfk{k}"), &t102, &mk)?;
-        let merged = merge_byte_at(&mut b, &format!("bm{k}"), &beat_nxt, &byte0, k, cols * 8)?;
-        beat_nxt = b.mux(&format!("bx{k}"), &fk, &merged, &beat_nxt)?;
+        // The byte that carries slot k: k >> ebit (a constant per mode).
+        let kx0 = b.const_(&format!("bix0_{k}"), Word::from_u64(k as u64, 16))?;
+        let kx1 = b.const_(&format!("bix1_{k}"), Word::from_u64((k / 2) as u64, 16))?;
+        let kx2 = b.const_(&format!("bix2_{k}"), Word::from_u64((k / 4) as u64, 16))?;
+        let kxm = b.mux(&format!("bixm_{k}"), &d_pk1, &kx1, &kx0)?;
+        let kx = b.mux(&format!("bixs_{k}"), &d_pk2, &kx2, &kxm)?;
+        let slot_act = b.eq(&format!("bsa_{k}"), &dcol0, &kx)?;
+        // Element (k mod E) of the incoming byte, sign-extended to 8 bits:
+        // mode 0 = the whole byte; mode 1 = the nibble (k & 1); mode 2 =
+        // the crumb (k & 3). The 2-bit crumb sign-extends as two's
+        // complement (0b00 -> 0x00, 0b01 -> 0x01, 0b11 -> 0xFF); the
+        // undefined 0b10 code never occurs (the packer zero-fills).
+        let p1 = (k % 2) * 4;
+        let nib = b.slice(&format!("bnib_{k}"), &byte0, p1, p1 + 4)?;
+        let v1 = b.sign_ext(&format!("bvs_{k}"), &nib, 8)?;
+        let p2 = (k % 4) * 2;
+        let crumb = b.slice(&format!("bcr_{k}"), &byte0, p2, p2 + 2)?;
+        let v2 = b.sign_ext(&format!("bvt_{k}"), &crumb, 8)?;
+        let vm = b.mux(&format!("bvm_{k}"), &d_pk1, &v1, &byte0)?;
+        let v = b.mux(&format!("bvf_{k}"), &d_pk2, &v2, &vm)?;
+        let fk = b.and_(&format!("bfk_{k}"), &t102, &slot_act)?;
+        let merged = merge_byte_at(&mut b, &format!("bmg_{k}"), &beat_nxt, &v, k, cols * 8)?;
+        beat_nxt = b.mux(&format!("bxm_{k}"), &fk, &merged, &beat_nxt)?;
     }
     let t99 = b.const_("beat_z", Word::from_u64(0, cols * 8))?;
     let beat_nxt2 = b.mux("beat_n2", &dma_launch, &t99, &beat_nxt)?;
     let d_beat = b.reg_finish(h_beat, &beat_nxt2)?;
 
-    let t96 = b.sub_u("cols_m1", &d_cols_q, &one16)?;
+    // The row's last byte: a W load's packed row is
+    // ceil(d_cols_q / E) bytes (mode 0: d_cols_q - 1, unchanged).
+    let dpk_eb16 = b.zero_ext("dpk_eb16", &d_ebit, 16)?;
+    let dpk_em116 = b.zero_ext("dpk_em116", &d_em1, 16)?;
+    let cols_pe16 = b.add_u("dpk_colpe16", &d_cols_q, &dpk_em116)?;
+    let row_w16 = b.shr("dpk_roww16", &cols_pe16, &dpk_eb16)?;
+    let t96 = b.sub_u("cols_m1", &row_w16, &one16)?;
     let t97 = b.eq("bfl3", &dcol0, &t96)?;
     let t98 = b.and_("bfl2", &consume_en, &d_is_w)?;
     // beat complete -> one parallel W write the next cycle

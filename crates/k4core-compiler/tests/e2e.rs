@@ -13,7 +13,7 @@ use k4core_compiler::{
     golden_run, lower, schedule,
 };
 use k4core_hdl::word::Word;
-use k4core_ir::microcode::{UopKind, VecKind};
+use k4core_ir::microcode::{BANK_A0, DMA_PACK_INT4, DMA_PACK_TERNARY, UopKind, VecKind};
 use k4core_ir::model::LayerSpec;
 use k4core_ir::rng::XorShift64;
 use k4core_ir::{HwConfig, ModelGraph, Precision};
@@ -454,6 +454,116 @@ fn e2e_relu2ffn_ternary_bit_exact() -> Result<()> {
         weight: Precision::Ternary,
         act: Precision::Int8,
     }])?;
+    let golden = golden_run(&p)?;
+    check_output(&h, &p, &cfg(), &golden)
+}
+
+/// Native packed Ternary MatMul (doc §4.2): the off-chip W region stores
+/// 4 trits/byte (the W loads carry `DMA_PACK_TERNARY`), and the DMA
+/// unpacker sign-extends each crumb into the array's weight slices. Both
+/// ragged row widths are covered: n=5 (2 packed bytes/row, the top 6 bits
+/// of the last byte zero-filled padding) and n=13 (4 packed bytes/row, 6
+/// padding trits, n-tiled 8+5 on the 8x8 array). Bit-exact vs the golden.
+#[test]
+fn e2e_packed_ternary_matmul_bit_exact() -> Result<()> {
+    for n in [5u32, 13] {
+        let (h, p, s) = run_model(vec![LayerSpec::MatMul {
+            m: 8,
+            n,
+            k: 8,
+            weight: Precision::Ternary,
+            act: Precision::Int8,
+        }])?;
+        let w_loads: Vec<_> = s
+            .uops
+            .iter()
+            .filter(|u| u.kind == UopKind::DmaLoad && u.dst < BANK_A0)
+            .collect();
+        assert!(!w_loads.is_empty(), "ternary W loads exist");
+        for u in &w_loads {
+            assert_eq!(
+                u.flags, DMA_PACK_TERNARY,
+                "the W load carries the ternary packing mode"
+            );
+        }
+        let golden = golden_run(&p)?;
+        check_output(&h, &p, &cfg(), &golden)?;
+    }
+    Ok(())
+}
+
+/// Native packed Int4 MatMul (doc §4.2): 2 weights/byte (the W loads carry
+/// `DMA_PACK_INT4`), sign-extended nibbles. Odd n=5 exercises the ragged
+/// row (3 packed bytes, the last nibble zero-filled padding). Bit-exact vs
+/// the golden.
+#[test]
+fn e2e_packed_int4_matmul_bit_exact() -> Result<()> {
+    let (h, p, s) = run_model(vec![LayerSpec::MatMul {
+        m: 8,
+        n: 5,
+        k: 8,
+        weight: Precision::Int4,
+        act: Precision::Int8,
+    }])?;
+    let w_loads: Vec<_> = s
+        .uops
+        .iter()
+        .filter(|u| u.kind == UopKind::DmaLoad && u.dst < BANK_A0)
+        .collect();
+    assert!(!w_loads.is_empty(), "int4 W loads exist");
+    for u in &w_loads {
+        assert_eq!(
+            u.flags, DMA_PACK_INT4,
+            "the W load carries the int4 packing mode"
+        );
+    }
+    let golden = golden_run(&p)?;
+    check_output(&h, &p, &cfg(), &golden)
+}
+
+/// Mixed-precision graph on the Int8 array (doc §4.2): an Int8 MatMul, an
+/// Int4 MatMul, and a Ternary Relu2FFN chained — each layer's W loads
+/// carry their own packing mode (flags 0/1/2), the A8 activations stay in
+/// the byte domain, and the whole chain is bit-exact vs the golden. This
+/// is the path a quantized transformer block takes: the 2x/4x DMA
+/// bandwidth savings of the sub-byte layers on a wider array.
+#[test]
+fn e2e_mixed_precision_bit_exact() -> Result<()> {
+    let (h, p, s) = run_model(vec![
+        LayerSpec::MatMul {
+            m: 8,
+            n: 8,
+            k: 8,
+            weight: Precision::Int8,
+            act: Precision::Int8,
+        },
+        LayerSpec::MatMul {
+            m: 8,
+            n: 8,
+            k: 8,
+            weight: Precision::Int4,
+            act: Precision::Int8,
+        },
+        LayerSpec::Relu2FFN {
+            m: 8,
+            n: 8,
+            k: 8,
+            weight: Precision::Ternary,
+            act: Precision::Int8,
+        },
+    ])?;
+    let flags: Vec<u8> = s
+        .uops
+        .iter()
+        .filter(|u| u.kind == UopKind::DmaLoad && u.dst < BANK_A0)
+        .map(|u| u.flags)
+        .collect();
+    assert!(flags.contains(&0), "the Int8 W load is the raw byte stream");
+    assert!(flags.contains(&DMA_PACK_INT4), "the Int4 W load is packed");
+    assert!(
+        flags.contains(&DMA_PACK_TERNARY),
+        "the Ternary W load is packed"
+    );
     let golden = golden_run(&p)?;
     check_output(&h, &p, &cfg(), &golden)
 }

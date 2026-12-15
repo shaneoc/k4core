@@ -390,6 +390,22 @@ pub fn attention_fit(m: u32, d: u32, heads: u32, cfg: &HwConfig) -> Result<()> {
     if d % heads != 0 {
         bail!("FusedAttention: d={d} must be divisible by heads={heads}");
     }
+    // The QK^T / PV matmuls run Int8 x Int8 through A->W re-packs (the K^T8
+    // / V8 / O8 operands are Int8 A-store rows re-loaded into the W banks):
+    // a narrower array would silently truncate the Int8 re-pack bytes into
+    // 4-/2-bit W slices. FusedAttention therefore requires an Int8 array
+    // (a mixed-precision model with Int8 attention gets one via
+    // `model_precision`; its Int4/Ternary FFN layers keep their packed
+    // DMA loads).
+    if cfg.precision.weight_bits() < 8 {
+        bail!(
+            "FusedAttention requires an Int8 array (weight_bits >= 8), got {} — \
+             the Int8 A->W re-pack operands (K^T8/V8/O8) would be truncated \
+             into {}-bit W slices",
+            cfg.precision.name(),
+            cfg.precision.weight_bits()
+        );
+    }
     let d_h = d / heads;
     if m > cfg.pe_rows {
         bail!(
@@ -617,5 +633,13 @@ mod tests {
         assert!(attention_fit(8, 16, 1, &c).is_err(), "d_h=16 > pe_cols=8");
         // d_h=16 > pe_rows=8: the q8/k8/v8 A-store widths (heads=2, d=32).
         assert!(attention_fit(8, 32, 2, &c).is_err(), "d_h=16 > pe_rows=8");
+        // FusedAttention needs an Int8 array: the Int8 A->W re-pack operands
+        // (K^T8/V8/O8) would be truncated into 4-/2-bit W slices otherwise.
+        let mut c4 = cfg();
+        c4.precision = crate::Precision::Int4;
+        assert!(attention_fit(8, 8, 2, &c4).is_err(), "Int4 array");
+        let mut ct = cfg();
+        ct.precision = crate::Precision::Ternary;
+        assert!(attention_fit(8, 8, 2, &ct).is_err(), "Ternary array");
     }
 }

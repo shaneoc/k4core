@@ -1,12 +1,15 @@
 //! Model topology graph (model.toml / JSON IR).
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 /// Compute precision for weights.
 ///
 /// `Ternary` weights are {-1, 0, +1} and map to multiplierless add/sub/skip
-/// PEs in silicon; they are stored packed in 8 bits.
+/// PEs in silicon; they are stored bit-packed, 2 bits per weight (4 trits
+/// per off-chip byte and per W-bank slice row: `0b00` = 0, `0b01` = +1,
+/// `0b11` = -1; `0b10` is never produced). `Int4` weights are stored
+/// bit-packed, 4 bits per weight (2 per byte, sign-extended).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "PascalCase")]
 pub enum Precision {
@@ -17,12 +20,13 @@ pub enum Precision {
 }
 
 impl Precision {
-    /// Storage width of a weight element in bits.
+    /// Storage width of a weight element in bits (the canonical packed
+    /// width: Int8 = 8, Int4 = 4, Ternary = 2).
     pub fn weight_bits(self) -> u32 {
         match self {
             Precision::Int8 => 8,
             Precision::Int4 => 4,
-            Precision::Ternary => 8,
+            Precision::Ternary => 2,
         }
     }
 
@@ -34,6 +38,138 @@ impl Precision {
             Precision::Ternary => "ternary",
         }
     }
+
+    /// The `DmaLoad` packing-mode flag (`flags[1:0]`) that encodes this
+    /// precision's off-chip element packing: Int8 = 0 (raw bytes),
+    /// Int4 = 1 (2 weights/byte), Ternary = 2 (4 trits/byte).
+    pub fn dma_pack_flag(self) -> u8 {
+        match self {
+            Precision::Int8 => 0,
+            Precision::Int4 => 1,
+            Precision::Ternary => 2,
+        }
+    }
+}
+
+/// The off-chip row length in bytes of a packed weight row of `cols`
+/// elements: `ceil(cols * weight_bits / 8)`.
+pub fn packed_row_bytes(cols: u32, precision: Precision) -> u32 {
+    (u64::from(cols) * u64::from(precision.weight_bits())).div_ceil(8) as u32
+}
+
+/// The one-weight element code of `v` under `precision` (the canonical
+/// sub-byte encoding: Int8/Int4 are the value's two's-complement code,
+/// Ternary maps 0/+1/-1 to `0b00`/`0b01`/`0b11`).
+fn element_code(v: i32, precision: Precision) -> Result<u32> {
+    match precision {
+        Precision::Int8 => Ok(v as u32 & 0xff),
+        Precision::Int4 => {
+            ensure!(
+                (-8..=7).contains(&v),
+                "Int4 weight {v} out of range [-8, 7]"
+            );
+            Ok(v as u32 & 0xf)
+        }
+        Precision::Ternary => match v {
+            0 => Ok(0b00),
+            1 => Ok(0b01),
+            -1 => Ok(0b11),
+            other => bail!("Ternary weight {other} not in {{-1, 0, +1}}"),
+        },
+    }
+}
+
+/// Pack a `rows x cols` row-major block of `precision` weights into `dst`
+/// (`dst.len()` must be at least `rows * packed_row_bytes(cols, precision)`).
+///
+/// Canonical little-endian sub-byte layout, row-major: within each row the
+/// element of column `j` sits at bit `[j * weight_bits, (j + 1) * weight_bits)`
+/// (the low nibble holds the lower column index for Int4, the low crumb for
+/// Ternary), and the trailing sub-byte padding of a ragged row (`cols % 2 != 0`
+/// for Int4, `cols % 4 != 0` for Ternary) is zero-filled.
+pub fn pack_weights(
+    dst: &mut [u8],
+    rows: u32,
+    vals: &[i32],
+    cols: u32,
+    precision: Precision,
+) -> Result<()> {
+    let stride = packed_row_bytes(cols, precision);
+    let need = rows as usize * stride as usize;
+    ensure!(
+        dst.len() >= need,
+        "pack_weights: destination {} bytes, need {need}",
+        dst.len()
+    );
+    ensure!(
+        vals.len() >= (rows * cols) as usize,
+        "pack_weights: {} values, need {}",
+        vals.len(),
+        (rows * cols) as usize
+    );
+    let wb = precision.weight_bits();
+    debug_assert_eq!(8 % wb, 0, "weight_bits must divide 8");
+    for r in 0..rows {
+        let base = r as usize * stride as usize;
+        // Zero the row (the ragged tail's padding bits stay 0).
+        for byte in dst[base..base + stride as usize].iter_mut() {
+            *byte = 0;
+        }
+        for c in 0..cols {
+            let v = vals[r as usize * cols as usize + c as usize];
+            let code = element_code(v, precision)?;
+            // `wb` divides 8, so an element never straddles a byte boundary:
+            // column c sits at bit (c * wb) % 8 of byte (c * wb) / 8.
+            let bit = c as usize * wb as usize;
+            let byte_i = bit / 8;
+            let shift = bit % 8;
+            dst[base + byte_i] |= (code << shift) as u8;
+        }
+    }
+    Ok(())
+}
+
+/// Unpack a `rows x cols` packed weight block (the inverse of
+/// [`pack_weights`]: `src.len()` must be at least
+/// `rows * packed_row_bytes(cols, precision)`). The undefined Ternary code
+/// `0b10` decodes to -1, matching the ternary PE's `b != 0 && b != 1 -> -a`
+/// rule (the packer never produces it).
+pub fn unpack_weights(src: &[u8], rows: u32, cols: u32, precision: Precision) -> Result<Vec<i32>> {
+    let stride = packed_row_bytes(cols, precision);
+    let need = rows as usize * stride as usize;
+    ensure!(
+        src.len() >= need,
+        "unpack_weights: source {} bytes, need {need}",
+        src.len()
+    );
+    let wb = precision.weight_bits();
+    debug_assert_eq!(8 % wb, 0, "weight_bits must divide 8");
+    let mut out = Vec::with_capacity((rows * cols) as usize);
+    for r in 0..rows {
+        let base = r as usize * stride as usize;
+        for c in 0..cols {
+            let bit = c as usize * wb as usize;
+            let code = (u32::from(src[base + bit / 8]) >> (bit % 8)) & ((1 << wb) - 1);
+            out.push(match precision {
+                Precision::Int8 => {
+                    let v = code as i32;
+                    if v >= 128 { v - 256 } else { v }
+                }
+                Precision::Int4 => {
+                    let v = code as i32;
+                    if v >= 8 { v - 16 } else { v }
+                }
+                Precision::Ternary => match code {
+                    0b00 => 0,
+                    0b01 => 1,
+                    // `0b10` is undefined (the packer never produces it);
+                    // it decodes to -1 like the ternary PE's catch-all.
+                    _ => -1,
+                },
+            });
+        }
+    }
+    Ok(out)
 }
 
 /// A single layer of the model graph.
@@ -685,7 +821,7 @@ seed = 1
         // FA: 4*m*d*d + 2*m*m*d = 4*32*64*64 + 2*32*32*64 = 524288 + 131072
         // SwiGLU: 4*m*n*n = 4*32*128*128 = 2097152
         assert_eq!(g.mac_count(), 524288 + 131072 + 2097152);
-        assert_eq!(Precision::Ternary.weight_bits(), 8);
+        assert_eq!(Precision::Ternary.weight_bits(), 2);
     }
 
     #[test]
@@ -842,5 +978,83 @@ seed = 1
             pos_offset: 5,
         };
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn packed_row_bytes_widths() {
+        assert_eq!(Precision::Int8.weight_bits(), 8);
+        assert_eq!(Precision::Int4.weight_bits(), 4);
+        assert_eq!(Precision::Ternary.weight_bits(), 2);
+        // Int8: 1 byte/element; Int4: 2/byte; Ternary: 4/byte.
+        assert_eq!(packed_row_bytes(8, Precision::Int8), 8);
+        assert_eq!(packed_row_bytes(8, Precision::Int4), 4);
+        assert_eq!(packed_row_bytes(8, Precision::Ternary), 2);
+        // Ragged rows round up to the next byte.
+        assert_eq!(packed_row_bytes(5, Precision::Int4), 3); // ceil(20/8)
+        assert_eq!(packed_row_bytes(5, Precision::Ternary), 2); // ceil(10/8)
+        assert_eq!(packed_row_bytes(13, Precision::Ternary), 4); // ceil(26/8)
+        assert_eq!(packed_row_bytes(3, Precision::Ternary), 1);
+        // DMA pack flags: 0 = Int8, 1 = Int4, 2 = Ternary.
+        assert_eq!(Precision::Int8.dma_pack_flag(), 0);
+        assert_eq!(Precision::Int4.dma_pack_flag(), 1);
+        assert_eq!(Precision::Ternary.dma_pack_flag(), 2);
+    }
+
+    #[test]
+    fn pack_unpack_round_trip() {
+        for (precision, cols) in [
+            (Precision::Int8, 8u32),
+            (Precision::Int4, 8),
+            (Precision::Int4, 5), // ragged: odd count
+            (Precision::Ternary, 8),
+            (Precision::Ternary, 5),  // ragged: not a multiple of 4
+            (Precision::Ternary, 13), // ragged
+        ] {
+            let rows = 3u32;
+            let mut rng = crate::rng::XorShift64::new(cols as u64 + 1);
+            let vals: Vec<i32> = (0..rows * cols)
+                .map(|_| match precision {
+                    Precision::Int8 => rng.int8(),
+                    Precision::Int4 => rng.int4(),
+                    Precision::Ternary => rng.ternary(),
+                })
+                .collect();
+            let stride = packed_row_bytes(cols, precision);
+            let mut packed = vec![0xAAu8; rows as usize * stride as usize];
+            pack_weights(&mut packed, rows, &vals, cols, precision).expect("packs");
+            let back = unpack_weights(&packed, rows, cols, precision).expect("unpack");
+            assert_eq!(back, vals, "round trip {precision:?} cols={cols}");
+        }
+    }
+
+    #[test]
+    fn pack_canonical_layout() {
+        // Int4: 2 weights/byte, low nibble = lower column, sign-extended.
+        let vals = [1i32, -1, 7, -8, 0, 5];
+        let mut packed = [0u8; 3];
+        pack_weights(&mut packed, 1, &vals, 6, Precision::Int4).expect("packs");
+        assert_eq!(packed[0], 0xF1); // col0=1 (low nibble), col1=-1 (0xF)
+        assert_eq!(packed[1], 0x87); // col2=7, col3=-8 (0x8)
+        assert_eq!(packed[2], 0x50); // col4=0, col5=5; padding nibble = 0
+
+        // Ternary: 4 trits/byte, 0b00=0, 0b01=+1, 0b11=-1, low crumb = col0.
+        let vals = [1i32, -1, 0, -1, 1, 0, 0, 0];
+        let mut packed = [0u8; 2];
+        pack_weights(&mut packed, 1, &vals, 8, Precision::Ternary).expect("packs");
+        assert_eq!(packed[0], 0b11_00_11_01); // cols 0..3: +1,-1,0,-1
+        assert_eq!(packed[1], 0b00_00_00_01); // cols 4..7: +1,0,0,0
+
+        // Ragged Ternary row (5 trits): the last byte's top 2 padding bits
+        // are zero-filled.
+        let vals = [-1i32, 1, 1, 1, -1];
+        let mut packed = [0u8; 2];
+        pack_weights(&mut packed, 1, &vals, 5, Precision::Ternary).expect("packs");
+        assert_eq!(packed[0], 0b01_01_01_11); // cols 0..3: -1,+1,+1,+1
+        assert_eq!(packed[1], 0b00_00_00_11); // col4=-1 (0b11) + 2 zero pad bits
+
+        // Out-of-range draws are rejected.
+        let mut dst = [0u8; 4];
+        assert!(pack_weights(&mut dst, 1, &[8], 1, Precision::Int4).is_err());
+        assert!(pack_weights(&mut dst, 1, &[2], 1, Precision::Ternary).is_err());
     }
 }

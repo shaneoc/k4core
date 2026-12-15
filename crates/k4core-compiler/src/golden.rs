@@ -19,6 +19,7 @@ use anyhow::{Result, bail, ensure};
 use k4core_ir::Precision;
 use k4core_ir::fp;
 use k4core_ir::microcode::VecKind;
+use k4core_ir::model::pack_weights;
 use k4core_ir::rng::XorShift64;
 
 use crate::plan::TensorPlan;
@@ -471,14 +472,17 @@ pub fn fill_ext(ext: &mut [u8], program: &Program, plan: &TensorPlan) -> Result<
             let vals = weight_draw(program, i, mm.k, mm.n, mm.weight);
             let base = region.block_addr(mm.b_off) as usize;
             let (rows, cols) = region.w_load_shape(mm.b_off);
-            for (r, row) in vals.chunks(mm.n as usize).enumerate() {
-                if (r as u32) >= rows {
-                    anyhow::bail!("op {i}: weight draw has {} rows, block holds {rows}", r + 1);
-                }
-                for (c, v) in row.iter().enumerate() {
-                    ext[base + r * cols as usize + c] = *v as u8;
-                }
-            }
+            ensure!(
+                (rows * cols) as usize == vals.len(),
+                "op {i}: weight draw has {} values, block holds {}x{}",
+                vals.len(),
+                rows,
+                cols
+            );
+            // Pack the block at the layer's weight precision (the canonical
+            // sub-byte layout; the DMA W-load unpacker sign-extends each
+            // element back to the array's weight width).
+            pack_weights(&mut ext[base..], rows, &vals, cols, mm.weight)?;
             filled.push((mm.b, mm.b_off));
         }
     }
