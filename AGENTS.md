@@ -69,4 +69,5 @@ Assisted-by: <client-tool-name> (<active-model-id>)
 - Substitute `<client-tool-name>` with the actual coding agent/client you are
   running inside (for example, OpenCode).
 - Substitute `<active-model-id>` with the exact model identifier currently
-  active in your session (for example, unsloth/Qwen3.8-27B-GGUF:Q6_K_XL).
+  active in your session (for example, unsloth/Qwen3.8-27B-GGUF:Q6_K_XL or
+  unsloth/Qwen4-35B-A3B-GGUF:Q6_K_XL).
