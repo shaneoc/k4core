@@ -28,6 +28,20 @@
 //! updates remain atomic across nodes and instances exactly like the
 //! concurrent `always_ff` evaluation they model. `step` performs no heap
 //! allocation.
+//!
+//! # Backends
+//!
+//! With the `jit` feature (default-on), the settle and edge hot paths can
+//! run as Cranelift-compiled native code instead of the interpreter loop
+//! (see [`sim::jit`]): `CycleSim::new` picks the backend from
+//! `K4CORE_SIM_BACKEND` (`auto` default — JIT when the host is supported
+//! and the compile succeeds, interpreter otherwise; `jit`/`interp` force).
+//! [`CycleSim::backend`] reports what is actually running, and the two
+//! backends are bit-identical by construction: the JIT translates the same
+//! compiled plan instruction-by-instruction, falling back to
+//! [`exec_instr`] for shapes it does not inline. Because the JIT context
+//! holds raw pointers into [`State`], `CycleSim` is `!Send`/`!Sync` when
+//! the JIT is active.
 
 use crate::ir::{
     Context, Module, Node, Op, Src, SIG_FIFO_IN_READY, SIG_FIFO_OUT_DATA, SIG_FIFO_OUT_VALID,
@@ -37,6 +51,9 @@ use crate::word::{chunks_for, width_mask, Word};
 use anyhow::{bail, ensure, Result};
 use std::collections::BTreeMap;
 
+#[cfg(feature = "jit")]
+mod jit;
+
 // ---- compiled program (immutable after `CycleSim::new`) ----
 
 /// Sentinel arena offset ("no slot").
@@ -44,7 +61,9 @@ const NONE: u32 = u32::MAX;
 
 /// A pre-resolved reference to an arena slot: the full signal lives at
 /// `arena[off .. off + chunks_for(w)]`; the value read is bits `[lo, hi)`.
+/// `#[repr(C)]` so the JIT backend can embed these in its FFI plan arrays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
 struct SrcRef {
     off: u32,
     /// Full signal width in bits (bounds the slot).
@@ -114,6 +133,9 @@ enum Instr {
 #[derive(Debug, Clone, Copy)]
 struct Conn {
     dst: u32,
+    /// Destination chunk count (the child port width in 64-bit chunks) —
+    /// the JIT needs it without the per-instance port-width tables.
+    n: u32,
     sr: SrcRef,
 }
 
@@ -276,22 +298,26 @@ struct Program {
 // ---- mutable state ----
 
 /// Resolved SRAM edge action (plan phase → apply phase).
+/// `#[repr(C)]` + fixed-width flags so the JIT backend can share the
+/// plan arrays across the FFI boundary.
 #[derive(Debug, Clone, Copy)]
+#[repr(C)]
 struct SramPlan {
-    ren: bool,
+    ren: u64,
     raddr: u64,
-    wen: bool,
+    wen: u64,
     waddr: u64,
     /// Write data — an arena slot; the arena is frozen between plan and
     /// apply, so no copy is needed here.
     wdata: SrcRef,
 }
 
-/// Resolved FIFO edge action.
+/// Resolved FIFO edge action (`#[repr(C)]`, see [`SramPlan`]).
 #[derive(Debug, Clone, Copy)]
+#[repr(C)]
 struct FifoPlan {
-    pop: bool,
-    push: bool,
+    pop: u64,
+    push: u64,
     /// Push data — an arena slot (frozen until apply).
     data: SrcRef,
 }
@@ -312,11 +338,12 @@ struct State {
     fifo_data: Vec<u64>,
     fifo_head: Vec<u32>,
     fifo_count: Vec<u32>,
-    /// `rst_n` level per instance (true = not in reset), refreshed after
-    /// each settle.
-    rst_level: Vec<bool>,
-    /// Regs whose enable was high at plan time.
-    reg_dirty: Vec<bool>,
+    /// `rst_n` level per instance (1 = not in reset), refreshed after each
+    /// settle. `u64` (not `bool`) so the JIT can pass it across FFI.
+    rst_level: Vec<u64>,
+    /// Regs whose enable was high at plan time (0/1 `u64`, as for
+    /// `rst_level`).
+    reg_dirty: Vec<u64>,
     sram_plan: Vec<SramPlan>,
     fifo_plan: Vec<FifoPlan>,
     /// Per-instruction-slot input scratch (op inputs are sliced here).
@@ -340,13 +367,13 @@ impl State {
             fifo_data: vec![0; p.fifo_data_len as usize],
             fifo_head: vec![0; p.fifos.len()],
             fifo_count: vec![0; p.fifos.len()],
-            rst_level: vec![true; p.insts.len()],
-            reg_dirty: vec![false; p.regs.len()],
+            rst_level: vec![1; p.insts.len()],
+            reg_dirty: vec![0; p.regs.len()],
             sram_plan: vec![
                 SramPlan {
-                    ren: false,
+                    ren: 0,
                     raddr: 0,
-                    wen: false,
+                    wen: 0,
                     waddr: 0,
                     wdata: SrcRef::DUMMY,
                 };
@@ -354,8 +381,8 @@ impl State {
             ],
             fifo_plan: vec![
                 FifoPlan {
-                    pop: false,
-                    push: false,
+                    pop: 0,
+                    push: 0,
                     data: SrcRef::DUMMY,
                 };
                 p.fifos.len()
@@ -378,17 +405,81 @@ impl State {
 
 // ---- public simulator ----
 
+/// Which execution backend a [`CycleSim`] runs on.
+///
+/// `Auto` (the default, and what `K4CORE_SIM_BACKEND` unset selects) uses
+/// the Cranelift JIT when the `jit` feature is compiled in *and* the host
+/// is supported *and* the JIT compile succeeds — falling back silently to
+/// the compiled-plan interpreter otherwise. `Jit` forces the JIT (a build
+/// failure is an error); `Interp` forces the interpreter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SimBackend {
+    /// JIT when available, interpreter otherwise (silent fallback).
+    #[default]
+    Auto,
+    /// JIT only — `CycleSim::new_with_backend` errors if it cannot build.
+    Jit,
+    /// Compiled-plan interpreter only.
+    Interp,
+}
+
+impl SimBackend {
+    /// Read `K4CORE_SIM_BACKEND` (`jit` / `interp` / `auto`; unset = `Auto`).
+    pub fn from_env() -> Result<Self> {
+        match std::env::var("K4CORE_SIM_BACKEND").ok().as_deref() {
+            None | Some("") | Some("auto") => Ok(Self::Auto),
+            Some("jit") => Ok(Self::Jit),
+            Some("interp") => Ok(Self::Interp),
+            Some(other) => {
+                bail!("invalid K4CORE_SIM_BACKEND `{other}` (expected `jit`, `interp`, or `auto`)")
+            }
+        }
+    }
+
+    /// The backend as requested (may differ from [`CycleSim::backend`] when
+    /// `Auto` fell back).
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Jit => "jit",
+            Self::Interp => "interp",
+        }
+    }
+}
+
 /// Cycle-accurate simulator over a built [`Context`].
+///
+/// With the `jit` feature (default-on), the combinational-settle and
+/// clock-edge hot paths run as Cranelift-compiled native code when the
+/// backend resolves to the JIT ([`CycleSim::backend`] reports which one is
+/// active). Because the JIT context holds raw pointers into the simulator
+/// state, `CycleSim` is `!Send`/`!Sync` in that configuration.
 pub struct CycleSim {
     prog: Program,
     st: State,
+    /// The compiled JIT, when the `jit` feature is on and the build
+    /// succeeded (always `Some` for [`SimBackend::Jit`]).
+    #[cfg(feature = "jit")]
+    jit: Option<jit::Jit>,
 }
 
 impl CycleSim {
-    /// Build a simulator for the given top module. The context must pass
-    /// [`Context::check`].
+    /// Build a simulator for the given top module, with the backend
+    /// selected by `K4CORE_SIM_BACKEND` (default: [`SimBackend::Auto`]).
+    /// The context must pass [`Context::check`].
     pub fn new(ctx: &Context, top: &str) -> Result<Self> {
+        Self::new_with_backend(ctx, top, SimBackend::from_env()?)
+    }
+
+    /// Build a simulator with an explicit backend. [`SimBackend::Auto`]
+    /// falls back to the interpreter silently when the JIT cannot be
+    /// built; [`SimBackend::Jit`] propagates the error.
+    pub fn new_with_backend(ctx: &Context, top: &str, backend: SimBackend) -> Result<Self> {
         ctx.check()?;
+        #[cfg(not(feature = "jit"))]
+        if backend == SimBackend::Jit {
+            bail!("`jit` backend requested but k4core-hdl was built without the `jit` feature");
+        }
         let prog = compile(ctx, top)?;
         let mut st = State::new(&prog);
         // Const nodes are pre-initialized once (no per-cycle work).
@@ -396,7 +487,33 @@ impl CycleSim {
             let (s, o, l) = (slot as usize, off as usize, len as usize);
             st.arena[s..s + l].copy_from_slice(&prog.const_data[o..o + l]);
         }
-        Ok(CycleSim { prog, st })
+        #[cfg(feature = "jit")]
+        let jit = match backend {
+            SimBackend::Jit => Some(jit::Jit::build(&prog)?),
+            SimBackend::Auto => jit::Jit::build(&prog).ok(),
+            SimBackend::Interp => None,
+        };
+        Ok(CycleSim {
+            prog,
+            st,
+            #[cfg(feature = "jit")]
+            jit,
+        })
+    }
+
+    /// The backend actually in use: [`SimBackend::Jit`] only when the JIT
+    /// compiled, otherwise [`SimBackend::Interp`].
+    pub fn backend(&self) -> SimBackend {
+        #[cfg(feature = "jit")]
+        if self.jit.is_some() {
+            return SimBackend::Jit;
+        }
+        SimBackend::Interp
+    }
+
+    /// [`CycleSim::backend`] as a string (`"jit"` / `"interp"`).
+    pub fn backend_name(&self) -> &'static str {
+        self.backend().name()
     }
 
     pub fn top(&self) -> &str {
@@ -489,6 +606,32 @@ impl CycleSim {
 
     /// Advance one clock cycle (see the module docs for the phase order).
     pub fn step(&mut self) {
+        #[cfg(feature = "jit")]
+        if let Some(j) = self.jit.as_mut() {
+            // Refresh the FFI context pointers (the Vec heap buffers are
+            // stable, but this stays correct across `CycleSim` moves),
+            // then run the same phase order as the interpreter: settle and
+            // edge are native code; the mirror/reset handling stays in Rust.
+            j.sync(&self.prog, &mut self.st);
+            mirror(&self.prog, &mut self.st);
+            let run = j.run_top();
+            run(&mut j.ctx);
+            rst_levels(&self.prog, &mut self.st);
+            if apply_reset(&self.prog, &mut self.st) {
+                mirror(&self.prog, &mut self.st);
+                let run = j.run_top();
+                run(&mut j.ctx);
+                rst_levels(&self.prog, &mut self.st);
+            }
+            let edge = j.edge();
+            edge(&mut j.ctx);
+            return;
+        }
+        self.step_interp();
+    }
+
+    /// One clock cycle on the compiled-plan interpreter.
+    fn step_interp(&mut self) {
         // Combinational settle (state mirrored into the arena first).
         mirror(&self.prog, &mut self.st);
         run_inst(&self.prog, &mut self.st, self.prog.top_idx);
@@ -548,106 +691,112 @@ fn mirror(prog: &Program, st: &mut State) {
 
 /// Run one instance's instruction stream (recursing into child instances).
 fn run_inst(prog: &Program, st: &mut State, inst: usize) {
-    for &ins in prog.insts[inst].stream.iter() {
-        match ins {
-            Instr::Op {
+    for pos in 0..prog.insts[inst].stream.len() {
+        exec_instr(prog, st, inst, pos);
+    }
+}
+
+/// Execute a single compiled instruction — the unit the JIT falls back to
+/// for instructions it does not inline (see `sim::jit`).
+fn exec_instr(prog: &Program, st: &mut State, inst: usize, pos: usize) {
+    let ins = prog.insts[inst].stream[pos];
+    match ins {
+        Instr::Op {
+            op,
+            width,
+            out,
+            n_in,
+            in0,
+            in1,
+            in2,
+        } => {
+            // Unrolled (no loop): the input slices stored in `arr` stay
+            // borrowed across iterations otherwise, which conflicts with
+            // the mutable work-buffer writes on the next pass.
+            let mut arr: [&[u64]; 3] = [&[], &[], &[]];
+            if n_in >= 1 {
+                let sr = in0;
+                let n = sr.chunks();
+                let cw = chunks_for(sr.w);
+                let o = sr.off as usize;
+                slice_into(&mut st.work0[..n], &st.arena[o..o + cw], sr.lo, sr.hi);
+                arr[0] = &st.work0[..n];
+            }
+            if n_in >= 2 {
+                let sr = in1;
+                let n = sr.chunks();
+                let cw = chunks_for(sr.w);
+                let o = sr.off as usize;
+                slice_into(&mut st.work1[..n], &st.arena[o..o + cw], sr.lo, sr.hi);
+                arr[1] = &st.work1[..n];
+            }
+            if n_in >= 3 {
+                let sr = in2;
+                let n = sr.chunks();
+                let cw = chunks_for(sr.w);
+                let o = sr.off as usize;
+                slice_into(&mut st.work2[..n], &st.arena[o..o + cw], sr.lo, sr.hi);
+                arr[2] = &st.work2[..n];
+            }
+            let o = out as usize;
+            eval_op(
                 op,
                 width,
-                out,
-                n_in,
-                in0,
-                in1,
-                in2,
-            } => {
-                // Unrolled (no loop): the input slices stored in `arr` stay
-                // borrowed across iterations otherwise, which conflicts with
-                // the mutable work-buffer writes on the next pass.
-                let mut arr: [&[u64]; 3] = [&[], &[], &[]];
-                if n_in >= 1 {
-                    let sr = in0;
-                    let n = sr.chunks();
-                    let cw = chunks_for(sr.w);
-                    let o = sr.off as usize;
-                    slice_into(&mut st.work0[..n], &st.arena[o..o + cw], sr.lo, sr.hi);
-                    arr[0] = &st.work0[..n];
-                }
-                if n_in >= 2 {
-                    let sr = in1;
-                    let n = sr.chunks();
-                    let cw = chunks_for(sr.w);
-                    let o = sr.off as usize;
-                    slice_into(&mut st.work1[..n], &st.arena[o..o + cw], sr.lo, sr.hi);
-                    arr[1] = &st.work1[..n];
-                }
-                if n_in >= 3 {
-                    let sr = in2;
-                    let n = sr.chunks();
-                    let cw = chunks_for(sr.w);
-                    let o = sr.off as usize;
-                    slice_into(&mut st.work2[..n], &st.arena[o..o + cw], sr.lo, sr.hi);
-                    arr[2] = &st.work2[..n];
-                }
-                let o = out as usize;
-                eval_op(
-                    op,
-                    width,
-                    &mut st.arena[o..o + chunks_for(width)],
-                    &arr[..n_in as usize],
-                    &mut st.mag,
-                    &mut st.acc,
-                );
+                &mut st.arena[o..o + chunks_for(width)],
+                &arr[..n_in as usize],
+                &mut st.mag,
+                &mut st.acc,
+            );
+        }
+        Instr::Rom {
+            data_off,
+            data_len,
+            width,
+            out,
+            idx,
+        } => {
+            let i = first_chunk_at(&st.arena, idx);
+            let entry = if i < u64::from(data_len) {
+                prog.rom_data[data_off as usize + i as usize]
+            } else {
+                0
+            };
+            let o = out as usize;
+            let n = chunks_for(width);
+            let dst = &mut st.arena[o..o + n];
+            dst.fill(0);
+            if n > 0 {
+                dst[0] = entry;
             }
-            Instr::Rom {
-                data_off,
-                data_len,
-                width,
-                out,
-                idx,
-            } => {
-                let i = first_chunk_at(&st.arena, idx);
-                let entry = if i < u64::from(data_len) {
-                    prog.rom_data[data_off as usize + i as usize]
-                } else {
-                    0
-                };
-                let o = out as usize;
-                let n = chunks_for(width);
-                let dst = &mut st.arena[o..o + n];
+        }
+        Instr::SramComb {
+            mem_base,
+            stride,
+            rows,
+            raddr,
+            out,
+        } => {
+            let addr = first_chunk_at(&st.arena, raddr);
+            let n = stride as usize;
+            let o = out as usize;
+            let dst = &mut st.arena[o..o + n];
+            if addr < u64::from(rows) {
+                let b = mem_base as usize + addr as usize * n;
+                dst.copy_from_slice(&st.mem[b..b + n]);
+            } else {
                 dst.fill(0);
-                if n > 0 {
-                    dst[0] = entry;
-                }
             }
-            Instr::SramComb {
-                mem_base,
-                stride,
-                rows,
-                raddr,
-                out,
-            } => {
-                let addr = first_chunk_at(&st.arena, raddr);
-                let n = stride as usize;
-                let o = out as usize;
-                let dst = &mut st.arena[o..o + n];
-                if addr < u64::from(rows) {
-                    let b = mem_base as usize + addr as usize * n;
-                    dst.copy_from_slice(&st.mem[b..b + n]);
-                } else {
-                    dst.fill(0);
-                }
+        }
+        Instr::Inst {
+            child,
+            conns_off,
+            conns_len,
+        } => {
+            for c in prog.conns[conns_off as usize..conns_off as usize + conns_len as usize].iter()
+            {
+                conn_write(&mut st.arena, c.dst as usize, c.n as usize, c.sr);
             }
-            Instr::Inst {
-                child,
-                conns_off,
-                conns_len,
-            } => {
-                for c in
-                    prog.conns[conns_off as usize..conns_off as usize + conns_len as usize].iter()
-                {
-                    conn_write(&mut st.arena, c.dst as usize, c.sr.chunks(), c.sr);
-                }
-                run_inst(prog, st, child as usize);
-            }
+            run_inst(prog, st, child as usize);
         }
     }
 }
@@ -657,9 +806,9 @@ fn run_inst(prog: &Program, st: &mut State, inst: usize) {
 fn rst_levels(prog: &Program, st: &mut State) {
     for (i, ip) in prog.insts.iter().enumerate() {
         st.rst_level[i] = if ip.rst_slot == NONE {
-            true
+            1
         } else {
-            st.arena[ip.rst_slot as usize] != 0
+            u64::from(st.arena[ip.rst_slot as usize] != 0)
         };
     }
 }
@@ -669,7 +818,7 @@ fn rst_levels(prog: &Program, st: &mut State) {
 fn apply_reset(prog: &Program, st: &mut State) -> bool {
     let mut any = false;
     for (i, ip) in prog.insts.iter().enumerate() {
-        if st.rst_level[i] {
+        if st.rst_level[i] != 0 {
             continue;
         }
         any = true;
@@ -702,7 +851,7 @@ fn edge(prog: &Program, st: &mut State) {
             Some(sr) => first_chunk_at(&st.arena, sr) != 0,
             None => true,
         };
-        st.reg_dirty[ri] = en;
+        st.reg_dirty[ri] = u64::from(en);
     }
     for (si, m) in prog.srams.iter().enumerate() {
         let mbist = first_chunk_at(&st.arena, m.mbist_en) != 0;
@@ -724,9 +873,9 @@ fn edge(prog: &Program, st: &mut State) {
             )
         };
         st.sram_plan[si] = SramPlan {
-            ren,
+            ren: u64::from(ren),
             raddr,
-            wen,
+            wen: u64::from(wen),
             waddr,
             wdata,
         };
@@ -737,18 +886,18 @@ fn edge(prog: &Program, st: &mut State) {
         // in_ready is pre-edge occupancy (matches the RTL primitive)
         let count = st.fifo_count[fi];
         st.fifo_plan[fi] = FifoPlan {
-            pop: count > 0 && out_ready,
-            push: in_valid && count < m.depth,
+            pop: u64::from(count > 0 && out_ready),
+            push: u64::from(in_valid && count < m.depth),
             data: m.in_data,
         };
     }
     // ---- apply phase ----
     for (ri, m) in prog.regs.iter().enumerate() {
         let (s, l) = (m.st as usize, m.len as usize);
-        if !st.rst_level[m.inst] {
+        if st.rst_level[m.inst] == 0 {
             let r = m.reset_off as usize;
             st.regs[s..s + l].copy_from_slice(&prog.reset_vals[r..r + l]);
-        } else if st.reg_dirty[ri] {
+        } else if st.reg_dirty[ri] != 0 {
             // Slice-aware: the input wire may be a (possibly unaligned)
             // bit range of a wider signal — exactly the bits the RTL
             // connection carries.
@@ -766,13 +915,13 @@ fn edge(prog: &Program, st: &mut State) {
         let p = st.sram_plan[si];
         let stride = m.stride as usize;
         let ro = m.rdata_off as usize;
-        if !st.rst_level[m.inst] {
+        if st.rst_level[m.inst] == 0 {
             st.rdata[ro..ro + stride].fill(0);
             continue;
         }
         // read (old value) before write; an out-of-range address panics,
         // exactly like the old `mem[raddr]` indexing.
-        if p.ren {
+        if p.ren != 0 {
             assert!(
                 p.raddr < u64::from(m.rows),
                 "sram read address {} out of range ({} rows)",
@@ -782,7 +931,7 @@ fn edge(prog: &Program, st: &mut State) {
             let b = m.mem_base as usize + p.raddr as usize * stride;
             st.rdata[ro..ro + stride].copy_from_slice(&st.mem[b..b + stride]);
         }
-        if p.wen {
+        if p.wen != 0 {
             assert!(
                 p.waddr < u64::from(m.rows),
                 "sram write address {} out of range ({} rows)",
@@ -806,16 +955,16 @@ fn edge(prog: &Program, st: &mut State) {
     }
     for (fi, m) in prog.fifos.iter().enumerate() {
         let p = st.fifo_plan[fi];
-        if !st.rst_level[m.inst] {
+        if st.rst_level[m.inst] == 0 {
             st.fifo_head[fi] = 0;
             st.fifo_count[fi] = 0;
             continue;
         }
-        if p.pop {
+        if p.pop != 0 {
             st.fifo_head[fi] = (st.fifo_head[fi] + 1) % m.depth;
             st.fifo_count[fi] -= 1;
         }
-        if p.push {
+        if p.push != 0 {
             let idx = (st.fifo_head[fi] + st.fifo_count[fi]) % m.depth;
             let slot = m.ring_base as usize + idx as usize * m.stride as usize;
             let cw = chunks_for(p.data.w);
@@ -1445,7 +1594,12 @@ impl Compiler {
                         })?;
                         let sr = self.resolve(ctx, m, here, *src)?;
                         let dst = self.in_slots[cinst][pid as usize];
-                        self.conns.push(Conn { dst, sr });
+                        let n = chunks_for(cm.inputs[pid as usize].width);
+                        self.conns.push(Conn {
+                            dst,
+                            n: n as u32,
+                            sr,
+                        });
                     }
                     stream.push(Instr::Inst {
                         child: sl.child,
@@ -1543,7 +1697,12 @@ fn compile(ctx: &Context, top: &str) -> Result<Program> {
         reset_vals: std::mem::take(&mut c.reset_vals),
         const_fill: std::mem::take(&mut c.const_fill),
         const_data: std::mem::take(&mut c.const_data),
-        arena_len: c.arena_len,
+        // One pad chunk past the last slot: the JIT's unaligned slice
+        // loads may read one chunk past a slot end (the interpreter's
+        // `slice::get` yields 0 there; those bits are always masked away
+        // afterwards — see `sim::jit`), and the pad keeps the raw read
+        // inside the allocation.
+        arena_len: c.arena_len + 1,
         regs_len: c.regs_len,
         rdata_len: c.rdata_len,
         mem_len: c.mem_len,
@@ -1646,19 +1805,31 @@ fn mul(
     let mb: &[u64] = if b_neg { &sb[..lb] } else { b };
     let al = la + lb;
     acc[..al].fill(0);
+    // Schoolbook accumulation with the carry normalized after every product.
+    // A plain `acc[i + j] += a * b` defers all carry propagation, so two large
+    // partial products landing on the same slot can exceed `u128` and abort
+    // (reachable for any multi-chunk operand, e.g. a 128-bit multiply). Here
+    // every slot stays `< 2^64` and the running carry `< 2^64`, so
+    // `slot + product + carry <= 2^128 - 1` and never overflows. The result is
+    // the identical product a deferred-carry schoolbook multiply produces.
     for (i, &av) in ma.iter().enumerate() {
         if av == 0 {
             continue;
         }
+        let mut carry: u128 = 0;
         for (j, &bv) in mb.iter().enumerate() {
-            if bv != 0 {
-                acc[i + j] += (av as u128) * (bv as u128);
-            }
+            let idx = i + j;
+            let cur = acc[idx] + (av as u128) * (bv as u128) + carry;
+            acc[idx] = cur as u64 as u128;
+            carry = cur >> 64;
         }
-    }
-    for i in 0..al.saturating_sub(1) {
-        acc[i + 1] += acc[i] >> 64;
-        acc[i] &= u64::MAX as u128;
+        let mut k = i + lb;
+        while carry != 0 && k < acc.len() {
+            let cur = acc[k] + carry;
+            acc[k] = cur as u64 as u128;
+            carry = cur >> 64;
+            k += 1;
+        }
     }
     for (i, slot) in out.iter_mut().enumerate() {
         *slot = acc.get(i).copied().unwrap_or(0) as u64;
@@ -2928,5 +3099,294 @@ mod tests {
             (ru as u64, (ru >> 64) as u64),
             "shr72"
         );
+    }
+
+    // ---- JIT vs interpreter differential (jit feature) ----
+
+    /// A design that exercises every op shape the JIT inlines plus the
+    /// shapes it routes to the interpreter fallback (the 128-bit multiply
+    /// is multi-chunk, so `route_op` sends it through `k4core_jit_exec`).
+    #[cfg(feature = "jit")]
+    fn kitchen_sink() -> Context {
+        let mut ctx = Context::new();
+        // Child: 32-bit accumulator register (hierarchy + child reset).
+        {
+            let mut c = ctx.build("ks_child");
+            c.input("clk", 1).expect("clk");
+            c.input("rst_n", 1).expect("rst");
+            let x = c.input("x", 32).expect("x");
+            let o = c.output("acc", 32).expect("acc");
+            let r = c.reg("cr", &x, Word::from_u64(0, 32), None).expect("reg");
+            c.drive_output(o, &r).expect("drive");
+        }
+        {
+            let mut b = ctx.build("ks_top");
+            let clk = b.input("clk", 1).expect("clk");
+            let rst = b.input("rst_n", 1).expect("rst");
+            let a = b.input("a", 128).expect("a");
+            let c = b.input("c", 128).expect("c");
+            let amt = b.input("amt", 8).expect("amt");
+            let sel = b.input("sel", 1).expect("sel");
+            let en = b.input("en", 1).expect("en");
+            let iv = b.input("in_valid", 1).expect("in_valid");
+            let od = b.input("out_ready", 1).expect("out_ready");
+            let fd = b.input("fdata", 16).expect("fdata");
+            let wren = b.input("wren", 1).expect("wren");
+            let waddr = b.input("waddr", 4).expect("waddr");
+            let wdata = b.input("wdata", 16).expect("wdata");
+            let ren = b.input("ren", 1).expect("ren");
+            let raddr = b.input("raddr", 4).expect("raddr");
+            let mbe = b.input("mb_en", 1).expect("mb_en");
+            let mbw = b.input("mb_wen", 1).expect("mb_wen");
+            let mbwa = b.input("mb_waddr", 4).expect("mb_waddr");
+            let mbwd = b.input("mb_wdata", 16).expect("mb_wdata");
+            let mbra = b.input("mb_raddr", 4).expect("mb_raddr");
+            let ridx = b.input("ridx", 4).expect("ridx");
+
+            let outs = [
+                ("o_sum", 128),
+                ("o_diff", 128),
+                ("o_prod", 128),
+                ("o_prod64", 64),
+                ("o_shl", 128),
+                ("o_ashr", 128),
+                ("o_neg", 128),
+                ("o_abs", 128),
+                ("o_lt", 1),
+                ("o_ltu", 1),
+                ("o_eq", 1),
+                ("o_mux", 128),
+                ("o_sext", 64),
+                ("o_zext", 64),
+                ("o_slice", 64),
+                ("o_rom", 8),
+                ("o_rdata", 16),
+                ("o_mbrd", 16),
+                ("o_fv", 1),
+                ("o_fd", 16),
+                ("o_child", 32),
+                ("o_ra", 128),
+                ("o_re", 32),
+            ];
+            let mut oid = Vec::with_capacity(outs.len());
+            for (n, w) in outs {
+                oid.push((n, b.output(n, w).expect("output")));
+            }
+
+            let a_lo = b.slice("a_lo", &a, 0, 64).expect("slice");
+            let c_lo = b.slice("c_lo", &c, 0, 64).expect("slice");
+            let a32 = b.slice("a32", &a, 0, 32).expect("slice");
+            let a8 = b.slice("a8", &a, 0, 8).expect("slice");
+
+            let sum = b.add_u("sum", &a, &c).expect("add");
+            let diff = b.sub_u("diff", &a, &c).expect("sub");
+            let prod = b.mul_u("prod", &a, &c).expect("mul");
+            let prod64 = b.mul_u("prod64", &a_lo, &c_lo).expect("mul");
+            let shl = b.shl("shl", &a, &amt).expect("shl");
+            let ashr = b.ashr("ashr", &a, &amt).expect("ashr");
+            let neg = b.neg("neg", &a).expect("neg");
+            let abs = b.abs("abs", &a).expect("abs");
+            let lt = b.lt("lt", &a_lo, &c_lo).expect("lt");
+            let ltu = b.lt_u("ltu", &a_lo, &c_lo).expect("ltu");
+            let eq = b.eq("eq", &a, &c).expect("eq");
+            let mux = b.mux("mux", &sel, &a, &c).expect("mux");
+            let sext = b.sign_ext("sext", &a8, 64).expect("sext");
+            let zext = b.zero_ext("zext", &a8, 64).expect("zext");
+            let sl = b.slice("sl", &a, 20, 84).expect("slice");
+            let sum32 = b.slice("sum32", &sum, 0, 32).expect("slice");
+
+            let rom_data: Vec<u64> = (0..16u64).map(|i| i * 7 + 3).collect();
+            let rom = b.rom("lut", 8, &rom_data, &ridx).expect("rom");
+
+            let s = b
+                .sram1rw(
+                    "u_sram",
+                    16,
+                    16,
+                    SramWires {
+                        wen: wren,
+                        waddr,
+                        wdata,
+                        ren,
+                        raddr,
+                        mbist_en: mbe,
+                        mbist_wen: mbw,
+                        mbist_waddr: mbwa,
+                        mbist_wdata: mbwd,
+                        mbist_raddr: mbra,
+                    },
+                )
+                .expect("sram");
+
+            let f = b
+                .fifo(
+                    "u_fifo",
+                    4,
+                    16,
+                    FifoWires {
+                        in_valid: iv,
+                        in_data: fd,
+                        out_ready: od,
+                    },
+                )
+                .expect("fifo");
+
+            let u = b
+                .instance(
+                    "u_child",
+                    "ks_child",
+                    &[("clk", clk), ("rst_n", rst), ("x", a32)],
+                )
+                .expect("child");
+
+            // Every combinational op result is captured in a register before
+            // driving a top-level output: the IR requires outputs to be driven
+            // by a registered boundary (Reg / SRAM rdata / FIFO). SRAM rdata,
+            // mbist rdata, the FIFO outputs, and the child instance output are
+            // already registered boundaries and are driven directly.
+            let r_sum = b
+                .reg("r_sum", &sum, Word::from_u64(0, 128), None)
+                .expect("reg");
+            let r_diff = b
+                .reg("r_diff", &diff, Word::from_u64(0, 128), None)
+                .expect("reg");
+            let r_prod = b
+                .reg("r_prod", &prod, Word::from_u64(0, 128), None)
+                .expect("reg");
+            let r_prod64 = b
+                .reg("r_prod64", &prod64, Word::from_u64(0, 64), None)
+                .expect("reg");
+            let r_shl = b
+                .reg("r_shl", &shl, Word::from_u64(0, 128), None)
+                .expect("reg");
+            let r_ashr = b
+                .reg("r_ashr", &ashr, Word::from_u64(0, 128), None)
+                .expect("reg");
+            let r_neg = b
+                .reg("r_neg", &neg, Word::from_u64(0, 128), None)
+                .expect("reg");
+            let r_abs = b
+                .reg("r_abs", &abs, Word::from_u64(0, 128), None)
+                .expect("reg");
+            let r_lt = b.reg("r_lt", &lt, Word::from_u64(0, 1), None).expect("reg");
+            let r_ltu = b
+                .reg("r_ltu", &ltu, Word::from_u64(0, 1), None)
+                .expect("reg");
+            let r_eq = b.reg("r_eq", &eq, Word::from_u64(0, 1), None).expect("reg");
+            let r_mux = b
+                .reg("r_mux", &mux, Word::from_u64(0, 128), None)
+                .expect("reg");
+            let r_sext = b
+                .reg("r_sext", &sext, Word::from_u64(0, 64), None)
+                .expect("reg");
+            let r_zext = b
+                .reg("r_zext", &zext, Word::from_u64(0, 64), None)
+                .expect("reg");
+            let r_sl = b
+                .reg("r_sl", &sl, Word::from_u64(0, 64), None)
+                .expect("reg");
+            let r_rom = b
+                .reg("r_rom", &rom, Word::from_u64(0, 8), None)
+                .expect("reg");
+
+            let ra = b
+                .reg("ra", &sum, Word::from_u64(0, 128), None)
+                .expect("reg");
+            let re = b
+                .reg("re", &sum32, Word::from_u64(0, 32), Some(&en))
+                .expect("reg");
+
+            let s_rdata = s.rdata();
+            let s_mbrd = s.mbist_rdata();
+            let f_ov = f.out_valid();
+            let f_od = f.out_data();
+            let child_acc = u.out("acc").expect("child acc");
+            let drivers = [
+                &r_sum, &r_diff, &r_prod, &r_prod64, &r_shl, &r_ashr, &r_neg, &r_abs, &r_lt,
+                &r_ltu, &r_eq, &r_mux, &r_sext, &r_zext, &r_sl, &r_rom, &s_rdata, &s_mbrd, &f_ov,
+                &f_od, &child_acc, &ra, &re,
+            ];
+            for ((n, o), d) in oid.iter().zip(drivers) {
+                b.drive_output(*o, d)
+                    .unwrap_or_else(|e| panic!("drive {n}: {e}"));
+            }
+        }
+        ctx
+    }
+
+    /// Run the kitchen-sink design on the JIT, the interpreter, and `Auto`
+    /// in lockstep over identical randomized inputs (including a reset
+    /// phase) and require bit-identical outputs every cycle. Also pins the
+    /// backend selection: `Jit`/`Interp` report what they were given, and
+    /// `Auto` must actually engage the JIT (not silently fall back).
+    #[cfg(feature = "jit")]
+    #[test]
+    fn jit_matches_interp_differential() {
+        fn drive(sim: &mut CycleSim, wa: &Word, wc: &Word, inputs: &[(&str, u64)]) {
+            sim.set_input("a", wa).expect("a");
+            sim.set_input("c", wc).expect("c");
+            for (n, v) in inputs {
+                sim.set_input_u64(n, *v).expect("input");
+            }
+            sim.step();
+        }
+
+        let ctx = kitchen_sink();
+        let mut jp = CycleSim::new_with_backend(&ctx, "ks_top", SimBackend::Jit).expect("jit sim");
+        let mut ip =
+            CycleSim::new_with_backend(&ctx, "ks_top", SimBackend::Interp).expect("interp sim");
+        let mut ap =
+            CycleSim::new_with_backend(&ctx, "ks_top", SimBackend::Auto).expect("auto sim");
+        assert_eq!(jp.backend(), SimBackend::Jit);
+        assert_eq!(ip.backend(), SimBackend::Interp);
+        assert_eq!(ap.backend(), SimBackend::Jit, "Auto must engage the JIT");
+        assert_eq!(jp.backend_name(), "jit");
+
+        const OUTS: [&str; 23] = [
+            "o_sum", "o_diff", "o_prod", "o_prod64", "o_shl", "o_ashr", "o_neg", "o_abs", "o_lt",
+            "o_ltu", "o_eq", "o_mux", "o_sext", "o_zext", "o_slice", "o_rom", "o_rdata", "o_mbrd",
+            "o_fv", "o_fd", "o_child", "o_ra", "o_re",
+        ];
+
+        let mut rng = XorShift64::new(0x0000_C0FF_EE00_D00D);
+        for cyc in 0..600u64 {
+            let rst = if cyc < 6 { 0u64 } else { 1u64 };
+            let mut wa = Word::new(128);
+            wa.chunks[0] = rng.next_u64();
+            wa.chunks[1] = rng.next_u64();
+            let mut wc = Word::new(128);
+            wc.chunks[0] = rng.next_u64();
+            wc.chunks[1] = rng.next_u64();
+            let inputs = [
+                ("rst_n", rst),
+                ("amt", rng.next_u64() & 0xFF),
+                ("sel", rng.next_u64() & 1),
+                ("en", rng.next_u64() & 1),
+                ("in_valid", rng.next_u64() & 1),
+                ("out_ready", rng.next_u64() & 1),
+                ("fdata", rng.next_u64() & 0xFFFF),
+                ("wren", rng.next_u64() & 1),
+                ("waddr", rng.next_u64() & 0xF),
+                ("wdata", rng.next_u64() & 0xFFFF),
+                ("ren", rng.next_u64() & 1),
+                ("raddr", rng.next_u64() & 0xF),
+                ("mb_en", rng.next_u64() & 1),
+                ("mb_wen", rng.next_u64() & 1),
+                ("mb_waddr", rng.next_u64() & 0xF),
+                ("mb_wdata", rng.next_u64() & 0xFFFF),
+                ("mb_raddr", rng.next_u64() & 0xF),
+                ("ridx", rng.next_u64() & 0xF),
+            ];
+            drive(&mut jp, &wa, &wc, &inputs);
+            drive(&mut ip, &wa, &wc, &inputs);
+            drive(&mut ap, &wa, &wc, &inputs);
+            for name in OUTS {
+                let wj = jp.output(name).expect(name);
+                let wi = ip.output(name).expect(name);
+                let wau = ap.output(name).expect(name);
+                assert_eq!(wj, wi, "cycle {cyc}: {name} jit != interp");
+                assert_eq!(wj, wau, "cycle {cyc}: {name} jit != auto");
+            }
+        }
     }
 }

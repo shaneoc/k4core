@@ -97,6 +97,11 @@ impl Harness {
         })
     }
 
+    /// The cycle-sim backend actually in use (`"jit"` or `"interp"`).
+    pub fn backend_name(&self) -> &'static str {
+        self.sim.backend_name()
+    }
+
     /// One harness step: feed the pending read, step, harvest the request.
     pub fn step(&mut self) -> Result<()> {
         let bus = self.bus;

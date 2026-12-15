@@ -377,8 +377,10 @@ fn cmd_sim(
         f64::INFINITY
     };
     println!(
-        "  sim speed: {:.0} cycles/s   ({:.2} s wall for the run window)",
-        sim_cps, sim_secs
+        "  sim speed: {:.0} cycles/s   ({:.2} s wall for the run window, backend: {})",
+        sim_cps,
+        sim_secs,
+        h.backend_name()
     );
     println!(
         "  array utilization: {:.1}%   ({} array cycles)",

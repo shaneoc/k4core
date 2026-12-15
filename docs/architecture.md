@@ -564,6 +564,21 @@ State is word-chunked (`Vec<u64>`) and updated in place; `step()` performs
 no allocation on the hot path (the harness's per-cycle `output()` calls
 allocate `Word`s, as the public API requires).
 
+**JIT backend (feature `jit`, default-on).** `k4core-hdl` can additionally
+compile the *same* settle + edge hot paths to native code with Cranelift, for
+a Verilator-comparable runtime. A `CycleSim` runs on a `SimBackend`: `Auto`
+(the default) uses the JIT when the feature is compiled in, the host is
+supported, and the JIT compile succeeds — otherwise it falls back to the
+interpreter silently; `Jit` forces the JIT (a build failure is an error);
+`Interp` forces the interpreter. `K4CORE_SIM_BACKEND=jit|interp|auto`
+overrides the choice, and `CycleSim::backend` / `backend_name` report which
+backend actually ran (`k4core sim` prints it). Shapes the JIT does not inline
+— multi-chunk multiplies, wide compares, degenerate slices — route
+per-instruction to the interpreter through an FFI trampoline, so results stay
+bit-identical to the interpreter by construction (the differential test drives
+both in lockstep). The compiled code addresses simulator state through raw
+pointers, so a `CycleSim` with the JIT active is `!Send`/`!Sync`.
+
 ---
 
 ## 4. `k4core-arch` — the NPU

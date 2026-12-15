@@ -21,9 +21,16 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
 clap = { version = "4", features = ["derive"] }
+cranelift-codegen = "0.113.1"
+cranelift-frontend = "0.113.1"
+cranelift-jit = "0.113.1"
+cranelift-module = "0.113.1"
+cranelift-native = "0.113.1"
 
 [workspace.lints.rust]
-unsafe_code = "forbid"
+# `deny` (not `forbid`) so the JIT bridge module can carry a single
+# documented `#![allow(unsafe_code)]`; `forbid` cannot be overridden.
+unsafe_code = "deny"
 
 [workspace.lints.clippy]
 all = "warn"

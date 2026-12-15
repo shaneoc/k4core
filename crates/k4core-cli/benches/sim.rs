@@ -149,6 +149,8 @@ struct Sample {
     window: Duration,
     /// Harness::new + fill_ext + load_program (excluded from the window).
     setup: Duration,
+    /// The cycle-sim backend that ran this sample (`jit` / `interp`).
+    backend: &'static str,
 }
 
 /// Median of a copy of `v` (leaves `v` untouched).
@@ -186,6 +188,7 @@ fn bench_case(case: &Case, args: &Args) -> Result<()> {
         let t0 = Instant::now();
         let mut h = Harness::new(&case.cfg, uops, ext_len)
             .context("building the NPU harness (DAG + CycleSim + reset)")?;
+        let backend = h.backend_name();
         fill_ext(&mut h.ext, &program, &plan).context("filling ext memory")?;
         h.load_program(&sched.uops)
             .context("boot-loading the uop ROM")?;
@@ -199,6 +202,7 @@ fn bench_case(case: &Case, args: &Args) -> Result<()> {
             cycles: stats.cycles,
             window,
             setup,
+            backend,
         })
     };
 
@@ -243,6 +247,7 @@ fn bench_case(case: &Case, args: &Args) -> Result<()> {
         args.min_duration.as_millis(),
         args.cap
     );
+    println!("  backend:     {}", w.backend);
     println!(
         "  cycles/run:  {}{}",
         med_cycles,
