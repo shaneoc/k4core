@@ -324,6 +324,12 @@ fn cosim_graph(tag: &str, graph: &ModelGraph, cfg: &HwConfig) {
     let t_lint = t0.elapsed();
 
     // Stage 2: the co-simulation build (C++; tb_npu.cpp is the main).
+    // Build-time tuning for the large generated C++: verilated.mk compiles
+    // the generated code with `OPT_FAST = -Os` by default; `-O1` compiles
+    // ~3x faster for a slightly slower simulation (measured on the 32x32
+    // llama co-sim: build 169 s -> 61 s, run 8.1 s -> 9.6 s — the run phase
+    // is small next to the build). GNU make treats MAKEFLAGS assignments as
+    // command-line variables, which override the makefile's default.
     let obj = work.join("obj");
     let mut cmd = Command::new("verilator");
     cmd.arg("--cc")
@@ -338,6 +344,7 @@ fn cosim_graph(tag: &str, graph: &ModelGraph, cfg: &HwConfig) {
         cmd.arg(f);
     }
     cmd.arg(work.join("tb_npu.cpp").display().to_string());
+    cmd.env("MAKEFLAGS", "OPT_FAST=-O1");
     let out = cmd.output().expect("run verilator build");
     assert!(
         out.status.success(),

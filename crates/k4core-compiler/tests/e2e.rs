@@ -361,10 +361,9 @@ fn e2e_ragged_matmul_3d_tiled_bit_exact() -> Result<()> {
 /// The same 3D tiling on a 16x16 array: m=32 (2 m-tiles), n=33
 /// (16+16+1 n-tiles), k=17 (the 1 KiB acc SRAM's C depth of 16 caps k_t,
 /// so k = 16+1 k-tiles). Deep verification: the 16x16 cycle-sim DAG costs
-/// ~3x per cycle, so this runs outside the fast CI gate
-/// (`cargo test -- --ignored`).
+/// ~3x per cycle vs 8x8 (~12 s in debug) — the most expensive default-gate
+/// test, but well inside CI budget.
 #[test]
-#[ignore = "deep verification (16x16 DAG, ~2 min in debug)"]
 fn e2e_wide_matmul_16x16_bit_exact() -> Result<()> {
     let (h, p, _s) = run_model_with(vec![mm(32, 33, 17)], cfg16())?;
     let golden = golden_run(&p)?;

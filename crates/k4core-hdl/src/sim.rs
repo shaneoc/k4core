@@ -3167,6 +3167,13 @@ mod tests {
                 ("o_child", 32),
                 ("o_ra", 128),
                 ("o_re", 32),
+                ("o_and", 128),
+                ("o_or", 128),
+                ("o_xor", 128),
+                ("o_not", 128),
+                ("o_shr", 128),
+                ("o_mul_s", 128),
+                ("o_mul_s64", 64),
             ];
             let mut oid = Vec::with_capacity(outs.len());
             for (n, w) in outs {
@@ -3194,6 +3201,22 @@ mod tests {
             let zext = b.zero_ext("zext", &a8, 64).expect("zext");
             let sl = b.slice("sl", &a, 20, 84).expect("slice");
             let sum32 = b.slice("sum32", &sum, 0, 32).expect("slice");
+
+            // Bitwise ops + logical right shift + signed multiplies. The
+            // differential below is the only coverage for `Xor` in the repo
+            // (the NPU never emits one); the signed multiplies exercise the
+            // interpreter's magnitude path through both routes the JIT takes
+            // for `Mul`: single-chunk inline (64-bit) and multi-chunk
+            // fallback (128-bit). `amt` ranges past 128, pinning the
+            // shift-clamp semantics (amt >= width => zero) across backends.
+            // `n_` prefixes: `and`/`or`/`xor`/`not` are reserved SV keywords.
+            let and = b.and_("n_and", &a, &c).expect("and");
+            let or = b.or_("n_or", &a, &c).expect("or");
+            let xor = b.xor("n_xor", &a, &c).expect("xor");
+            let not = b.not_("n_not", &a).expect("not");
+            let shr = b.shr("n_shr", &a, &amt).expect("shr");
+            let mul_s = b.mul("mul_s", &a, &c).expect("mul signed");
+            let mul_s64 = b.mul("mul_s64", &a_lo, &c_lo).expect("mul signed 64");
 
             let rom_data: Vec<u64> = (0..16u64).map(|i| i * 7 + 3).collect();
             let rom = b.rom("lut", 8, &rom_data, &ridx).expect("rom");
@@ -3288,6 +3311,27 @@ mod tests {
             let r_rom = b
                 .reg("r_rom", &rom, Word::from_u64(0, 8), None)
                 .expect("reg");
+            let r_and = b
+                .reg("r_and", &and, Word::from_u64(0, 128), None)
+                .expect("reg");
+            let r_or = b
+                .reg("r_or", &or, Word::from_u64(0, 128), None)
+                .expect("reg");
+            let r_xor = b
+                .reg("r_xor", &xor, Word::from_u64(0, 128), None)
+                .expect("reg");
+            let r_not = b
+                .reg("r_not", &not, Word::from_u64(0, 128), None)
+                .expect("reg");
+            let r_shr = b
+                .reg("r_shr", &shr, Word::from_u64(0, 128), None)
+                .expect("reg");
+            let r_mul_s = b
+                .reg("r_mul_s", &mul_s, Word::from_u64(0, 128), None)
+                .expect("reg");
+            let r_mul_s64 = b
+                .reg("r_mul_s64", &mul_s64, Word::from_u64(0, 64), None)
+                .expect("reg");
 
             let ra = b
                 .reg("ra", &sum, Word::from_u64(0, 128), None)
@@ -3304,7 +3348,8 @@ mod tests {
             let drivers = [
                 &r_sum, &r_diff, &r_prod, &r_prod64, &r_shl, &r_ashr, &r_neg, &r_abs, &r_lt,
                 &r_ltu, &r_eq, &r_mux, &r_sext, &r_zext, &r_sl, &r_rom, &s_rdata, &s_mbrd, &f_ov,
-                &f_od, &child_acc, &ra, &re,
+                &f_od, &child_acc, &ra, &re, &r_and, &r_or, &r_xor, &r_not, &r_shr, &r_mul_s,
+                &r_mul_s64,
             ];
             for ((n, o), d) in oid.iter().zip(drivers) {
                 b.drive_output(*o, d)
@@ -3342,10 +3387,37 @@ mod tests {
         assert_eq!(ap.backend(), SimBackend::Jit, "Auto must engage the JIT");
         assert_eq!(jp.backend_name(), "jit");
 
-        const OUTS: [&str; 23] = [
-            "o_sum", "o_diff", "o_prod", "o_prod64", "o_shl", "o_ashr", "o_neg", "o_abs", "o_lt",
-            "o_ltu", "o_eq", "o_mux", "o_sext", "o_zext", "o_slice", "o_rom", "o_rdata", "o_mbrd",
-            "o_fv", "o_fd", "o_child", "o_ra", "o_re",
+        const OUTS: [&str; 30] = [
+            "o_sum",
+            "o_diff",
+            "o_prod",
+            "o_prod64",
+            "o_shl",
+            "o_ashr",
+            "o_neg",
+            "o_abs",
+            "o_lt",
+            "o_ltu",
+            "o_eq",
+            "o_mux",
+            "o_sext",
+            "o_zext",
+            "o_slice",
+            "o_rom",
+            "o_rdata",
+            "o_mbrd",
+            "o_fv",
+            "o_fd",
+            "o_child",
+            "o_ra",
+            "o_re",
+            "o_and",
+            "o_or",
+            "o_xor",
+            "o_not",
+            "o_shr",
+            "o_mul_s",
+            "o_mul_s64",
         ];
 
         let mut rng = XorShift64::new(0x0000_C0FF_EE00_D00D);

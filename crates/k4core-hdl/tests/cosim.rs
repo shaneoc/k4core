@@ -323,6 +323,129 @@ fn cosim_signed_arith() {
     compare(&sim_trace, &vtr, "arith");
 }
 
+/// Build the bitwise co-simulation top: And/Or/Xor/Not/Shr over 16-bit
+/// inputs, each result registered before driving a top output (the IR
+/// requires registered output boundaries). This is the RTL-side coverage
+/// for the bitwise op set — the NPU's control logic exercises And/Or/Not
+/// transitively, but `Xor` and the standalone `Shr` path have no other
+/// Verilator coverage.
+fn bitwise_top() -> Context {
+    let mut ctx = Context::new();
+    {
+        let mut b = ctx.build("cosim_bitwise_top");
+        b.input("clk", 1).expect("clk");
+        b.input("rst_n", 1).expect("rst");
+        let a = b.input("a", 16).expect("a");
+        let bb = b.input("b", 16).expect("b");
+        let amt = b.input("amt", 8).expect("amt");
+        let outs = [
+            ("o_and", 16),
+            ("o_or", 16),
+            ("o_xor", 16),
+            ("o_not", 16),
+            ("o_shr", 16),
+        ];
+        let mut oid = Vec::with_capacity(outs.len());
+        for (n, w) in outs {
+            oid.push((n, b.output(n, w).expect("output")));
+        }
+        // `n_` prefixes: `and`/`or`/`xor`/`not` are reserved SV keywords.
+        let and = b.and_("n_and", &a, &bb).expect("and");
+        let or = b.or_("n_or", &a, &bb).expect("or");
+        let xor = b.xor("n_xor", &a, &bb).expect("xor");
+        let not = b.not_("n_not", &a).expect("not");
+        let shr = b.shr("n_shr", &a, &amt).expect("shr");
+        let q_and = b
+            .reg("q_and", &and, Word::from_u64(0, 16), None)
+            .expect("reg");
+        let q_or = b
+            .reg("q_or", &or, Word::from_u64(0, 16), None)
+            .expect("reg");
+        let q_xor = b
+            .reg("q_xor", &xor, Word::from_u64(0, 16), None)
+            .expect("reg");
+        let q_not = b
+            .reg("q_not", &not, Word::from_u64(0, 16), None)
+            .expect("reg");
+        let q_shr = b
+            .reg("q_shr", &shr, Word::from_u64(0, 16), None)
+            .expect("reg");
+        let drivers = [&q_and, &q_or, &q_xor, &q_not, &q_shr];
+        for ((n, o), d) in oid.iter().zip(drivers) {
+            b.drive_output(*o, d)
+                .unwrap_or_else(|e| panic!("drive {n}: {e}"));
+        }
+    }
+    ctx
+}
+
+#[test]
+fn cosim_bitwise_ops() {
+    let Some(version) = probe_verilator() else {
+        return;
+    };
+    eprintln!("co-sim bitwise with {version}");
+    let ctx = bitwise_top();
+    let mut sim = CycleSim::new(&ctx, "cosim_bitwise_top").expect("sim");
+    let cycles = 256;
+    let mut rng = XorShift64::new(0xB17E_5123_DEAD_BEEF);
+    let mut sim_trace: Vec<Vec<(String, u64)>> = Vec::new();
+    let mut rsts = Vec::new();
+    let mut as_ = Vec::new();
+    let mut bs = Vec::new();
+    let mut amts = Vec::new();
+    for _ in 0..cycles {
+        let a = (rng.next_u64() & 0xFFFF) as u16;
+        let bb = (rng.next_u64() & 0xFFFF) as u16;
+        // The full 8-bit amount range: in-range shifts (0..15), the exact
+        // width boundary (16), and past it (17..255) — the latter two must
+        // shift to zero in both backends and in the RTL (`>>` semantics).
+        let amt = (rng.next_u64() & 0xFF) as u8;
+        sim.set_input_u64("rst_n", 1).expect("rst");
+        sim.set_input_u64("a", u64::from(a)).expect("a");
+        sim.set_input_u64("b", u64::from(bb)).expect("b");
+        sim.set_input_u64("amt", u64::from(amt)).expect("amt");
+        sim.step();
+        // golden: the registered outputs reflect this cycle's inputs after
+        // the step (same convention as the arith co-sim above).
+        let e_shr = if u32::from(amt) >= 16 {
+            0
+        } else {
+            u32::from(a) >> u32::from(amt)
+        };
+        let exp = [
+            ("o_and", u64::from(a & bb)),
+            ("o_or", u64::from(a | bb)),
+            ("o_xor", u64::from(a ^ bb)),
+            ("o_not", u64::from(!a)),
+            ("o_shr", u64::from(e_shr)),
+        ];
+        let mut row = Vec::new();
+        for (n, e) in exp {
+            let got = sim.output(n).expect(n).as_u64();
+            assert_eq!(got & 0xFFFF, e, "golden {n} mismatch");
+            row.push((n.into(), got));
+        }
+        sim_trace.push(row);
+        rsts.push(1);
+        as_.push(u64::from(a));
+        bs.push(u64::from(bb));
+        amts.push(u64::from(amt));
+    }
+    let mut spec = CosimSpec::new("cosim_bitwise_top");
+    spec.add_input("rst_n", 1, rsts);
+    spec.add_input("a", 16, as_);
+    spec.add_input("b", 16, bs);
+    spec.add_input("amt", 8, amts);
+    spec.add_output("o_and", 16);
+    spec.add_output("o_or", 16);
+    spec.add_output("o_xor", 16);
+    spec.add_output("o_not", 16);
+    spec.add_output("o_shr", 16);
+    let vtr = verilator_trace(&ctx, &spec, "bitwise");
+    compare(&sim_trace, &vtr, "bitwise");
+}
+
 #[test]
 fn cosim_spec_validation() {
     let mut spec = CosimSpec::new("top");

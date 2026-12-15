@@ -1597,8 +1597,9 @@ first diverging offset.
    non-empty value other than `0`, which skips with a notice; the `k4core
    gen` binary itself stays lenient):
    - `--lint-only -Wall --sv` over emitted files;
-   - `--cc --exe --build` co-sim of a `StreamFifo` backpressure top and a
-     signed 16x16->32 MAC/accumulator top: identical output traces to
+   - `--cc --exe --build` co-sim of a `StreamFifo` backpressure top, a
+     signed 16x16->32 MAC/accumulator top, and a bitwise top
+     (And/Or/Xor/Not/Shr with shift-clamp): identical output traces to
      `CycleSim` for a shared per-cycle stimulus.
 3. **`k4core-arch`**: build for a small `HwConfig`, tick smoke, harness
    DMA round-trip (load/store a pattern through ext memory).
@@ -1612,14 +1613,17 @@ first diverging offset.
    RoPE, residual add, and a full pre-norm block (RmsNorm + GQA/RoPE +
    residual, RmsNorm + SwiGLU + projection + residual).
 5. **Full-`npu_top` co-simulation** (`k4core-compiler/tests/cosim_npu.rs`):
-   the emitted RTL is compiled to C++ (`verilator --cc --exe --build -O2`)
-   and driven by the closed-loop `tb_npu.cpp` (boot-loads the 192-bit uop ROM
-   word-wise, models off-chip memory with 1-cycle read latency, runs the
-   program to `halt`, compares the final off-chip state). Two gates: the 8x8
-   pre-norm block (the e2e model through the emitted RTL, ~15 s wall) and
-   the 32x64 llama block on a 32x32 config (a 1024-PE array the Rust
-   CycleSim covers only impractically, ~3 min wall, dominated by the
-   `-O2` co-sim build). The expected state is the golden run's final values
+   the emitted RTL is compiled to C++ (`verilator --cc --exe --build -O2`,
+   with `OPT_FAST=-O1` via `MAKEFLAGS` — verilated.mk's default `-Os` makes
+   the huge generated C++ slow to compile, and `-O1` trades a slightly
+   slower simulation for a ~3x faster build) and driven by the closed-loop
+   `tb_npu.cpp` (boot-loads the 192-bit uop ROM word-wise, models off-chip
+   memory with 1-cycle read latency, runs the program to `halt`, compares
+   the final off-chip state). Three gates: the 8x8 pre-norm block (the e2e
+   model through the emitted RTL, ~14 s wall) and the 32x64 llama and
+   Qwen3.8-hybrid blocks on a 32x32 config (1024-PE arrays the Rust
+   CycleSim covers only impractically, ~85-90 s wall each, dominated by
+   the co-sim build). The expected state is the golden run's final values
    for every region the schedule stores (`golden_run_all` + the schedule's
    `DmaStore` uops); every other byte — input/weight staging, never-stored
    regions, everything outside the regions — must remain exactly as filled,

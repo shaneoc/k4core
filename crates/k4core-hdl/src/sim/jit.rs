@@ -1477,3 +1477,138 @@ fn check_meta(prog: &Program) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A well-formed full-width source reference for width `w`.
+    fn sr(w: u32) -> SrcRef {
+        SrcRef {
+            off: 0,
+            w,
+            lo: 0,
+            hi: w,
+        }
+    }
+
+    /// Every op shape the JIT inlines at single-chunk widths stays inline.
+    /// A regression here would silently collapse the JIT to interpreter
+    /// speed — results stay correct, throughput does not, so this routing
+    /// contract is pinned directly.
+    #[test]
+    fn route_op_inlines_single_chunk_ops() {
+        let s = sr(64);
+        let ins = [s, s, s];
+        let ops = [
+            Op::Add { signed: false },
+            Op::Add { signed: true },
+            Op::Sub { signed: false },
+            Op::Sub { signed: true },
+            Op::Mul { signed: false },
+            Op::Mul { signed: true },
+            Op::And,
+            Op::Or,
+            Op::Xor,
+            Op::Not,
+            Op::Mux,
+            Op::Eq { ow: 64 },
+            Op::Lt {
+                signed: false,
+                ow: 64,
+            },
+            Op::Lt {
+                signed: true,
+                ow: 64,
+            },
+            Op::Shl,
+            Op::Shr,
+            Op::Ashr,
+            Op::SignExt { from: 8 },
+            Op::ZeroExt { from: 8 },
+            Op::BitSlice { lo: 0, hi: 32 },
+            Op::Neg,
+            Op::Abs,
+        ];
+        for op in ops {
+            assert!(!route_op(op, 64, 2, &ins), "{op:?} at 64 bits must inline");
+        }
+        // Narrow widths inline too (the output width, not the input width,
+        // is what `Eq`/`Lt` key off — but 1-bit outputs never fall back).
+        assert!(!route_op(Op::BitSlice { lo: 0, hi: 8 }, 8, 1, &ins));
+    }
+
+    /// Multi-chunk multiplies route to the interpreter fallback (the JIT
+    /// only compiles the single-chunk `imul` path), signed or not.
+    #[test]
+    fn route_op_multi_chunk_mul_falls_back() {
+        let s64 = sr(64);
+        let ins64 = [s64, s64, s64];
+        assert!(!route_op(Op::Mul { signed: true }, 64, 2, &ins64));
+        assert!(!route_op(Op::Mul { signed: false }, 64, 2, &ins64));
+        let s128 = sr(128);
+        let ins128 = [s128, s128, s128];
+        assert!(route_op(Op::Mul { signed: true }, 128, 2, &ins128));
+        assert!(route_op(Op::Mul { signed: false }, 128, 2, &ins128));
+    }
+
+    /// Widths past 16 chunks (1024 bits) fall back for every non-mul op;
+    /// exactly 16 chunks still inline. `Eq`/`Lt` key off the compare
+    /// operand width (`ow`), not the 1-bit output width.
+    #[test]
+    fn route_op_width_threshold() {
+        let wide = sr(1088); // 17 chunks
+        let ins_wide = [wide, wide, wide];
+        assert!(route_op(Op::Add { signed: false }, 1088, 2, &ins_wide));
+        assert!(route_op(Op::Shr, 1088, 2, &ins_wide));
+        assert!(route_op(Op::Eq { ow: 1088 }, 1, 2, &ins_wide));
+        assert!(route_op(
+            Op::Lt {
+                signed: true,
+                ow: 1088
+            },
+            1,
+            2,
+            &ins_wide
+        ));
+        let edge = sr(1024); // exactly 16 chunks
+        let ins_edge = [edge, edge, edge];
+        assert!(!route_op(Op::Add { signed: false }, 1024, 2, &ins_edge));
+        assert!(!route_op(Op::Eq { ow: 1024 }, 1, 2, &ins_edge));
+        // A wide `Eq` output slot with a normal `ow` stays inline.
+        let s64 = sr(64);
+        let ins64 = [s64, s64, s64];
+        assert!(!route_op(Op::Eq { ow: 64 }, 1, 2, &ins64));
+    }
+
+    /// Degenerate slices (empty or out-of-bounds) in the *active* inputs
+    /// force the fallback — the interpreter's zero-fill/masking has no
+    /// JIT counterpart. Slots beyond `n_in` are never inspected.
+    #[test]
+    fn route_op_degenerate_slices_fall_back() {
+        let ok = sr(64);
+        let empty = SrcRef {
+            off: 0,
+            w: 64,
+            lo: 8,
+            hi: 8,
+        };
+        let oob = SrcRef {
+            off: 0,
+            w: 8,
+            lo: 0,
+            hi: 16,
+        };
+        for bad in [empty, oob] {
+            let ins = [bad, ok, ok];
+            assert!(route_op(Op::Add { signed: false }, 64, 2, &ins));
+            assert!(route_op(Op::And, 64, 2, &ins));
+            // Degenerate first input with n_in = 1 (Not) still falls back.
+            assert!(route_op(Op::Not, 64, 1, &[bad, ok, ok]));
+        }
+        // Unused slots are not checked.
+        let ins = [ok, ok, empty];
+        assert!(!route_op(Op::Add { signed: false }, 64, 2, &ins));
+        assert!(!route_op(Op::Not, 64, 1, &[ok, empty, oob]));
+    }
+}
