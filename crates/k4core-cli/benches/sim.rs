@@ -20,9 +20,9 @@
 
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use k4core_arch::Harness;
-use k4core_compiler::{fill_ext, Compiler};
+use k4core_compiler::{Compiler, fill_ext};
 use k4core_ir::model::ModelFile;
 use k4core_ir::{HwConfig, Precision};
 

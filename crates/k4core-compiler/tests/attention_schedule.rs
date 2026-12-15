@@ -89,10 +89,11 @@ fn block_model_schedules_single_tile() {
         .count();
     assert_eq!(comps, 27, "one ComputeTile per matmul");
     // Every compute is a full m = 32 rows (no tiling on 64 rows).
-    assert!(s
-        .uops
-        .iter()
-        .filter(|u| u.kind == UopKind::ComputeTile)
-        .all(|u| u.m_t == 32));
+    assert!(
+        s.uops
+            .iter()
+            .filter(|u| u.kind == UopKind::ComputeTile)
+            .all(|u| u.m_t == 32)
+    );
     assert!(s.est_cycles > 0);
 }

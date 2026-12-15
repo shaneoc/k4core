@@ -15,14 +15,14 @@
 //!   off-chip block — or a computed A8 region (the FusedAttention A->W
 //!   re-packs), taken from the program data.
 
-use anyhow::{bail, ensure, Result};
+use anyhow::{Result, bail, ensure};
+use k4core_ir::Precision;
 use k4core_ir::fp;
 use k4core_ir::microcode::VecKind;
 use k4core_ir::rng::XorShift64;
-use k4core_ir::Precision;
 
 use crate::plan::TensorPlan;
-use crate::program::{flatten_ops, Domain, PrimOp, Program, VecOp};
+use crate::program::{Domain, PrimOp, Program, VecOp, flatten_ops};
 
 /// Run the program and return the output tensor's values (row-major i32).
 pub fn run(program: &Program) -> Result<Vec<i32>> {
@@ -457,8 +457,8 @@ pub fn fill_ext(ext: &mut [u8], program: &Program, plan: &TensorPlan) -> Result<
     }
 
     let mut filled: Vec<(u32, u32)> = Vec::new(); // (tensor, b_off) blocks
-                                                  // Flattened pre-order: matmuls nested in loop bodies stage their W
-                                                  // blocks with their flattened (first-consumer) index.
+    // Flattened pre-order: matmuls nested in loop bodies stage their W
+    // blocks with their flattened (first-consumer) index.
     for (i, op) in flatten_ops(&program.ops).iter().enumerate() {
         if let PrimOp::MatMul(mm) = op {
             let b_t = program.tensor(mm.b)?;
@@ -686,7 +686,7 @@ mod tests {
         assert_eq!(got, want);
     }
 
-    use crate::program::{MatMul, Tensor, VecOp, NO_TENSOR};
+    use crate::program::{MatMul, NO_TENSOR, Tensor, VecOp};
 
     /// The shared substrate: x (8x8 A8 input) -> mm (8x8 W) -> c0 (C) ->
     /// SS -> x8 (A8) -> Extend -> x8c (C). Ops 0..2, tensors 0..4.

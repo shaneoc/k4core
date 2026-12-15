@@ -740,9 +740,11 @@ mod tests {
             let class = &rom[e * 64..e * 64 + (d_h / 2) as usize];
             assert!(class.windows(2).all(|w| w[0] >= w[1]));
             // unused tail is zero
-            assert!(rom[e * 64 + (d_h / 2) as usize..e * 64 + 64]
-                .iter()
-                .all(|&f| f == 0));
+            assert!(
+                rom[e * 64 + (d_h / 2) as usize..e * 64 + 64]
+                    .iter()
+                    .all(|&f| f == 0)
+            );
         }
         // block 7 (d_h = 256, unsupported) is reserved zero
         assert!(rom[7 * 64..].iter().all(|&f| f == 0));

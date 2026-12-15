@@ -3,6 +3,7 @@ name = "k4core-dse"
 description = "k4core DSE: candidate sweep, area/cycle models, feasibility, report"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]

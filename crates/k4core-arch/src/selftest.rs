@@ -23,8 +23,8 @@
 //!   (`NONE = pcols` when unused) and is what the core's drain bypass muxes
 //!   consume.
 
-use anyhow::{ensure, Result};
-use k4core_hdl::build::{addr_bits, ModuleBuilder};
+use anyhow::{Result, ensure};
+use k4core_hdl::build::{ModuleBuilder, addr_bits};
 use k4core_hdl::word::Word;
 use k4core_hdl::{Context, Src};
 use k4core_ir::HwConfig;

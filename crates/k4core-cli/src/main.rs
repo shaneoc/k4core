@@ -14,9 +14,9 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use k4core_compiler::{fill_ext, golden_run, Compiler};
+use k4core_compiler::{Compiler, fill_ext, golden_run};
 use k4core_dse::{energy_pj, explore, tops};
 use k4core_ir::model::{ModelFile, ModelGraph};
 use k4core_ir::{HwConfig, TechSpec};

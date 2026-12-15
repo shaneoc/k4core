@@ -3,6 +3,7 @@ name = "k4core-cli"
 description = "k4core command-line interface: dse / gen / sim"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [[bin]]

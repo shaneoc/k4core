@@ -3,7 +3,7 @@
 //! and bit-exact verification against the golden model (doc §9.3).
 
 use k4core_hdl::word::Word;
-use k4core_ir::microcode::{MicroOp, BANK_A0, BANK_C0, BANK_W0};
+use k4core_ir::microcode::{BANK_A0, BANK_C0, BANK_W0, MicroOp};
 use k4core_ir::{HwConfig, Precision};
 
 use crate::harness::Harness;

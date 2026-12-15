@@ -1,6 +1,6 @@
 //! The resolved concrete microarchitecture (`HwConfig`).
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::Precision;

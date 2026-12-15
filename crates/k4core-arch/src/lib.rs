@@ -25,4 +25,4 @@ pub mod util;
 
 pub use geom::tile_cycles;
 pub use harness::{Harness, SimStats};
-pub use top::{build_npu, TOP};
+pub use top::{TOP, build_npu};

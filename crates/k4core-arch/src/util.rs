@@ -1,9 +1,9 @@
 //! Small hardware-DAG construction helpers shared across arch modules.
 
-use anyhow::{ensure, Result};
-use k4core_hdl::build::{addr_bits, ModuleBuilder};
-use k4core_hdl::word::Word;
+use anyhow::{Result, ensure};
 use k4core_hdl::Src;
+use k4core_hdl::build::{ModuleBuilder, addr_bits};
+use k4core_hdl::word::Word;
 
 /// Concatenate equal-width parts into one wide bus: `parts[i]` lands in bits
 /// `[i*width, (i+1)*width)` (little part order). Built with shift+OR since

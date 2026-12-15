@@ -12,7 +12,7 @@
 //!   ports when `mbist_en` (see `k4core_sram_1rw` primitive).
 //! - `StreamFifo`: valid/ready handshake, power-of-two depth.
 
-use anyhow::{anyhow, bail, ensure, Result};
+use anyhow::{Result, anyhow, bail, ensure};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::word::Word;
@@ -853,7 +853,7 @@ impl Context {
                         return matches!(
                             *sig,
                             SIG_FIFO_IN_READY | SIG_FIFO_OUT_VALID | SIG_FIFO_OUT_DATA
-                        )
+                        );
                     }
                     Node::Instance { child, .. } => {
                         let Some(cm) = self.modules.get(child) else {

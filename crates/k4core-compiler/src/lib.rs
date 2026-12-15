@@ -24,9 +24,9 @@ pub mod scheduler;
 
 pub use golden::{fill_ext, run as golden_run, run_all as golden_run_all, weight_draw};
 pub use lowering::lower;
-pub use plan::{build_plan, Region, RegionLayout, TensorPlan};
-pub use program::{Domain, MatMul, PrimOp, Program, Tensor, VecOp, NO_TENSOR};
-pub use scheduler::{est_cycles, schedule, Schedule};
+pub use plan::{Region, RegionLayout, TensorPlan, build_plan};
+pub use program::{Domain, MatMul, NO_TENSOR, PrimOp, Program, Tensor, VecOp};
+pub use scheduler::{Schedule, est_cycles, schedule};
 
 /// The compiler entry points (doc §5): graph -> Program -> Schedule.
 pub struct Compiler;

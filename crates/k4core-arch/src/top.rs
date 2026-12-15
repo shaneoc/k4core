@@ -14,16 +14,16 @@
 //! [`ModuleBuilder::reconnect`] once their drivers exist.
 
 use anyhow::Result;
-use k4core_hdl::build::{addr_bits, ModuleBuilder};
+use k4core_hdl::build::{ModuleBuilder, addr_bits};
 use k4core_hdl::word::Word;
 use k4core_hdl::{Context, Src};
-use k4core_ir::microcode::UOP_BITS;
 use k4core_ir::HwConfig;
+use k4core_ir::microcode::UOP_BITS;
 use std::collections::BTreeMap;
 
-use crate::core::{build_core, CORE};
-use crate::selftest::{build_selftest, SELFTEST};
-use crate::seq::{build_seq, SEQ};
+use crate::core::{CORE, build_core};
+use crate::selftest::{SELFTEST, build_selftest};
+use crate::seq::{SEQ, build_seq};
 
 pub const TOP: &str = "npu_top";
 

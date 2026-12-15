@@ -12,11 +12,11 @@
 
 pub mod models;
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use k4core_ir::model::ModelGraph;
 use k4core_ir::{HwConfig, Precision, TechSpec};
 
-pub use models::{area, layer_row, model_precision, AreaBreakdown, LayerRow};
+pub use models::{AreaBreakdown, LayerRow, area, layer_row, model_precision};
 
 /// Candidate grid (doc §6): PE shape, SRAM sizes (KiB), bus width (bits).
 pub const PE_DIMS: [u32; 6] = [2, 4, 8, 16, 32, 64];

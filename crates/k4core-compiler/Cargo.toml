@@ -3,6 +3,7 @@ name = "k4core-compiler"
 description = "k4core compiler: program lowering, off-chip plan, golden model, and uop scheduler"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]

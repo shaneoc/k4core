@@ -1,6 +1,6 @@
 //! Model topology graph (model.toml / JSON IR).
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 /// Compute precision for weights.

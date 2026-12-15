@@ -21,7 +21,7 @@
 //! - `HeadSliced`: `heads` blocks of `block_rows × block_cols` bytes
 //!   (per-head weight slices of FusedAttention; block `b_off/off_step`).
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 
 use k4core_ir::HwConfig;
 

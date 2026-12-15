@@ -29,8 +29,8 @@
 //!   add zero cycles to the 2-cycle rhythm.
 //! - `SELF_TEST` / `HARVEST`: exclusive use of all six banks.
 
-use anyhow::{ensure, Result};
-use k4core_hdl::build::{addr_bits, ModuleBuilder};
+use anyhow::{Result, ensure};
+use k4core_hdl::build::{ModuleBuilder, addr_bits};
 use k4core_hdl::word::Word;
 use k4core_hdl::{Context, SramWires, Src};
 use k4core_ir::microcode::UOP_BITS;
@@ -358,7 +358,7 @@ pub fn build_seq(ctx: &mut Context, uop_count: u32) -> Result<()> {
     let c_one32 = b.const_("lb_one32", Word::from_u64(1, 32))?;
     let c_two32 = b.const_("lb_two32", Word::from_u64(2, 32))?;
     let rem_le1 = b.lt_u("lb_remle1", &top_rem, &c_two32)?; // rem <= 1
-                                                            // Back-jump: the top frame still has iterations left.
+    // Back-jump: the top frame still has iterations left.
     let le_valid = b.and_("lb_levalid", &loope_launch, &depth_ge1)?;
     let not_rem_le1 = b.not_("lb_notbj", &rem_le1)?;
     let back_jump = b.and_("lb_back", &le_valid, &not_rem_le1)?;
@@ -594,7 +594,7 @@ fn bank_mask6(b: &mut ModuleBuilder, base: &str, id8: &Src) -> Result<Src> {
 mod tests {
     use super::*;
     use k4core_hdl::sim::CycleSim;
-    use k4core_ir::microcode::{MicroOp, UopKind, VecKind, BANK_A0, BANK_C0, FLAG_ZERO_ACC};
+    use k4core_ir::microcode::{BANK_A0, BANK_C0, FLAG_ZERO_ACC, MicroOp, UopKind, VecKind};
 
     /// Drive one uop word into the ROM via the boot-load port (1 cycle).
     fn rom_write(sim: &mut CycleSim, addr: u64, uop: &MicroOp) {

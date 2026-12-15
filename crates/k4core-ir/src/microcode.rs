@@ -45,7 +45,7 @@
 //! innermost open frame; when its trip count has been exhausted the PC
 //! back-jumps to `start − 1`. The sequencer supports up to 3 nested frames.
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 
 pub const UOP_WORDS: usize = 6;
 pub const UOP_BITS: u32 = (UOP_WORDS as u32) * 32;

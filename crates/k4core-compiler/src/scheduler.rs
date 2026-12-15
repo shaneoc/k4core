@@ -31,17 +31,17 @@
 //! doc §4.6) and ends with `HALT`. `Schedule::verify` re-checks the
 //! encoded words and the per-kind bank validity of every uop.
 
-use anyhow::{anyhow, bail, ensure, Result};
+use anyhow::{Result, anyhow, bail, ensure};
+use k4core_ir::HwConfig;
 use k4core_ir::microcode::{
-    MicroOp, UopKind, VecKind, BANK_A0, BANK_A1, BANK_C0, BANK_C1, BANK_W0, BANK_W1, VEC_DIV_STEPS,
+    BANK_A0, BANK_A1, BANK_C0, BANK_C1, BANK_W0, BANK_W1, MicroOp, UopKind, VEC_DIV_STEPS,
     VEC_FLAG_ACCUM, VEC_FLAG_ACCUM_SE, VEC_FLAG_APPLY, VEC_FLAG_COMPUTE, VEC_FLAG_RESET,
-    VEC_ISQ_STEPS, VEC_SMX_DIV_STEPS,
+    VEC_ISQ_STEPS, VEC_SMX_DIV_STEPS, VecKind,
 };
 use k4core_ir::tiling::{matmul_tiles, vec_fit};
-use k4core_ir::HwConfig;
 
 use crate::plan::{RegionLayout, TensorPlan};
-use crate::program::{Domain, MatMul, PrimOp, Program, VecOp, NO_TENSOR};
+use crate::program::{Domain, MatMul, NO_TENSOR, PrimOp, Program, VecOp};
 
 /// A scheduled program: the uop list + a model-estimate cycle count.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3346,7 +3346,7 @@ mod tests {
     use super::*;
     use crate::lowering::lower;
     use crate::plan::build_plan;
-    use crate::program::{Domain, MatMul, PrimOp, Program, Tensor, VecOp, NO_TENSOR};
+    use crate::program::{Domain, MatMul, NO_TENSOR, PrimOp, Program, Tensor, VecOp};
     use k4core_ir::microcode::{UopKind, VecKind};
     use k4core_ir::model::LayerSpec;
     use k4core_ir::{ModelGraph, Precision};

@@ -14,13 +14,13 @@
 //! and a strided sub-store's beat may overrun the sub-row, so only the
 //! enabled bytes land), reads arm the 1-cycle pending feed.
 
-use anyhow::{anyhow, ensure, Result};
+use anyhow::{Result, anyhow, ensure};
 use k4core_hdl::sim::CycleSim;
 use k4core_hdl::word::Word;
 use k4core_ir::microcode::{MicroOp, UOP_BITS};
 use k4core_ir::{HwConfig, Precision};
 
-use crate::top::{build_npu, TOP};
+use crate::top::{TOP, build_npu};
 
 /// The fast test config (8x8 Int8, 32/32/16 KiB, 128-bit bus, 8 lanes,
 /// 16-deep FIFO, one spare column and SRAM row). Shared by the unit tests,

@@ -4,8 +4,8 @@
 //! consumer (golden, tiler, scheduler) walks the same list, so they cannot
 //! disagree about the dataflow.
 
-use k4core_ir::microcode::VecKind;
 use k4core_ir::Precision;
+use k4core_ir::microcode::VecKind;
 
 /// The storage domain of a tensor (which bank family it lives in).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -36,7 +36,7 @@
 //!   (`Extend` -> `Transpose` -> `ScaleShift(0)`); the scheduler A-stores
 //!   the result and W-loads it as the S operand (A->W re-pack).
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 
 use k4core_ir::fp;
 use k4core_ir::microcode::VecKind;
@@ -44,7 +44,7 @@ use k4core_ir::model::LayerSpec;
 use k4core_ir::rng::XorShift64;
 use k4core_ir::{ModelGraph, Precision};
 
-use crate::program::{Domain, MatMul, PrimOp, Program, Tensor, VecOp, NO_TENSOR};
+use crate::program::{Domain, MatMul, NO_TENSOR, PrimOp, Program, Tensor, VecOp};
 
 impl Tensor {
     /// Register a tensor; ids are assigned 0..n in creation order.

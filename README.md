@@ -115,7 +115,7 @@ depend on the compiler; it drives its own scheduler-free cycle model).
 
 ### Install
 
-Requirements: **Rust** (edition 2021; developed on rustc 1.85) and
+Requirements: **Rust** (edition 2024; `rust-version = "1.85"`; developed on rustc 1.85) and
 **Verilator 5.x** on `PATH` for the RTL lint and co-simulation gates. The
 test harness is strict: a `cargo test` run needs Verilator installed, or set
 `K4CORE_ALLOW_NO_VERILATOR=1` to skip the RTL gate tests (an empty value or

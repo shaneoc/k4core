@@ -9,8 +9,8 @@
 use anyhow::Result;
 use k4core_arch::harness::Harness;
 use k4core_compiler::{
-    build_plan, fill_ext, golden_run, lower, schedule, Domain, MatMul, PrimOp, Program, Tensor,
-    TensorPlan, VecOp, NO_TENSOR,
+    Domain, MatMul, NO_TENSOR, PrimOp, Program, Tensor, TensorPlan, VecOp, build_plan, fill_ext,
+    golden_run, lower, schedule,
 };
 use k4core_hdl::word::Word;
 use k4core_ir::microcode::{UopKind, VecKind};

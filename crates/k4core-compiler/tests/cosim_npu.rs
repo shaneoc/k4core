@@ -22,10 +22,10 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use k4core_arch::top::{build_npu, TOP};
-use k4core_compiler::{build_plan, fill_ext, golden_run_all, lower, schedule, Domain, Program};
-use k4core_hdl::sv::emit_sv;
+use k4core_arch::top::{TOP, build_npu};
+use k4core_compiler::{Domain, Program, build_plan, fill_ext, golden_run_all, lower, schedule};
 use k4core_hdl::Context;
+use k4core_hdl::sv::emit_sv;
 use k4core_ir::microcode::UopKind;
 use k4core_ir::model::ModelFile;
 use k4core_ir::{HwConfig, ModelGraph, Precision};

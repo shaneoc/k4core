@@ -2,11 +2,11 @@
 //! memory/FIFO/instance nodes.
 
 use crate::ir::{
-    Context, FifoWires, Module, Node, Op, SramWires, Src, SIG_FIFO_IN_READY, SIG_FIFO_OUT_DATA,
-    SIG_FIFO_OUT_VALID, SIG_OUT, SIG_SRAM_MBIST_RDATA, SIG_SRAM_RDATA_COMB,
+    Context, FifoWires, Module, Node, Op, SIG_FIFO_IN_READY, SIG_FIFO_OUT_DATA, SIG_FIFO_OUT_VALID,
+    SIG_OUT, SIG_SRAM_MBIST_RDATA, SIG_SRAM_RDATA_COMB, SramWires, Src,
 };
-use crate::word::{width_mask, Word};
-use anyhow::{bail, ensure, Result};
+use crate::word::{Word, width_mask};
+use anyhow::{Result, bail, ensure};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Handle to an instantiated `Sram1Rw` node.

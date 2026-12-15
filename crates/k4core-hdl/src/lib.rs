@@ -16,12 +16,12 @@ pub mod sim;
 pub mod sv;
 pub mod word;
 
-pub use build::{addr_bits, FifoHandle, InstanceHandle, ModuleBuilder, RegHandle, SramHandle};
+pub use build::{FifoHandle, InstanceHandle, ModuleBuilder, RegHandle, SramHandle, addr_bits};
 pub use cosim::CosimSpec;
 pub use ir::{
-    Context, FifoWires, Module, Node, Op, Port, SramWires, Src, SIG_FIFO_IN_READY,
-    SIG_FIFO_OUT_DATA, SIG_FIFO_OUT_VALID, SIG_OUT,
+    Context, FifoWires, Module, Node, Op, Port, SIG_FIFO_IN_READY, SIG_FIFO_OUT_DATA,
+    SIG_FIFO_OUT_VALID, SIG_OUT, SramWires, Src,
 };
 pub use sim::CycleSim;
-pub use sv::{emit_all_sv, emit_module_sv, emit_sv, emit_sv_map, SRAM_1RW_SV, STREAM_FIFO_SV};
-pub use word::{chunks_for, width_mask, Word};
+pub use sv::{SRAM_1RW_SV, STREAM_FIFO_SV, emit_all_sv, emit_module_sv, emit_sv, emit_sv_map};
+pub use word::{Word, chunks_for, width_mask};

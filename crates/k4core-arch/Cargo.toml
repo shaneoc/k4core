@@ -3,6 +3,7 @@ name = "k4core-arch"
 description = "NPU microarchitecture: emits the full hardware DAG (PE array, banks, DMA, vector pipe, uop sequencer, self-test/harvest) into a single k4core-hdl Context"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]

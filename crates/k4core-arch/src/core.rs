@@ -27,11 +27,11 @@
 //! physical column, which W slice it streams (B feed) and which C slice its
 //! drained acc lands in (drain).
 
-use anyhow::{ensure, Result};
-use k4core_hdl::build::{addr_bits, ModuleBuilder, RegHandle};
+use anyhow::{Result, ensure};
+use k4core_hdl::build::{ModuleBuilder, RegHandle, addr_bits};
 use k4core_hdl::word::Word;
 use k4core_hdl::{Context, FifoWires, InstanceHandle, SramHandle, SramWires, Src};
-use k4core_ir::{fp, HwConfig};
+use k4core_ir::{HwConfig, fp};
 
 use crate::pe::{build_pe, pe_module_name};
 use crate::util::{
@@ -1845,8 +1845,8 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
             Word::from_u64(((1u32 << 17) - k) as u64, 17),
         )?;
         let dk = b.add_u(&format!("akd{k}"), &a_c, &neg)?; // c - k (17b)
-                                                           // c >= k is trivially true for k == 0 (a_c < 0 is constant-false
-                                                           // unsigned); skip the compare to keep the RTL lint-clean.
+        // c >= k is trivially true for k == 0 (a_c < 0 is constant-false
+        // unsigned); skip the compare to keep the RTL lint-clean.
         let c_ge = if k == 0 {
             one1
         } else {
@@ -2850,11 +2850,11 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
 mod tests {
     use super::*;
     use k4core_hdl::sim::CycleSim;
+    use k4core_ir::Precision;
     use k4core_ir::microcode::{
         VEC_FLAG_ACCUM, VEC_FLAG_ACCUM_SE, VEC_FLAG_APPLY, VEC_FLAG_COMPUTE, VEC_FLAG_RESET,
     };
     use k4core_ir::rng::XorShift64;
-    use k4core_ir::Precision;
 
     fn test_cfg() -> HwConfig {
         HwConfig {
@@ -4431,8 +4431,8 @@ mod tests {
         let mut ext = Ext::new(384);
         v_setup_c(&mut sim, &mut ext, bus, &cfg);
         v_run_vec(&mut sim, &mut ext, bus, 6, 0, 8, 8, 5, 2); // Extend A0 -> C1
-                                                              // ScaleShift with shift 0 is the Int8 clamp, the identity for
-                                                              // |x| < 128 (a_val is in -6..6).
+        // ScaleShift with shift 0 is the Int8 clamp, the identity for
+        // |x| < 128 (a_val is in -6..6).
         v_run_vec(&mut sim, &mut ext, bus, 0, 0, 8, 8, 3, 5); // SS C1 -> A1
         sim.set_input_u64("dma_go", 1).expect("dma_go");
         sim.set_input_u64("dma_op", 1).expect("dma_op");

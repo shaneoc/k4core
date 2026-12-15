@@ -44,11 +44,11 @@
 //! the JIT is active.
 
 use crate::ir::{
-    Context, Module, Node, Op, Src, SIG_FIFO_IN_READY, SIG_FIFO_OUT_DATA, SIG_FIFO_OUT_VALID,
-    SIG_OUT, SIG_SRAM_MBIST_RDATA, SIG_SRAM_RDATA_COMB,
+    Context, Module, Node, Op, SIG_FIFO_IN_READY, SIG_FIFO_OUT_DATA, SIG_FIFO_OUT_VALID, SIG_OUT,
+    SIG_SRAM_MBIST_RDATA, SIG_SRAM_RDATA_COMB, Src,
 };
-use crate::word::{chunks_for, width_mask, Word};
-use anyhow::{bail, ensure, Result};
+use crate::word::{Word, chunks_for, width_mask};
+use anyhow::{Result, bail, ensure};
 use std::collections::BTreeMap;
 
 #[cfg(feature = "jit")]
@@ -2912,7 +2912,7 @@ mod tests {
             );
         };
         step_in(&mut sim, 0, &[]); // reset
-                                   // write mem[5] = 0xABCD; the comb read still sees the pre-write 0
+        // write mem[5] = 0xABCD; the comb read still sees the pre-write 0
         step(&mut sim, 2, 1, 5, 0xABCD, 5);
         assert_eq!(sim.output("o_rom").expect("o").as_u64(), 1, "lut[2]");
         assert_eq!(

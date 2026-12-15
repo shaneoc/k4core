@@ -3,6 +3,7 @@ name = "k4core-hdl"
 description = "Hardware DAG builder with SystemVerilog emission and a cycle-accurate Rust simulator"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]

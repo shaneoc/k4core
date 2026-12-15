@@ -16,7 +16,7 @@
 //! - Port widths must be 1..=64 bits (the driver moves u64s).
 
 use crate::word::width_mask;
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 
 /// Name of the input that is driven from per-cycle stimulus arrays.
 pub const CLK_PORT: &str = "clk";

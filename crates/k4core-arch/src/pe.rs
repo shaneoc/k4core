@@ -12,9 +12,9 @@
 //! self-test PE check turns into `defect_col[j]`; `clear` zeros the
 //! accumulator (the array pulses it at tile start).
 
-use anyhow::{ensure, Result};
-use k4core_hdl::word::Word;
+use anyhow::{Result, ensure};
 use k4core_hdl::Context;
+use k4core_hdl::word::Word;
 use k4core_ir::Precision;
 
 pub const PE_INT8: &str = "pe_int8";

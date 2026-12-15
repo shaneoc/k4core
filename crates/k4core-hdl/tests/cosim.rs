@@ -14,11 +14,11 @@
 use std::collections::BTreeMap;
 use std::process::Command;
 
+use k4core_hdl::Word;
 use k4core_hdl::cosim::CosimSpec;
 use k4core_hdl::ir::{Context, FifoWires};
 use k4core_hdl::sim::CycleSim;
 use k4core_hdl::sv::emit_sv;
-use k4core_hdl::Word;
 use k4core_ir::rng::XorShift64;
 
 /// True when the operator has opted the RTL gates out: `K4CORE_ALLOW_NO_VERILATOR`
@@ -45,7 +45,9 @@ fn probe_verilator() -> Option<String> {
         Ok(o) => o,
         Err(e) => {
             if verilator_opted_out() {
-                eprintln!("verilator not found on PATH ({e}); skipping co-simulation test (K4CORE_ALLOW_NO_VERILATOR set)");
+                eprintln!(
+                    "verilator not found on PATH ({e}); skipping co-simulation test (K4CORE_ALLOW_NO_VERILATOR set)"
+                );
                 return None;
             }
             fail_no_verilator(&format!("not found on PATH ({e})"));
@@ -53,7 +55,9 @@ fn probe_verilator() -> Option<String> {
     };
     if !out.status.success() {
         if verilator_opted_out() {
-            eprintln!("verilator --version failed; skipping co-simulation test (K4CORE_ALLOW_NO_VERILATOR set)");
+            eprintln!(
+                "verilator --version failed; skipping co-simulation test (K4CORE_ALLOW_NO_VERILATOR set)"
+            );
             return None;
         }
         fail_no_verilator("`--version` exited with an error status");

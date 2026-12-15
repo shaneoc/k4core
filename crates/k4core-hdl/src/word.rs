@@ -4,7 +4,7 @@
 //! simulator's chunk state and u64 in tests. The hot simulation path operates
 //! on `&[u64]` slices of the right length (no allocation per op).
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Word {

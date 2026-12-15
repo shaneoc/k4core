@@ -14,11 +14,11 @@
 //! `Add`/`Sub`/`Neg`/shifts produce identical bit patterns either way.
 
 use crate::ir::{
-    Context, Module, Node, Op, Src, SIG_FIFO_IN_READY, SIG_FIFO_OUT_DATA, SIG_FIFO_OUT_VALID,
-    SIG_OUT, SIG_SRAM_MBIST_RDATA, SIG_SRAM_RDATA_COMB,
+    Context, Module, Node, Op, SIG_FIFO_IN_READY, SIG_FIFO_OUT_DATA, SIG_FIFO_OUT_VALID, SIG_OUT,
+    SIG_SRAM_MBIST_RDATA, SIG_SRAM_RDATA_COMB, Src,
 };
 use crate::word::Word;
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1027,9 +1027,11 @@ mod tests {
         assert!(names.contains(&"leaf.sv".to_string()));
         assert!(names.contains(&"top.sv".to_string()));
         for f in &files {
-            assert!(std::fs::read_to_string(f)
-                .expect("read")
-                .contains("endmodule"));
+            assert!(
+                std::fs::read_to_string(f)
+                    .expect("read")
+                    .contains("endmodule")
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

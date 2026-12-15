@@ -16,11 +16,11 @@
 //!   destination bank's slice count (A load: `pe_rows`, W load:
 //!   `phys_cols`).
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 
+use crate::HwConfig;
 use crate::fp::shift_to_bits;
 use crate::microcode::VecKind;
-use crate::HwConfig;
 
 /// Tiling of one matmul (doc §5.2). All three dimensions are tiled:
 /// `m_t ≤ min(pe_rows, a_depth, c_depth)`, `n_t ≤ pe_cols`,
@@ -461,7 +461,7 @@ mod tests {
     #[test]
     fn matmul_tiling_3d() {
         let c = cfg(); // rows=8, cols=8 (pcols=9), a_depth=4096, w_depth=3640, c_depth=512
-                       // Only m spills: m=16 -> two m-tiles of 8; n and k fit one tile.
+        // Only m spills: m=16 -> two m-tiles of 8; n and k fit one tile.
         let t = matmul_tiles(16, 8, 8, &c).expect("fits");
         assert_eq!(t.m_t, 8);
         assert_eq!(t.m_tiles, 2);
@@ -512,7 +512,7 @@ mod tests {
         let c = cfg(); // rows=8, cols=8, bus=128
         assert_eq!(c_slot_bytes(&c), 32); // chm=2 * 16
         assert_eq!(a_slot_bytes(&c), 16); // chm_a=1 * 16
-                                          // 16 > 8 A slices and 16 > 9 W slices: not re-loadable at bus=128.
+        // 16 > 8 A slices and 16 > 9 W slices: not re-loadable at bus=128.
         assert!(!a_slot_reloadable(&c, false));
         assert!(!a_slot_reloadable(&c, true));
         let mut c2 = cfg();

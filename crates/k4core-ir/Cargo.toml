@@ -3,6 +3,7 @@ name = "k4core-ir"
 description = "k4core shared IR: model/tech/hw types, fixed-point spec, microcode encoding, RNG"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]

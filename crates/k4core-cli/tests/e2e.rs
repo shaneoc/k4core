@@ -64,7 +64,7 @@ fn dse_then_gen_block_model() {
         "only the 64x64 PE shape fits: {stdout}"
     );
 
-    let gen = k4core()
+    let gen_result = k4core()
         .args([
             "gen",
             "--config",
@@ -75,15 +75,15 @@ fn dse_then_gen_block_model() {
         .output()
         .expect("runs k4core gen");
     assert!(
-        gen.status.success(),
+        gen_result.status.success(),
         "gen failed: {}",
-        String::from_utf8_lossy(&gen.stderr)
+        String::from_utf8_lossy(&gen_result.stderr)
     );
     let top = rtl.join("npu_top.sv");
     assert!(top.exists(), "npu_top.sv emitted");
     // The lint gate ran inside gen (skipped only when verilator is absent).
-    let gstdout = String::from_utf8_lossy(&gen.stdout);
-    let gstderr = String::from_utf8_lossy(&gen.stderr);
+    let gstdout = String::from_utf8_lossy(&gen_result.stdout);
+    let gstderr = String::from_utf8_lossy(&gen_result.stderr);
     assert!(
         gstdout.contains("verilator") || gstderr.contains("verilator not found"),
         "lint gate reported: {gstdout}{gstderr}"

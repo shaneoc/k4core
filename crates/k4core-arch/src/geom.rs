@@ -4,7 +4,7 @@
 //! DSE cost model, so the two can never drift apart. See
 //! `docs/architecture.md` §4.1 for the timing derivation.
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use k4core_ir::HwConfig;
 
 /// Stream-phase length: cycles from the first feed to the last MAC.

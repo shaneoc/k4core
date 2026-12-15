@@ -8,10 +8,10 @@
 //! running the scheduler (the DSE must not depend on `k4core-compiler`), and
 //! without counting in-chip re-pack traffic (documented approximation).
 
-use anyhow::{ensure, Result};
-use k4core_ir::microcode::{VecKind, VEC_DIV_STEPS, VEC_ISQ_STEPS, VEC_SMX_DIV_STEPS};
+use anyhow::{Result, ensure};
+use k4core_ir::microcode::{VEC_DIV_STEPS, VEC_ISQ_STEPS, VEC_SMX_DIV_STEPS, VecKind};
 use k4core_ir::model::{LayerSpec, ModelGraph};
-use k4core_ir::tiling::{attention_fit, matmul_tiles, vec_fit, MatMulTiles};
+use k4core_ir::tiling::{MatMulTiles, attention_fit, matmul_tiles, vec_fit};
 use k4core_ir::{HwConfig, Precision, TechSpec};
 
 /// The model's array precision: the widest weight precision used
@@ -302,23 +302,23 @@ pub fn layer_row(
                 + sum_tiles(*m, *m, &to, cfg) // O (k=m)
                 + u64::from(*m) * chunks(d_h, lanes) // SS o8
                 + sum_tiles(*m, d_h, &ty, cfg); // Y (k=d_h)
-                                                // GQA: K/V are projected once per KV group (kv_heads of them),
-                                                // so the (heads - kv_heads) group followers skip the K/V
-                                                // matmuls, the K^T re-pack chain, and the K/V quantization.
-                                                // With kv_heads == heads the delta vanishes (the legacy form).
+            // GQA: K/V are projected once per KV group (kv_heads of them),
+            // so the (heads - kv_heads) group followers skip the K/V
+            // matmuls, the K^T re-pack chain, and the K/V quantization.
+            // With kv_heads == heads the delta vanishes (the legacy form).
             let kv_delta_compute = 2 * sum_tiles(*m, *d, &tq, cfg) // K + V (k=d)
                 + 3 * u64::from(*m) * chunks(d_h, lanes) // SS k8, SS v8, Extend
                 + u64::from(*m) * u64::from(d_h) // Transpose
                 + u64::from(d_h) * chunks(*m, lanes); // SS(0) (d_h,m)
-                                                      // K+V unit cost in the nops model: the K/V sub-tile uops plus
-                                                      // the re-pack/quant ops (SS k8, SS v8, Extend, Transpose,
-                                                      // SS ktr, the ktr8/v8 A-stores + W-loads).
+            // K+V unit cost in the nops model: the K/V sub-tile uops plus
+            // the re-pack/quant ops (SS k8, SS v8, Extend, Transpose,
+            // SS ktr, the ktr8/v8 A-stores + W-loads).
             let kvu = 2 * (tq.m_tiles * tq.n_tiles * tq.k_tiles) + 8;
             let mut compute = u64::from(*heads) * per_head
                 - u64::from(heads - kv_heads) * kv_delta_compute
                 + u64::from(*m) * chunks(*d, lanes); // final SS y8
-                                                     // Inline RoPE: one (m, d_h) pipe pass per Q head and per K
-                                                     // group (in place on the A bank: no off-chip traffic).
+            // Inline RoPE: one (m, d_h) pipe pass per Q head and per K
+            // group (in place on the A bank: no off-chip traffic).
             let mut nops_extra = 0u32;
             if rope_dim.is_some() {
                 compute += u64::from(heads + kv_heads) * u64::from(*m) * chunks(d_h, lanes);
@@ -407,13 +407,13 @@ pub fn layer_row(
                 + 4 * u64::from(*d) * u64::from(*d) // wq/wk/wv/wo (d x d each)
                 + 5 * u64::from(*m) * u64::from(*d) // loop streams: v, k x2, q, o per step
                 + u64::from(*m) * u64::from(*d); // final y8 output
-                                                 // nops per head: the three projection matmuls (A/W/compute per
-                                                 // sub-tile) + the six chain pipe uops + the loop prelude (the
-                                                 // three stream A-stores + the state zero A-load) + the rolled
-                                                 // body (5 DMAs + 3 computes + 8 vec = 16 uops per step) + the
-                                                 // LOOP_BEGIN/END frame + the pass-B matmul. Wide Y (d >
-                                                 // pe_cols) strip-stores the running sum: (2*heads-1) C DMA
-                                                 // uops over the (m,n) tiles, as FusedAttention.
+            // nops per head: the three projection matmuls (A/W/compute per
+            // sub-tile) + the six chain pipe uops + the loop prelude (the
+            // three stream A-stores + the state zero A-load) + the rolled
+            // body (5 DMAs + 3 computes + 8 vec = 16 uops per step) + the
+            // LOOP_BEGIN/END frame + the pass-B matmul. Wide Y (d >
+            // pe_cols) strip-stores the running sum: (2*heads-1) C DMA
+            // uops over the (m,n) tiles, as FusedAttention.
             let psub = tp.m_tiles * tp.n_tiles * tp.k_tiles;
             let wsub = tw.m_tiles * tw.n_tiles * tw.k_tiles;
             let y_c_nops = if *d > cfg.pe_cols {
@@ -587,7 +587,7 @@ mod tests {
         .expect("fits");
         assert_eq!(r.compute, 32);
         assert_eq!(r.dma_bytes, 64 + 64 + 256); // 8*8 + 8*8 + 4*64
-                                                // nops = 3·(m·n·k sub-tiles) + C store + program frame = 3 + 1 + 3.
+        // nops = 3·(m·n·k sub-tiles) + C store + program frame = 3 + 1 + 3.
         assert_eq!(r.nops, 7);
         // dma = max(384/16, ceil(384/5)) = max(24, 77) = 77
         assert_eq!(r.dma_cycles, 77);

@@ -13,9 +13,9 @@
 use std::process::Command;
 
 use k4core_arch::harness::test_cfg;
-use k4core_arch::top::{build_npu, TOP};
-use k4core_hdl::sv::emit_sv;
+use k4core_arch::top::{TOP, build_npu};
 use k4core_hdl::Context;
+use k4core_hdl::sv::emit_sv;
 
 /// True when the operator has opted the RTL gates out: `K4CORE_ALLOW_NO_VERILATOR`
 /// is set to a non-empty value that is not `0` (an empty value or `0` does
@@ -32,7 +32,9 @@ fn npu_top_lint_clean() {
         Ok(o) => o,
         Err(e) => {
             if verilator_opted_out() {
-                eprintln!("verilator not found on PATH ({e}); skipping full-NPU lint gate (K4CORE_ALLOW_NO_VERILATOR set)");
+                eprintln!(
+                    "verilator not found on PATH ({e}); skipping full-NPU lint gate (K4CORE_ALLOW_NO_VERILATOR set)"
+                );
                 return;
             }
             panic!(
@@ -44,7 +46,9 @@ fn npu_top_lint_clean() {
     };
     if !out.status.success() {
         if verilator_opted_out() {
-            eprintln!("verilator --version failed; skipping full-NPU lint gate (K4CORE_ALLOW_NO_VERILATOR set)");
+            eprintln!(
+                "verilator --version failed; skipping full-NPU lint gate (K4CORE_ALLOW_NO_VERILATOR set)"
+            );
             return;
         }
         panic!(

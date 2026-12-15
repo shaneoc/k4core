@@ -5,8 +5,8 @@
 use std::path::PathBuf;
 
 use k4core_dse::explore;
-use k4core_ir::model::ModelFile;
 use k4core_ir::TechSpec;
+use k4core_ir::model::ModelFile;
 
 fn repo_file(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
