@@ -1,6 +1,6 @@
-# k4core Architecture
+# SDAC Architecture
 
-k4core is a workload-and-PDK-driven AI-accelerator ASIC generator and
+SDAC (Spatial Dataflow Architecture Compiler) is a workload-and-PDK-driven AI-accelerator ASIC generator and
 cycle-accurate simulator. Inputs:
 
 1. **Model Topology Graph** — `model.toml` (JSON-compatible IR): layers
@@ -19,18 +19,18 @@ microcode schedule, and end-to-end bit-exact + cycle-accurate verification.
 ## 1. Workspace layout
 
 ```
-k4core/
+sdac/
 ├── Cargo.toml                  # virtual workspace (resolver = "2")
 ├── AGENTS.md                   # build/test/clippy/verilator commands
 ├── tech.toml                   # default PDK (sky130-small, 4.0 mm² budget)
 ├── docs/architecture.md        # this file
 ├── crates/
-│   ├── k4core-ir/               # IR types + fixed-point spec + microcode encoding
-│   ├── k4core-hdl/              # hardware DAG + emit_sv + CycleSim
-│   ├── k4core-arch/             # builds the concrete NPU DAG from HwConfig
-│   ├── k4core-compiler/         # lowering, tiler, microcode scheduler, golden model
-│   ├── k4core-dse/              # roofline + area-budget DSE, JSON/MD reports
-│   └── k4core-cli/              # `k4core` binary (dse / gen / sim)
+│   ├── sdac-ir/                # IR types + fixed-point spec + microcode encoding
+│   ├── sdac-hdl/               # hardware DAG + emit_sv + CycleSim
+│   ├── sdac-arch/              # builds the concrete NPU DAG from HwConfig
+│   ├── sdac-compiler/          # lowering, tiler, microcode scheduler, golden model
+│   ├── sdac-dse/               # roofline + area-budget DSE, JSON/MD reports
+│   └── sdac-cli/               # `sdac` binary (dse / gen / sim)
 ├── model_transformer_block.toml     # m=32, d=64  (Int8 + Ternary graphs)
 ├── model_transformer_medium.toml    # m=256, d=512, 4 layers (Int8 + Ternary)
 ├── model_llama_block.toml           # m=32, d=64, GQA + partial RoPE + SwiGLU
@@ -41,27 +41,27 @@ k4core/
 Dependency order (strict):
 
 ```
-k4core-ir  <-  k4core-hdl  <-  k4core-arch  <-  k4core-cli
-   ^                                 ^
-   |                                 |
-   +---- k4core-compiler ----+        +---- k4core-dse ----+
+sdac-ir  <-  sdac-hdl  <-  sdac-arch  <-  sdac-cli
+   ^                           ^
+   |                           |
+   +---- sdac-compiler ----+   +---- sdac-dse ----+
 ```
 
-- `k4core-ir` is dependency-free (serde only). It owns the *shared semantics*:
+- `sdac-ir` is dependency-free (serde only). It owns the *shared semantics*:
   model/tech/config types, the fixed-point spec (`fp`), the microcode word
   encoding (`microcode`), and the seeded RNG (`rng`).
-- `k4core-hdl` is generic (no k4core deps): a small hardware-DAG kernel with two
+- `sdac-hdl` is generic (no sdac deps): a small hardware-DAG kernel with two
   backends — SystemVerilog emission and a cycle-accurate Rust simulator.
-- `k4core-arch` instantiates the NPU microarchitecture into a `k4core-hdl` DAG from
+- `sdac-arch` instantiates the NPU microarchitecture into a `sdac-hdl` DAG from
   an `HwConfig`.
-- `k4core-compiler` lowers `ModelGraph` -> `Program` (typed primitive ops), tiles
+- `sdac-compiler` lowers `ModelGraph` -> `Program` (typed primitive ops), tiles
   it to `HwConfig`, schedules `MicroOp`s, and hosts the golden reference.
-- `k4core-dse` sweeps configurations against the `TechSpec` budget.
-- `k4core-cli` wires it together.
+- `sdac-dse` sweeps configurations against the `TechSpec` budget.
+- `sdac-cli` wires it together.
 
 ---
 
-## 2. `k4core-ir` — shared semantics
+## 2. `sdac-ir` — shared semantics
 
 ### 2.1 Types (serde, TOML + JSON)
 
@@ -454,7 +454,7 @@ L2Norm dividend `2^40` fits with room to spare), the integer square root a
 fixed `VEC_ISQ_STEPS = 32`, and the Softmax-only divider a fixed
 `VEC_SMX_DIV_STEPS = 33` (`q = ⌊(2^32 + se/2)/se⌋ ≤ 2^32`).
 
-The compiler emits uops; `k4core-arch`'s uop sequencer consumes the same words.
+The compiler emits uops; `sdac-arch`'s uop sequencer consumes the same words.
 
 ### 2.4 RNG — `ir::rng`
 
@@ -466,7 +466,7 @@ The golden and the CLI both draw weights/inputs from this — never invent data.
 
 ---
 
-## 3. `k4core-hdl` — hardware DAG kernel
+## 3. `sdac-hdl` — hardware DAG kernel
 
 ### 3.1 IR
 
@@ -551,7 +551,7 @@ One `.sv` file per module, written to an output dir (or string). Conventions:
 - `Reg`: `always_ff @(posedge clk or negedge rst_n) begin if (!rst_n) q <= RST;
   else if (EN) q <= D; end`.
 - `Sram1Rw` / `StreamFifo` emit as *behavioral* parameterized modules
-  (`k4core_sram_1rw`, `k4core_stream_fifo`) with MBIST hooks and reset, as
+  (`sdac_sram_1rw`, `sdac_stream_fifo`) with MBIST hooks and reset, as
   specified in 3.1.
 - `Instance`: plain instantiation with named connections; connection widths are
   checked at build time.
@@ -604,15 +604,15 @@ State is word-chunked (`Vec<u64>`) and updated in place; `step()` performs
 no allocation on the hot path (the harness's per-cycle `output()` calls
 allocate `Word`s, as the public API requires).
 
-**JIT backend (feature `jit`, default-on).** `k4core-hdl` can additionally
+**JIT backend (feature `jit`, default-on).** `sdac-hdl` can additionally
 compile the *same* settle + edge hot paths to native code with Cranelift, for
 a Verilator-comparable runtime. A `CycleSim` runs on a `SimBackend`: `Auto`
 (the default) uses the JIT when the feature is compiled in, the host is
 supported, and the JIT compile succeeds — otherwise it falls back to the
 interpreter silently; `Jit` forces the JIT (a build failure is an error);
-`Interp` forces the interpreter. `K4CORE_SIM_BACKEND=jit|interp|auto`
+`Interp` forces the interpreter. `SDAC_SIM_BACKEND=jit|interp|auto`
 overrides the choice, and `CycleSim::backend` / `backend_name` report which
-backend actually ran (`k4core verify`/`serve` print it). Shapes the JIT does not inline
+backend actually ran (`sdac verify`/`serve` print it). Shapes the JIT does not inline
 — multi-chunk multiplies, wide compares, degenerate slices — route
 per-instruction to the interpreter through an FFI trampoline, so results stay
 bit-identical to the interpreter by construction (the differential test drives
@@ -621,10 +621,10 @@ pointers, so a `CycleSim` with the JIT active is `!Send`/`!Sync`.
 
 ---
 
-## 4. `k4core-arch` — the NPU
+## 4. `sdac-arch` — the NPU
 
 Built by `build_npu(ctx, &HwConfig, uop_count)` into a single `Context` whose
-top module is `npu_top`. All of it is plain `k4core-hdl` DAG.
+top module is `npu_top`. All of it is plain `sdac-hdl` DAG.
 
 ### 4.1 Dataflow (wire-systolic, K-streaming, double-buffered)
 
@@ -1046,7 +1046,7 @@ sram_accesses, macs }` for utilization/TOPS/W reporting.
 
 ---
 
-## 5. `k4core-compiler`
+## 5. `sdac-compiler`
 
 ### 5.1 Lowering — `ModelGraph -> Program`
 
@@ -1473,7 +1473,7 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
   Then `HALT` (sticky).
 
 Output: `Schedule { uops: Vec<MicroOp>, plan: TensorPlan, est_cycles: u64 }`.
-`est_cycles` is a documented *estimate* for reporting (`k4core verify` prints it
+`est_cycles` is a documented *estimate* for reporting (`sdac verify` prints it
 next to the DSE prediction and the measured run; the DSE itself uses its own
 per-layer roofline, doc §6 — it must not depend on this crate): per
 uop, the 2-cycle FETCH+WAIT plus the busy cycles — compute
@@ -1520,7 +1520,7 @@ state) resolves to **zero** — the golden zero-fills such operands
 region. Nested loops are executed recursively (the v1 scheduler rejects
 them, doc §5.2).
 
-### 5.4 Compiled model bundle — `.k4core-bin`
+### 5.4 Compiled model bundle — `.sdac-bin`
 
 `bundle::Bundle` packs a compiled artifact into one self-contained file:
 the resolved `HwConfig`, the `ModelGraph`, the `TensorPlan`, the uop
@@ -1528,7 +1528,7 @@ stream, the input embeddings, and the staged off-chip image. The
 container is hand-rolled little-endian:
 
 ```text
-magic      9 bytes: "K4COREBIN"
+magic      7 bytes: "SDACBIN"
 version    u32 = 1
 count      u32
 sections   count x (kind u32 | byte_len u64 | payload)
@@ -1558,7 +1558,7 @@ compatibility).
 
 ---
 
-## 6. `k4core-dse`
+## 6. `sdac-dse`
 
 Candidate sweep: `pe_rows, pe_cols ∈ {2,4,8,16,32,64}` (rows ≤ cols allowed),
 `{weight,act,acc}_sram_kb ∈ {16,32,64,128,256,512}`, `dma_bus_bits ∈
@@ -1661,26 +1661,26 @@ dma_bytes*offchip_byte_energy_pj`; TOPS/W = TOPS / (energy / (total_cycles/freq)
 
 ---
 
-## 7. `k4core-cli`
+## 7. `sdac-cli`
 
 ```
-k4core design --model <model.toml|model.gguf> --tech <tech.toml> --out <hw_config.toml>
-              [--model-name NAME] [--seq-len N]
-              [--pe-rows N] [--pe-cols N] [--weight-sram-kb N] [--act-sram-kb N]
-              [--acc-sram-kb N] [--dma-bus-bits N] [--spare-sram-rows N]
+sdac design --model <model.toml|model.gguf> --tech <tech.toml> --out <hw_config.toml>
+            [--model-name NAME] [--seq-len N]
+            [--pe-rows N] [--pe-cols N] [--weight-sram-kb N] [--act-sram-kb N]
+            [--acc-sram-kb N] [--dma-bus-bits N] [--spare-sram-rows N]
     # DSE (optionally pinned, doc §6) -> hw_config.toml + <out>.report.{json,md}
     # (.gguf: the graph is extracted from the metadata at --seq-len token rows)
-k4core generate --config <hw_config.toml> --out-dir <build_rtl/> [--uops N]
+sdac generate --config <hw_config.toml> --out-dir <build_rtl/> [--uops N]
     # DSE-free: builds the NPU DAG, emits *.sv + arch_summary.md
     # (+ verilator --lint-only -Wall --sv when Verilator is on PATH)
-k4core compile --model <model.toml|model.gguf> --config <hw_config.toml>
-               --out <model.k4core-bin> [--model-name NAME] [--seq-len N]
+sdac compile --model <model.toml|model.gguf> --config <hw_config.toml>
+             --out <model.sdac-bin> [--model-name NAME] [--seq-len N]
     # graph + config -> Bundle (plan + uops + staged image, doc §5.4)
     # (.gguf: the requantized tensor weights are staged into the image)
-k4core serve --bundle <model.k4core-bin> [--backend auto|jit|interp] [--cap N]
+sdac serve --bundle <model.sdac-bin> [--backend auto|jit|interp] [--cap N]
     # line-oriented JSON requests on stdin -> {"output": [...], "cycles": N}
     # on stdout; each request is one cold boot (MBIST + harvest + run)
-k4core verify --bundle <model.k4core-bin> [--backend ...] [--cap N]   (hidden)
+sdac verify --bundle <model.sdac-bin> [--backend ...] [--cap N]   (hidden)
     # run the bundle on the NPU harness, bit-exact vs the golden model
 ```
 
@@ -1689,13 +1689,13 @@ the optional `HwConstraints` pins -> write the config + reports.
 `compile` flow: load model+config -> `Bundle::compile` (lower -> plan ->
 schedule -> stage the off-chip image; `.gguf`: `Bundle::compile_gguf`
 additionally stages the requantized tensor weights) -> one
-`.k4core-bin` artifact.
+`.sdac-bin` artifact.
 `verify` flow: load bundle -> `golden::run` (the image-backed golden over
 the bundle's staged image, doc §5.3) -> `Harness::run_to_halt` ->
 compare the output tensor bit-for-bit -> report (cycles, DSE prediction,
 utilization, DMA/SRAM/MAC counters). Mismatch = hard error with the first
 diverging offset. `serve`/`verify` pick their cycle-sim backend from
-`--backend`, falling back to `K4CORE_SIM_BACKEND` (`auto` default).
+`--backend`, falling back to `SDAC_SIM_BACKEND` (`auto` default).
 
 GGUF weight staging: a bundle's `weights` section is the authoritative
 weight source for a run, and for a `.gguf` model `compile` stages the
@@ -1725,7 +1725,7 @@ weights it carries.
 ## 8. RTL conventions
 
 - One module per `.sv` file, named as in the DAG (`npu_top`, `pe_int8`,
-  `k4core_sram_1rw`, ...). Snake_case; registers end in `_q`, next-value
+  `sdac_sram_1rw`, ...). Snake_case; registers end in `_q`, next-value
   combinational in `_nxt`.
 - Single clock `clk`; async active-low reset `rst_n` on all flops (the
   builder's `Reg` convention).
@@ -1743,29 +1743,29 @@ weights it carries.
 - Staggered wake-up: per-row enable = `st_stream & (c >= i)` (the stream counter
   `c` reaches row `i` once its first A token has entered), emitted with a
   comment.
-- Every file header: `// AUTO-GENERATED by k4core <ver> — do not edit.`
+- Every file header: `// AUTO-GENERATED by sdac <ver> — do not edit.`
 
 ## 9. Test strategy
 
-1. **`k4core-ir`**: serde round-trips (TOML + JSON), `fp` LUT/isqrt/recip
+1. **`sdac-ir`**: serde round-trips (TOML + JSON), `fp` LUT/isqrt/recip
    properties (isqrt² ≤ n < (isqrt+1)²), microcode word round-trip, RNG
    determinism.
-2. **`k4core-hdl`**: `CycleSim` vs hand-computed golden on a small DAG;
+2. **`sdac-hdl`**: `CycleSim` vs hand-computed golden on a small DAG;
    `StreamFifo` backpressure (throttled `out_ready`, random `in_valid` — no
    loss/duplication); `Reg` reset behavior; SV structural assertions
    (module/always_ff/assign presence, balanced begin/end, FIFO/SRAM/MBIST
    constructs). **Verilator integration** (the harness is strict: fails if
-   absent from PATH unless `K4CORE_ALLOW_NO_VERILATOR` is set to a
-   non-empty value other than `0`, which skips with a notice; the `k4core
+   absent from PATH unless `SDAC_ALLOW_NO_VERILATOR` is set to a
+   non-empty value other than `0`, which skips with a notice; the `sdac
    gen` binary itself stays lenient):
    - `--lint-only -Wall --sv` over emitted files;
    - `--cc --exe --build` co-sim of a `StreamFifo` backpressure top, a
      signed 16x16->32 MAC/accumulator top, and a bitwise top
      (And/Or/Xor/Not/Shr with shift-clamp): identical output traces to
      `CycleSim` for a shared per-cycle stimulus.
-3. **`k4core-arch`**: build for a small `HwConfig`, tick smoke, harness
+3. **`sdac-arch`**: build for a small `HwConfig`, tick smoke, harness
    DMA round-trip (load/store a pattern through ext memory).
-4. **`k4core-compiler`**: tiler bounds (tiles fit SRAMs), schedule legality
+4. **`sdac-compiler`**: tiler bounds (tiles fit SRAMs), schedule legality
    (uop word round-trip, per-uop bank/geometry legality via the static
    verifier), golden self-consistency (matmul vs
    naive nested loops). Full-NPU e2e (`tests/e2e.rs`, doc §9.3): the
@@ -1776,7 +1776,7 @@ weights it carries.
    residual, RmsNorm + SwiGLU + projection + residual), native packed
    Int4/Ternary MatMuls (incl. ragged rows), and a mixed-precision
    Int8+Int4+Ternary graph on an Int8 array.
-5. **Full-`npu_top` co-simulation** (`k4core-compiler/tests/cosim_npu.rs`):
+5. **Full-`npu_top` co-simulation** (`sdac-compiler/tests/cosim_npu.rs`):
    the emitted RTL is compiled to C++ (`verilator --cc --exe --build -O2`,
    with `OPT_FAST=-O1` via `MAKEFLAGS` — verilated.mk's default `-Os` makes
    the huge generated C++ slow to compile, and `-O1` trades a slightly
@@ -1794,13 +1794,13 @@ weights it carries.
    and the beat-padded tails of narrow stored rows are masked out (they hold
    on-chip residue, not architectural state). The harness is strict: a
    missing Verilator / C++ compiler / `make` fails with install/opt-out
-   instructions unless `K4CORE_ALLOW_NO_VERILATOR` is set to a non-empty
-   value other than `0` (skip with a notice); the `k4core generate` binary stays
+   instructions unless `SDAC_ALLOW_NO_VERILATOR` is set to a non-empty
+   value other than `0` (skip with a notice); the `sdac generate` binary stays
    lenient.
-6. **`k4core-dse`**: hand-computed roofline for a tiny model/tech (assert exact
+6. **`sdac-dse`**: hand-computed roofline for a tiny model/tech (assert exact
    cycle count of the selected candidate); area enforcement (impossible budget
    -> `Err`; tight budget -> selected area ≤ budget); determinism.
-7. **`k4core-cli` e2e**: Int8 and Ternary transformer-block matmul + fused
+7. **`sdac-cli` e2e**: Int8 and Ternary transformer-block matmul + fused
    vector post verified bit-exact vs golden; **defective-column harvest**
    (inject a faulted PE column -> SELF_TEST flags it -> HARVEST remaps ->
    matmul still bit-exact); verilator lint over the full emitted NPU RTL.

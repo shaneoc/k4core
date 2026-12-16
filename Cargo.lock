@@ -362,77 +362,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "k4core-arch"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "k4core-hdl",
- "k4core-ir",
-]
-
-[[package]]
-name = "k4core-cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "k4core-arch",
- "k4core-compiler",
- "k4core-dse",
- "k4core-hdl",
- "k4core-ir",
- "serde",
- "serde_json",
- "toml",
-]
-
-[[package]]
-name = "k4core-compiler"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "k4core-arch",
- "k4core-hdl",
- "k4core-ir",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "k4core-dse"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "k4core-ir",
- "serde",
- "serde_json",
- "toml",
-]
-
-[[package]]
-name = "k4core-hdl"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "cranelift-codegen",
- "cranelift-frontend",
- "cranelift-jit",
- "cranelift-module",
- "cranelift-native",
- "k4core-ir",
-]
-
-[[package]]
-name = "k4core-ir"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "serde",
- "serde_json",
- "toml",
-]
-
-[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -531,6 +460,77 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
+
+[[package]]
+name = "sdac-arch"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "sdac-hdl",
+ "sdac-ir",
+]
+
+[[package]]
+name = "sdac-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "sdac-arch",
+ "sdac-compiler",
+ "sdac-dse",
+ "sdac-hdl",
+ "sdac-ir",
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
+name = "sdac-compiler"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "sdac-arch",
+ "sdac-hdl",
+ "sdac-ir",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "sdac-dse"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "sdac-ir",
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
+name = "sdac-hdl"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cranelift-codegen",
+ "cranelift-frontend",
+ "cranelift-jit",
+ "cranelift-module",
+ "cranelift-native",
+ "sdac-ir",
+]
+
+[[package]]
+name = "sdac-ir"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "toml",
+]
 
 [[package]]
 name = "serde"

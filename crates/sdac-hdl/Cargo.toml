@@ -1,0 +1,34 @@
+[package]
+name = "sdac-hdl"
+description = "Hardware DAG builder with SystemVerilog emission and a cycle-accurate Rust simulator"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+cranelift-codegen = { workspace = true, optional = true }
+cranelift-frontend = { workspace = true, optional = true }
+cranelift-jit = { workspace = true, optional = true }
+cranelift-module = { workspace = true, optional = true }
+cranelift-native = { workspace = true, optional = true }
+
+[features]
+default = ["jit"]
+# Optional Cranelift JIT backend for the CycleSim hot path (`sim::jit`).
+# Without it, `CycleSim` still works — the compiled-plan interpreter is
+# always available as the fallback.
+jit = [
+    "dep:cranelift-codegen",
+    "dep:cranelift-frontend",
+    "dep:cranelift-jit",
+    "dep:cranelift-module",
+    "dep:cranelift-native",
+]
+
+[dev-dependencies]
+sdac-ir = { path = "../sdac-ir" }
+
+[lints]
+workspace = true

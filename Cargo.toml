@@ -1,12 +1,12 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/k4core-ir",
-    "crates/k4core-hdl",
-    "crates/k4core-arch",
-    "crates/k4core-compiler",
-    "crates/k4core-dse",
-    "crates/k4core-cli",
+    "crates/sdac-ir",
+    "crates/sdac-hdl",
+    "crates/sdac-arch",
+    "crates/sdac-compiler",
+    "crates/sdac-dse",
+    "crates/sdac-cli",
 ]
 
 [workspace.package]
@@ -14,7 +14,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/shaneoc/k4core"
+repository = "https://github.com/shaneoc/sdac"
 
 [workspace.dependencies]
 anyhow = "1"

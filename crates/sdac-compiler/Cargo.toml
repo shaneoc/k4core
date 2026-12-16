@@ -1,0 +1,20 @@
+[package]
+name = "sdac-compiler"
+description = "sdac compiler: program lowering, off-chip plan, golden model, and uop scheduler"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+sdac-ir = { path = "../sdac-ir" }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+sdac-arch = { path = "../sdac-arch" }
+sdac-hdl = { path = "../sdac-hdl" }
+
+[lints]
+workspace = true

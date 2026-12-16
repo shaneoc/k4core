@@ -1,0 +1,15 @@
+[package]
+name = "sdac-arch"
+description = "NPU microarchitecture: emits the full hardware DAG (PE array, banks, DMA, vector pipe, uop sequencer, self-test/harvest) into a single sdac-hdl Context"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+sdac-ir = { path = "../sdac-ir" }
+sdac-hdl = { path = "../sdac-hdl" }
+anyhow.workspace = true
+
+[lints]
+workspace = true

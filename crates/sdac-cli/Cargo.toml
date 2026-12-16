@@ -1,0 +1,31 @@
+[package]
+name = "sdac-cli"
+description = "sdac command-line interface: design / generate / compile / serve"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "sdac"
+path = "src/main.rs"
+
+[[bench]]
+name = "sim"
+harness = false
+path = "benches/sim.rs"
+
+[dependencies]
+sdac-ir = { path = "../sdac-ir" }
+sdac-hdl = { path = "../sdac-hdl" }
+sdac-arch = { path = "../sdac-arch" }
+sdac-compiler = { path = "../sdac-compiler" }
+sdac-dse = { path = "../sdac-dse" }
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+
+[lints]
+workspace = true
