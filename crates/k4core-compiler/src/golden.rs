@@ -52,12 +52,7 @@ pub fn run_all(program: &Program) -> Result<Vec<Option<Vec<i32>>>> {
 
     // Model input: seeded Int8 draws, row-major.
     let in_t = program.tensor(program.input)?;
-    let mut rng = XorShift64::new(program.seed);
-    let mut vals = Vec::with_capacity((in_t.rows * in_t.cols) as usize);
-    for _ in 0..in_t.rows * in_t.cols {
-        vals.push(rng.int8());
-    }
-    data[in_t.id as usize] = Some(vals);
+    data[in_t.id as usize] = Some(input_values(program)?);
 
     for (i, op) in program.ops.iter().enumerate() {
         match op {
@@ -439,6 +434,18 @@ pub fn weight_draw(program: &Program, i: usize, k: u32, n: u32, weight: Precisio
     vals
 }
 
+/// The model input values: seeded Int8 draws, row-major — the exact
+/// values [`fill_ext`] stages into the input region and [`run`] consumes.
+pub fn input_values(program: &Program) -> Result<Vec<i32>> {
+    let in_t = program.tensor(program.input)?;
+    let mut rng = XorShift64::new(program.seed);
+    let mut vals = Vec::with_capacity((in_t.rows * in_t.cols) as usize);
+    for _ in 0..in_t.rows * in_t.cols {
+        vals.push(rng.int8());
+    }
+    Ok(vals)
+}
+
 /// Stage the off-chip memory for a simulated run: the input region and the
 /// weight regions (per-matmul draws, the same values the golden consumes).
 /// A/CSlot regions are left zero — the hardware stores them before reading.
@@ -447,13 +454,14 @@ pub fn fill_ext(ext: &mut [u8], program: &Program, plan: &TensorPlan) -> Result<
     let in_region = plan
         .region(program.input)
         .ok_or_else(|| anyhow::anyhow!("plan has no input region"))?;
-    let mut rng = XorShift64::new(program.seed);
+    let vals = input_values(program)?;
+    let mut idx = 0usize;
     for r in 0..in_t.rows {
         for c in 0..in_t.cols {
-            let v = rng.int8() as u8;
             let off =
                 in_region.ext_addr as usize + r as usize * in_region.stride as usize + c as usize;
-            ext[off] = v;
+            ext[off] = vals[idx] as u8;
+            idx += 1;
         }
     }
 

@@ -1514,6 +1514,34 @@ state) resolves to **zero** — the golden zero-fills such operands
 region. Nested loops are executed recursively (the v1 scheduler rejects
 them, doc §5.2).
 
+### 5.4 Compiled model bundle — `.k4core-bin`
+
+`bundle::Bundle` packs a compiled artifact into one self-contained file:
+the resolved `HwConfig`, the `ModelGraph`, the `TensorPlan`, the uop
+stream, the input embeddings, and the staged off-chip image. The
+container is hand-rolled little-endian:
+
+```text
+magic      9 bytes: "K4COREBIN"
+version    u32 = 1
+count      u32
+sections   count x (kind u32 | byte_len u64 | payload)
+  1 hw_config    JSON      4 uops         u32 count + LE u32 words
+  2 model_graph  JSON      5 embeddings   rows*cols i8 bytes
+  3 tensor_plan  JSON      6 weights      the staged ext image
+```
+
+The `weights` payload is exactly what `golden::fill_ext` stages for a
+`.toml` model (input draws + `weight_draw` blocks, packed per layer); a
+GGUF-extracted bundle stages its requantized weights into the same image
+instead — the image is the authoritative weight source for a run. The
+`Program` is **not** stored (it is a pure function of the graph): the
+loader recomputes it via `lower` and verifies the stored plan against
+`build_plan(program, cfg)`, re-decodes and verifies the uop stream
+(`Schedule::verify`), and bounds-checks every section against the
+recomputed shapes. Unknown section kinds are skipped (forward
+compatibility).
+
 ---
 
 ## 6. `k4core-dse`

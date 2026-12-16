@@ -33,7 +33,7 @@ use k4core_ir::{HwConfig, packed_row_bytes};
 use crate::program::Program;
 
 /// One off-chip region (4-byte-aligned `ext_addr`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum RegionLayout {
     /// Row-major; `stride` is the per-row byte pitch (packed for the
     /// weight tensors).
@@ -55,7 +55,7 @@ pub enum RegionLayout {
 }
 
 /// One off-chip region (4-byte-aligned `ext_addr`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Region {
     pub tensor: u32,
     pub ext_addr: u32,
@@ -132,7 +132,7 @@ impl Region {
 }
 
 /// The full plan: regions + the total off-chip footprint.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TensorPlan {
     pub regions: Vec<Region>,
     pub total_bytes: u32,

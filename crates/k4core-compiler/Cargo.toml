@@ -9,6 +9,8 @@ license.workspace = true
 [dependencies]
 k4core-ir = { path = "../k4core-ir" }
 anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 k4core-arch = { path = "../k4core-arch" }

@@ -7,22 +7,28 @@
 //! - [`scheduler`] places the program on the banks and emits the
 //!   boot-loadable uop list (a [`Schedule`]);
 //! - [`golden`] interprets the program bit-exactly and stages the off-chip
-//!   memory, so a harness run can be checked end-to-end.
+//!   memory, so a harness run can be checked end-to-end;
+//! - [`bundle`] packs the compiled artifact (config + graph + plan + uops
+//!   + staged off-chip image) into a single `.k4core-bin` file.
 //!
-//! All four walk the same [`Program`], so they cannot disagree about the
-//! dataflow.
+//! All of them walk the same [`Program`], so they cannot disagree about
+//! the dataflow.
 
 use anyhow::Result;
 use k4core_ir::HwConfig;
 use k4core_ir::ModelGraph;
 
+pub mod bundle;
 pub mod golden;
 pub mod lowering;
 pub mod plan;
 pub mod program;
 pub mod scheduler;
 
-pub use golden::{fill_ext, run as golden_run, run_all as golden_run_all, weight_draw};
+pub use bundle::{BUNDLE_MAGIC, BUNDLE_VERSION, Bundle, ext_len};
+pub use golden::{
+    fill_ext, input_values, run as golden_run, run_all as golden_run_all, weight_draw,
+};
 pub use lowering::lower;
 pub use plan::{Region, RegionLayout, TensorPlan, build_plan};
 pub use program::{Domain, MatMul, NO_TENSOR, PrimOp, Program, Tensor, VecOp};
