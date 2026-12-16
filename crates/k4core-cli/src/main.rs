@@ -145,7 +145,8 @@ fn report_path(out: &Path, ext: &str) -> PathBuf {
 fn cmd_dse(model: &Path, tech: &Path, out: &Path, name: Option<&str>) -> Result<()> {
     let graph = load_model_graph(model, name)?;
     let t: TechSpec = load_tech(tech)?;
-    let report = explore(&graph, &t).with_context(|| format!("DSE for model `{}`", graph.name))?;
+    let report =
+        explore(&graph, &t, None).with_context(|| format!("DSE for model `{}`", graph.name))?;
 
     if let Some(parent) = out.parent() {
         std::fs::create_dir_all(parent).ok();
@@ -306,8 +307,8 @@ fn cmd_sim(
             (cfg, None)
         }
         None => {
-            let report =
-                explore(&graph, &t).with_context(|| format!("DSE for model `{}`", graph.name))?;
+            let report = explore(&graph, &t, None)
+                .with_context(|| format!("DSE for model `{}`", graph.name))?;
             (
                 report.selected.config.clone(),
                 Some(report.selected.total_cycles),

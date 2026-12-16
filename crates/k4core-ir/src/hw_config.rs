@@ -92,6 +92,18 @@ impl HwConfig {
         Ok(())
     }
 
+    /// Whether this config satisfies every pinned field of `c`
+    /// (`None` fields are free).
+    pub fn satisfies(&self, c: &HwConstraints) -> bool {
+        c.pe_rows.is_none_or(|v| self.pe_rows == v)
+            && c.pe_cols.is_none_or(|v| self.pe_cols == v)
+            && c.weight_sram_kb.is_none_or(|v| self.weight_sram_kb == v)
+            && c.act_sram_kb.is_none_or(|v| self.act_sram_kb == v)
+            && c.acc_sram_kb.is_none_or(|v| self.acc_sram_kb == v)
+            && c.dma_bus_bits.is_none_or(|v| self.dma_bus_bits == v)
+            && c.spare_sram_rows.is_none_or(|v| self.spare_sram_rows == v)
+    }
+
     // ---- derived hardware geometry (single source of truth) ----
     //
     // SRAM banks are slice-organized: W-bank has `pe_cols + spare_pe_cols`
@@ -140,6 +152,100 @@ impl HwConfig {
         let cfg: HwConfig = toml::from_str(text)?;
         cfg.validate()?;
         Ok(cfg)
+    }
+}
+
+/// Partial hardware constraints for the DSE: each `Some` field pins one
+/// candidate parameter (the sweep only keeps candidates that match every
+/// pin); `None` leaves the field free. `spare_sram_rows` overrides the
+/// derived default (`max(1, total_rows/8)`) instead of filtering.
+///
+/// Pins do not have to sit on the candidate grid: a pinned grid field
+/// collapses that dimension to the single pinned value (tile fit and the
+/// area budget still decide feasibility), and the infeasible error names
+/// the pinned fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HwConstraints {
+    /// Pinned systolic array rows.
+    pub pe_rows: Option<u32>,
+    /// Pinned systolic array columns.
+    pub pe_cols: Option<u32>,
+    /// Pinned weight scratchpad (KiB).
+    pub weight_sram_kb: Option<u32>,
+    /// Pinned activation scratchpad (KiB).
+    pub act_sram_kb: Option<u32>,
+    /// Pinned accumulator scratchpad (KiB).
+    pub acc_sram_kb: Option<u32>,
+    /// Pinned off-chip DMA bus width (bits).
+    pub dma_bus_bits: Option<u32>,
+    /// Pinned yield-hardening SRAM spare rows (overrides the derived
+    /// default on every candidate).
+    pub spare_sram_rows: Option<u32>,
+}
+
+impl HwConstraints {
+    /// Whether any field is pinned.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The pinned fields as `(name, value)` pairs (declaration order),
+    /// for error messages.
+    pub fn pinned(&self) -> Vec<(&'static str, u32)> {
+        let mut v = Vec::new();
+        if let Some(x) = self.pe_rows {
+            v.push(("pe_rows", x));
+        }
+        if let Some(x) = self.pe_cols {
+            v.push(("pe_cols", x));
+        }
+        if let Some(x) = self.weight_sram_kb {
+            v.push(("weight_sram_kb", x));
+        }
+        if let Some(x) = self.act_sram_kb {
+            v.push(("act_sram_kb", x));
+        }
+        if let Some(x) = self.acc_sram_kb {
+            v.push(("acc_sram_kb", x));
+        }
+        if let Some(x) = self.dma_bus_bits {
+            v.push(("dma_bus_bits", x));
+        }
+        if let Some(x) = self.spare_sram_rows {
+            v.push(("spare_sram_rows", x));
+        }
+        v
+    }
+
+    /// A human-readable list of the pinned fields (`pe_rows = 8, ...`).
+    pub fn describe(&self) -> String {
+        self.pinned()
+            .iter()
+            .map(|(k, v)| format!("{k} = {v}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.pe_rows.is_some_and(|x| x == 0) || self.pe_cols.is_some_and(|x| x == 0) {
+            bail!("pe_rows/pe_cols must be > 0 when pinned");
+        }
+        for (name, v) in [
+            ("weight_sram_kb", self.weight_sram_kb),
+            ("act_sram_kb", self.act_sram_kb),
+            ("acc_sram_kb", self.acc_sram_kb),
+        ] {
+            if v.is_some_and(|x| x == 0) {
+                bail!("{name} must be > 0 when pinned");
+            }
+        }
+        if let Some(bus) = self.dma_bus_bits {
+            match bus {
+                32 | 64 | 128 | 256 | 512 => {}
+                other => bail!("dma_bus_bits must be one of 32, 64, 128, 256, 512; got {other}"),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -202,5 +308,66 @@ mod tests {
         let mut c = cfg();
         c.weight_sram_kb = 0;
         assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn constraints_match_and_describe() {
+        let c = cfg();
+        let empty = HwConstraints::default();
+        assert!(empty.is_empty());
+        assert!(c.satisfies(&empty));
+        assert_eq!(empty.describe(), "");
+
+        // Every pin matches -> satisfies; a mismatch does not.
+        let ok = HwConstraints {
+            pe_rows: Some(8),
+            pe_cols: Some(8),
+            weight_sram_kb: Some(32),
+            act_sram_kb: Some(32),
+            acc_sram_kb: Some(16),
+            dma_bus_bits: Some(128),
+            spare_sram_rows: Some(1),
+        };
+        assert!(!ok.is_empty());
+        assert!(c.satisfies(&ok));
+        let bad = HwConstraints {
+            pe_rows: Some(16),
+            ..Default::default()
+        };
+        assert!(!c.satisfies(&bad));
+        assert_eq!(bad.describe(), "pe_rows = 16");
+        assert_eq!(
+            ok.describe(),
+            "pe_rows = 8, pe_cols = 8, weight_sram_kb = 32, act_sram_kb = 32, \
+             acc_sram_kb = 16, dma_bus_bits = 128, spare_sram_rows = 1"
+        );
+
+        // Validation mirrors HwConfig's rules for the pinned fields.
+        assert!(HwConstraints::default().validate().is_ok());
+        assert!(ok.validate().is_ok());
+        assert!(
+            HwConstraints {
+                pe_rows: Some(0),
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            HwConstraints {
+                act_sram_kb: Some(0),
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            HwConstraints {
+                dma_bus_bits: Some(96),
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
     }
 }

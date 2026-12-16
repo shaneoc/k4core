@@ -14,7 +14,7 @@ pub mod models;
 
 use anyhow::{Result, bail};
 use k4core_ir::model::ModelGraph;
-use k4core_ir::{HwConfig, Precision, TechSpec};
+use k4core_ir::{HwConfig, HwConstraints, Precision, TechSpec};
 
 pub use models::{AreaBreakdown, LayerRow, area, layer_row, model_precision};
 
@@ -27,17 +27,39 @@ pub const BUS_BITS: [u32; 5] = [32, 64, 128, 256, 512];
 /// (`vector_lanes = pe_cols`, `fifo_depth = next_pow2(max(4, pe_rows))`,
 /// `spare_pe_cols = max(1, pe_cols/8)`, `spare_sram_rows = max(1,
 /// total_rows/8)`).
-pub fn candidate_configs(model: &ModelGraph, tech: &TechSpec) -> Vec<HwConfig> {
+///
+/// `constraints` pins candidate parameters: each pinned grid field
+/// collapses that dimension to the single pinned value (the pin need not
+/// sit on the grid — feasibility is decided by tile fit and the area
+/// budget), and a pinned `spare_sram_rows` overrides the derived default
+/// on every candidate.
+pub fn candidate_configs(
+    model: &ModelGraph,
+    tech: &TechSpec,
+    constraints: Option<&HwConstraints>,
+) -> Vec<HwConfig> {
     let precision = model_precision(model);
+    let dim = |full: &[u32], pin: Option<u32>| -> Vec<u32> {
+        match pin {
+            Some(v) => vec![v],
+            None => full.to_vec(),
+        }
+    };
+    let prs = dim(&PE_DIMS, constraints.and_then(|c| c.pe_rows));
+    let pcs = dim(&PE_DIMS, constraints.and_then(|c| c.pe_cols));
+    let wks = dim(&SRAM_KB, constraints.and_then(|c| c.weight_sram_kb));
+    let aks = dim(&SRAM_KB, constraints.and_then(|c| c.act_sram_kb));
+    let cks = dim(&SRAM_KB, constraints.and_then(|c| c.acc_sram_kb));
+    let buses = dim(&BUS_BITS, constraints.and_then(|c| c.dma_bus_bits));
     let mut out =
-        Vec::with_capacity(PE_DIMS.len() * PE_DIMS.len() * SRAM_KB.len().pow(3) * BUS_BITS.len());
-    for &pr in &PE_DIMS {
-        for &pc in &PE_DIMS {
-            for &wk in &SRAM_KB {
-                for &ak in &SRAM_KB {
-                    for &ck in &SRAM_KB {
-                        for &bus in &BUS_BITS {
-                            out.push(candidate_config(
+        Vec::with_capacity(prs.len() * pcs.len() * wks.len() * aks.len() * cks.len() * buses.len());
+    for &pr in &prs {
+        for &pc in &pcs {
+            for &wk in &wks {
+                for &ak in &aks {
+                    for &ck in &cks {
+                        for &bus in &buses {
+                            let mut cfg = candidate_config(
                                 model,
                                 tech,
                                 GridPoint {
@@ -49,7 +71,14 @@ pub fn candidate_configs(model: &ModelGraph, tech: &TechSpec) -> Vec<HwConfig> {
                                     bus,
                                 },
                                 precision,
-                            ));
+                            );
+                            // A pinned spare count overrides the derived
+                            // default (the pin is a requirement, not a
+                            // grid dimension).
+                            if let Some(rows) = constraints.and_then(|c| c.spare_sram_rows) {
+                                cfg.spare_sram_rows = rows;
+                            }
+                            out.push(cfg);
                         }
                     }
                 }
@@ -219,8 +248,19 @@ pub fn energy_pj(cand: &Candidate, macs: u64, tech: &TechSpec) -> f64 {
 }
 
 /// Sweep the grid and select the minimum-cycle feasible candidate.
-pub fn explore(model: &ModelGraph, tech: &TechSpec) -> Result<Report> {
+///
+/// `constraints` pins candidate parameters (see [`HwConstraints`]): the
+/// sweep only keeps candidates matching every pin, and the infeasible
+/// error names the pinned fields. `None` sweeps the full grid.
+pub fn explore(
+    model: &ModelGraph,
+    tech: &TechSpec,
+    constraints: Option<&HwConstraints>,
+) -> Result<Report> {
     model.validate()?;
+    if let Some(c) = constraints {
+        c.validate()?;
+    }
     let macs = model.mac_count();
     let precision = model_precision(model);
 
@@ -228,7 +268,7 @@ pub fn explore(model: &ModelGraph, tech: &TechSpec) -> Result<Report> {
     let mut rejected_area = 0u32;
     let mut sample: Option<String> = None;
     let mut feasible: Vec<Candidate> = Vec::new();
-    let total = candidate_configs(model, tech);
+    let total = candidate_configs(model, tech, constraints);
     for cfg in &total {
         match evaluate(cfg, model, tech) {
             Ok(cand) => feasible.push(cand),
@@ -250,8 +290,12 @@ pub fn explore(model: &ModelGraph, tech: &TechSpec) -> Result<Report> {
         }
     }
     if feasible.is_empty() {
+        let pins = match constraints {
+            Some(c) if !c.is_empty() => format!("; pinned: {}", c.describe()),
+            _ => String::new(),
+        };
         bail!(
-            "model `{}`: no feasible candidate of {} ({} fail tile fit, {} over area; e.g. {})",
+            "model `{}`: no feasible candidate of {} ({} fail tile fit, {} over area; e.g. {}){pins}",
             model.name,
             total.len(),
             rejected_fit,
@@ -448,7 +492,7 @@ mod tests {
             seed: 1,
             layers: vec![k4core_ir::model::LayerSpec::RmsNorm { m: 8, n: 8 }],
         };
-        let v = candidate_configs(&m, &tech(4.0));
+        let v = candidate_configs(&m, &tech(4.0), None);
         // 6x6 pe pairs x 6^3 sram x 5 bus
         assert_eq!(v.len(), 36 * 216 * 5);
         // Derived fields.
@@ -481,7 +525,7 @@ mod tests {
                 act: Precision::Int8,
             }],
         };
-        let r = explore(&m, &tech(16.0)).expect("feasible");
+        let r = explore(&m, &tech(16.0), None).expect("feasible");
         // 3D tiling: any matmul fits any grid point (all dimensions
         // tile), so every candidate is feasible.
         assert_eq!(r.candidates_feasible, r.candidates_total);
@@ -504,7 +548,7 @@ mod tests {
         assert!(cfg.dse.total_cycles == r.selected.total_cycles);
         assert!(r.tops > 0.0 && r.tops_per_w > 0.0);
         // Determinism.
-        let r2 = explore(&m, &tech(16.0)).expect("again");
+        let r2 = explore(&m, &tech(16.0), None).expect("again");
         assert_eq!(r.selected.total_cycles, r2.selected.total_cycles);
         assert_eq!(r.to_json().expect("json"), r2.to_json().expect("json"));
     }
@@ -528,7 +572,7 @@ mod tests {
                 rope_dim: None,
             }],
         };
-        let err = explore(&m, &tech(16.0)).expect_err("infeasible");
+        let err = explore(&m, &tech(16.0), None).expect_err("infeasible");
         let msg = err.to_string();
         assert!(msg.contains("no feasible candidate"), "{msg}");
         assert!(msg.contains("tile fit"), "{msg}");
@@ -554,7 +598,7 @@ mod tests {
         // 3D tiling makes the model fit every grid point (2x2 included),
         // so the area path needs a budget below the smallest candidate:
         // the 2x2 / 16 KiB x3 die is ~0.23 mm² (SRAM-dominated).
-        let err = explore(&m, &tech(0.1)).expect_err("infeasible");
+        let err = explore(&m, &tech(0.1), None).expect_err("infeasible");
         let msg = err.to_string();
         assert!(msg.contains("no feasible candidate"), "{msg}");
         assert!(msg.contains("over area"), "{msg}");
@@ -576,7 +620,7 @@ mod tests {
                 },
             ],
         };
-        let r = explore(&m, &tech(16.0)).expect("feasible");
+        let r = explore(&m, &tech(16.0), None).expect("feasible");
         let md = r.to_markdown();
         for section in [
             "Selected configuration",
@@ -588,5 +632,138 @@ mod tests {
         }
         let js = r.to_json().expect("json");
         assert!(js.contains("\"candidates_total\""));
+    }
+
+    // ---- constraints (doc §6) -------------------------------------------
+
+    fn tiny_model() -> k4core_ir::model::ModelGraph {
+        k4core_ir::model::ModelGraph {
+            name: "g".into(),
+            seed: 1,
+            layers: vec![k4core_ir::model::LayerSpec::MatMul {
+                m: 8,
+                n: 8,
+                k: 8,
+                weight: Precision::Int8,
+                act: Precision::Int8,
+            }],
+        }
+    }
+
+    #[test]
+    fn pinned_fields_filter_the_grid() {
+        let m = tiny_model();
+        // 3D tiling: every grid point of this model is feasible, so the
+        // candidate counts pin the filter exactly.
+        let c = HwConstraints {
+            pe_rows: Some(8),
+            pe_cols: Some(8),
+            ..Default::default()
+        };
+        let v = candidate_configs(&m, &tech(4.0), Some(&c));
+        // pe shape pinned -> 1 x 1 x 6^3 sram x 5 bus = 1080.
+        assert_eq!(v.len(), 1080);
+        assert!(v.iter().all(|cfg| cfg.pe_rows == 8 && cfg.pe_cols == 8));
+
+        // Pinning every grid dimension leaves exactly one candidate.
+        let full = HwConstraints {
+            pe_rows: Some(16),
+            pe_cols: Some(32),
+            weight_sram_kb: Some(64),
+            act_sram_kb: Some(128),
+            acc_sram_kb: Some(256),
+            dma_bus_bits: Some(512),
+            ..Default::default()
+        };
+        let v = candidate_configs(&m, &tech(4.0), Some(&full));
+        assert_eq!(v.len(), 1);
+        let cfg = &v[0];
+        assert_eq!((cfg.pe_rows, cfg.pe_cols, cfg.weight_sram_kb), (16, 32, 64));
+        assert_eq!(
+            (cfg.act_sram_kb, cfg.acc_sram_kb, cfg.dma_bus_bits),
+            (128, 256, 512)
+        );
+
+        // explore honours the pins end to end.
+        let r = explore(&m, &tech(16.0), Some(&c)).expect("feasible");
+        assert_eq!(r.candidates_total, 1080);
+        assert_eq!(r.selected.config.pe_rows, 8);
+        assert_eq!(r.selected.config.pe_cols, 8);
+    }
+
+    #[test]
+    fn off_grid_pin_collapses_the_dimension() {
+        let m = tiny_model();
+        // 7 is not on the PE grid: the pin still collapses the dimension
+        // (tile fit decides feasibility, not grid membership).
+        let c = HwConstraints {
+            pe_rows: Some(7),
+            ..Default::default()
+        };
+        let v = candidate_configs(&m, &tech(4.0), Some(&c));
+        // 1 (pinned pe_rows) x 6 pe_cols x 6^3 sram x 5 bus.
+        assert_eq!(v.len(), 6480);
+        assert!(v.iter().all(|cfg| cfg.pe_rows == 7));
+        let r = explore(&m, &tech(16.0), Some(&c)).expect("feasible");
+        assert_eq!(r.selected.config.pe_rows, 7);
+    }
+
+    #[test]
+    fn infeasible_with_pins_lists_the_pins() {
+        // m=65 exceeds every grid pe_rows (tile fit fails everywhere), so
+        // the sweep is infeasible for any pin — the error must name them.
+        let m = k4core_ir::model::ModelGraph {
+            name: "g".into(),
+            seed: 1,
+            layers: vec![k4core_ir::model::LayerSpec::FusedAttention {
+                m: 65,
+                d: 64,
+                heads: 4,
+                weight: Precision::Int8,
+                act: Precision::Int8,
+                kv_heads: None,
+                rope_dim: None,
+            }],
+        };
+        let c = HwConstraints {
+            dma_bus_bits: Some(128),
+            acc_sram_kb: Some(64),
+            ..Default::default()
+        };
+        let err = explore(&m, &tech(16.0), Some(&c)).expect_err("infeasible");
+        let msg = err.to_string();
+        assert!(msg.contains("no feasible candidate"), "{msg}");
+        // Declaration order: acc_sram_kb before dma_bus_bits.
+        assert!(
+            msg.contains("pinned: acc_sram_kb = 64, dma_bus_bits = 128"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn pinned_spare_sram_rows_overrides_the_default() {
+        let m = tiny_model();
+        let c = HwConstraints {
+            spare_sram_rows: Some(5),
+            ..Default::default()
+        };
+        let v = candidate_configs(&m, &tech(4.0), Some(&c));
+        // Not a grid dimension: the full grid remains, every candidate
+        // carries the pinned spare count.
+        assert_eq!(v.len(), 36 * 216 * 5);
+        assert!(v.iter().all(|cfg| cfg.spare_sram_rows == 5));
+        let r = explore(&m, &tech(16.0), Some(&c)).expect("feasible");
+        assert_eq!(r.selected.config.spare_sram_rows, 5);
+    }
+
+    #[test]
+    fn invalid_pin_fails_before_the_sweep() {
+        let m = tiny_model();
+        let c = HwConstraints {
+            dma_bus_bits: Some(96),
+            ..Default::default()
+        };
+        let err = explore(&m, &tech(16.0), Some(&c)).expect_err("invalid pin");
+        assert!(err.to_string().contains("dma_bus_bits"), "{err}");
     }
 }

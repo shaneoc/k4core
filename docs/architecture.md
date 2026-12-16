@@ -147,6 +147,15 @@ pub struct HwConfig {
     // DSE result (filled by the solver, serialized alongside):
     pub dse: DseSummary,             // total_cycles, area_mm2, tops, tops_per_w
 }
+
+// Partial DSE constraints (doc §6): each Some field pins one candidate
+// parameter; None leaves it free.
+pub struct HwConstraints {
+    pub pe_rows: Option<u32>, pub pe_cols: Option<u32>,
+    pub weight_sram_kb: Option<u32>, pub act_sram_kb: Option<u32>,
+    pub acc_sram_kb: Option<u32>, pub dma_bus_bits: Option<u32>,
+    pub spare_sram_rows: Option<u32>,  // overrides the derived default
+}
 ```
 
 Derived hardware geometry (single source of truth, `HwConfig` methods):
@@ -1592,10 +1601,17 @@ plus the program frame). The model total is `Σ over layers`;
 deliberately pessimistic, but every candidate is scored with the same
 formula, so the ranking is consistent.
 
-`explore(model, tech) -> Report`: evaluates all candidates, rejects
-infeasible (area or tile fit) with a reason, selects minimum total cycles,
-emits JSON + Markdown (per-layer roofline table, area breakdown, top-10
-candidates, TOPS, energy, TOPS/W from the `TechSpec` energy model).
+`explore(model, tech, constraints) -> Report`: evaluates all candidates,
+rejects infeasible (area or tile fit) with a reason, selects minimum total
+cycles, emits JSON + Markdown (per-layer roofline table, area breakdown,
+top-10 candidates, TOPS, energy, TOPS/W from the `TechSpec` energy model).
+`constraints: Option<&HwConstraints>` pins candidate parameters
+(`pe_rows`, `pe_cols`, `{weight,act,acc}_sram_kb`, `dma_bus_bits`): each
+pinned grid field collapses that grid dimension to the pinned value (pins
+need not sit on the grid — tile fit and the area budget still decide
+feasibility, and the infeasible error names the pinned fields), and a
+pinned `spare_sram_rows` overrides the derived default on every candidate.
+`None` sweeps the full grid.
 
 TOPS = `2 * Σ(m*n*k) / (total_cycles / freq)`;
 energy = `Σmac*pe_energy(p) + sram_bits*8*sram_access_energy_pj/32 +
