@@ -24,7 +24,7 @@ SystemVerilog gates (invoked automatically by integration tests): the test
 harness is **strict** — when the binary is missing from `PATH`, the RTL gate
 tests (the co-sim tests and the full-NPU lint test) **fail** with
 install/opt-out instructions, unless `K4CORE_ALLOW_NO_VERILATOR` is set to a
-non-empty value other than `0` (which skips with a notice). The `k4core gen`
+non-empty value other than `0` (which skips with a notice). The `k4core generate`
 binary itself stays lenient (notice + skip).
 
 ```bash
@@ -44,12 +44,12 @@ verilator --cc --exe --build ...                    # co-sim vs CycleSim (Stream
   and the DSE cost model must all agree with it bit-for-bit. Do not "improve" a
   formula in one place without updating the others and the doc.
 - Example sizes: `model_transformer_block.toml` (m=32, d=64) is the DSE /
-  RTL-gen / `k4core sim` reference model; `model_transformer_medium.toml`
+  RTL-gen / `k4core verify` reference model; `model_transformer_medium.toml`
   (m=256, d=512) is for DSE runs against the 4–16 mm² budgets.
-- **Sim scale**: the cycle-sim test path (arch e2e, CLI `sim` e2e) runs a
+- **Sim scale**: the cycle-sim test path (arch e2e, CLI `verify` e2e) runs a
   small `HwConfig` (8x8, KiB-scale SRAMs) so the MBIST self-test sweep stays
   short — that is the size at which the full NPU is verified bit-exact vs the
-  golden in seconds. `k4core sim` on the 64x64 block model *works* end-to-end
+  golden in seconds. `k4core verify` on the 64x64 block model *works* end-to-end
   but is MBIST-dominated (the self-test sweeps every SRAM row, ~4x total rows)
   and takes tens of minutes; it is an optional deep-verification, not a CI
   gate. Large PE arrays and full-sized models are the RTL's domain: the

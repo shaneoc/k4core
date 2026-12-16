@@ -612,7 +612,7 @@ supported, and the JIT compile succeeds — otherwise it falls back to the
 interpreter silently; `Jit` forces the JIT (a build failure is an error);
 `Interp` forces the interpreter. `K4CORE_SIM_BACKEND=jit|interp|auto`
 overrides the choice, and `CycleSim::backend` / `backend_name` report which
-backend actually ran (`k4core sim` prints it). Shapes the JIT does not inline
+backend actually ran (`k4core verify`/`serve` print it). Shapes the JIT does not inline
 — multi-chunk multiplies, wide compares, degenerate slices — route
 per-instruction to the interpreter through an FFI trampoline, so results stay
 bit-identical to the interpreter by construction (the differential test drives
@@ -1473,7 +1473,7 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
   Then `HALT` (sticky).
 
 Output: `Schedule { uops: Vec<MicroOp>, plan: TensorPlan, est_cycles: u64 }`.
-`est_cycles` is a documented *estimate* for reporting (`k4core sim` prints it
+`est_cycles` is a documented *estimate* for reporting (`k4core verify` prints it
 next to the DSE prediction and the measured run; the DSE itself uses its own
 per-layer roofline, doc §6 — it must not depend on this crate): per
 uop, the 2-cycle FETCH+WAIT plus the busy cycles — compute
@@ -1531,10 +1531,13 @@ sections   count x (kind u32 | byte_len u64 | payload)
   3 tensor_plan  JSON      6 weights      the staged ext image
 ```
 
-The `weights` payload is exactly what `golden::fill_ext` stages for a
-`.toml` model (input draws + `weight_draw` blocks, packed per layer); a
-GGUF-extracted bundle stages its requantized weights into the same image
-instead — the image is the authoritative weight source for a run. The
+The `weights` payload is exactly what `golden::fill_ext` stages (input
+draws + `weight_draw` blocks, packed per layer) — the image is the
+authoritative weight source for a run. The format supports staging a
+GGUF-extracted bundle's requantized tensors into the same image instead;
+that lands together with an image-aware golden (today the golden consumes
+the seed draws, so the CLI stages the golden-consistent image for both
+model sources — doc §7). The
 `Program` is **not** stored (it is a pure function of the graph): the
 loader recomputes it via `lower` and verifies the stored plan against
 `build_plan(program, cfg)`, re-decodes and verifies the uop stream
@@ -1650,24 +1653,41 @@ dma_bytes*offchip_byte_energy_pj`; TOPS/W = TOPS / (energy / (total_cycles/freq)
 ## 7. `k4core-cli`
 
 ```
-k4core dse --model <model.toml> --tech <tech.toml> --out <hw_config.toml>
-              [--model-name NAME]
-    # writes hw_config.toml + <out>.report.json + <out>.report.md
-k4core gen --config <hw_config.toml> --out-dir <build_rtl/>
+k4core design --model <model.toml|model.gguf> --tech <tech.toml> --out <hw_config.toml>
+              [--model-name NAME] [--seq-len N]
+              [--pe-rows N] [--pe-cols N] [--weight-sram-kb N] [--act-sram-kb N]
+              [--acc-sram-kb N] [--dma-bus-bits N] [--spare-sram-rows N]
+    # DSE (optionally pinned, doc §6) -> hw_config.toml + <out>.report.{json,md}
+    # (.gguf: the graph is extracted from the metadata at --seq-len token rows)
+k4core generate --config <hw_config.toml> --out-dir <build_rtl/> [--uops N]
     # DSE-free: builds the NPU DAG, emits *.sv + arch_summary.md
-k4core sim --model <model.toml> --tech <tech.toml> [--model-name NAME]
-              [--config <hw_config.toml>]
-    # dse -> arch build -> compile -> golden -> CycleSim -> bit-exact verify
-    # (--config pins a chosen config instead of the DSE selection — e.g. a
-    #  test-scale array that keeps the MBIST self-test sweep short)
-    # prints: total cycles, DSE prediction, utilization %, TOPS, TOPS/W
+    # (+ verilator --lint-only -Wall --sv when Verilator is on PATH)
+k4core compile --model <model.toml|model.gguf> --config <hw_config.toml>
+               --out <model.k4core-bin> [--model-name NAME] [--seq-len N]
+    # graph + config -> Bundle (plan + uops + staged image, doc §5.4)
+k4core serve --bundle <model.k4core-bin> [--backend auto|jit|interp] [--cap N]
+    # line-oriented JSON requests on stdin -> {"output": [...], "cycles": N}
+    # on stdout; each request is one cold boot (MBIST + harvest + run)
+k4core verify --bundle <model.k4core-bin> [--backend ...] [--cap N]   (hidden)
+    # run the bundle on the NPU harness, bit-exact vs the golden model
 ```
 
-`sim` flow: load model+tech -> `dse::explore` (selects `HwConfig`) ->
-`arch::build_npu` + `Compiler::schedule` -> fill ext memory from
-`golden` (inputs + weights at plan offsets) -> `Harness::run_until_halt` ->
-compare output tensor bit-for-bit -> report. Mismatch = hard error with the
-first diverging offset.
+`design` flow: load model+tech (`.toml` or `.gguf`) -> `dse::explore` with
+the optional `HwConstraints` pins -> write the config + reports.
+`compile` flow: load model+config -> `Bundle::compile` (lower -> plan ->
+schedule -> stage the off-chip image) -> one `.k4core-bin` artifact.
+`verify` flow: load bundle -> `golden::run` -> `Harness::run_to_halt` ->
+compare the output tensor bit-for-bit -> report (cycles, DSE prediction,
+utilization, DMA/SRAM/MAC counters). Mismatch = hard error with the first
+diverging offset. `serve`/`verify` pick their cycle-sim backend from
+`--backend`, falling back to `K4CORE_SIM_BACKEND` (`auto` default).
+
+The GGUF weight staging note: a bundle's `weights` section is the
+authoritative weight source for a run, but the golden consumes the
+seed-drawn weights (`golden::weight_draw`), so the CLI stages the
+golden-consistent image for both model sources today — staging the
+requantized GGUF tensors into the image lands together with an
+image-aware golden.
 
 ---
 
@@ -1744,7 +1764,7 @@ first diverging offset.
    on-chip residue, not architectural state). The harness is strict: a
    missing Verilator / C++ compiler / `make` fails with install/opt-out
    instructions unless `K4CORE_ALLOW_NO_VERILATOR` is set to a non-empty
-   value other than `0` (skip with a notice); the `k4core gen` binary stays
+   value other than `0` (skip with a notice); the `k4core generate` binary stays
    lenient.
 6. **`k4core-dse`**: hand-computed roofline for a tiny model/tech (assert exact
    cycle count of the selected candidate); area enforcement (impossible budget

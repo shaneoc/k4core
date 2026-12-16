@@ -7,9 +7,10 @@
 
 **k4core** is an open-source, PDK- and workload-driven spatial dataflow
 AI-accelerator generator and compiler, written in Rust. It takes a model
-graph (`model.toml`) and a technology file (`tech.toml`), solves a
-design-space exploration (DSE) against the PDK's area, frequency, and
-off-chip-bandwidth budgets, and — from **one** hardware DAG — produces:
+graph (`model.toml`, or a GGUF checkpoint) and a technology file
+(`tech.toml`), solves a design-space exploration (DSE) against the PDK's
+area, frequency, and off-chip-bandwidth budgets, and — from **one**
+hardware DAG — produces:
 
 1. **synthesizable IEEE SystemVerilog** RTL (for ASICs and FPGAs),
 2. a **matching cycle-accurate Rust simulator** (`CycleSim`) of that exact
@@ -97,7 +98,7 @@ k4core/
 │   │                     #   bank scheduler + static verifier, golden model
 │   ├── k4core-dse/       # candidate grid, feasibility, area/cycle models,
 │   │                     #   JSON/Markdown reports
-│   └── k4core-cli/       # the `k4core` binary: dse / gen / sim
+│   └── k4core-cli/       # the `k4core` binary: design / generate / compile / serve
 ├── docs/architecture.md  # source of truth: contracts, microarchitecture,
 │                         #   microcode, fixed-point and RTL conventions
 ├── model_transformer_block.toml    # reference workload (m=32, d=64): DSE /
@@ -119,7 +120,7 @@ Requirements: **Rust** (edition 2024; `rust-version = "1.85"`; developed on rust
 **Verilator 5.x** on `PATH` for the RTL lint and co-simulation gates. The
 test harness is strict: a `cargo test` run needs Verilator installed, or set
 `K4CORE_ALLOW_NO_VERILATOR=1` to skip the RTL gate tests (an empty value or
-`0` does not skip). The `k4core` binary itself stays lenient — `k4core gen`
+`0` does not skip). The `k4core` binary itself stays lenient — `k4core generate`
 works without Verilator and skips its lint step with a notice.
 
 ```bash
@@ -133,65 +134,82 @@ workload- and PDK-driven AI-accelerator ASIC generator + cycle-accurate simulato
 Usage: k4core <COMMAND>
 
 Commands:
-  dse   Design-space exploration: sweep the candidate grid and write the selected config + JSON/Markdown reports
-  gen   Emit the RTL for a config (DSE-free)
-  sim   Full flow: dse -> arch build -> compile -> golden -> CycleSim -> bit-exact verification
-  help  Print this message or the help of the given subcommand(s)
+  design    Design-space exploration: sweep the candidate grid (optionally with pinned constraints) and write the selected config + JSON/Markdown reports
+  generate  Emit the RTL for a config (DSE-free): *.sv + arch_summary.md, with the verilator lint gate when Verilator is on PATH
+  compile   Compile a model + config into a self-contained .k4core-bin bundle (doc §5.4): the plan, the uop stream, and the staged off-chip image
+  serve     Serve a compiled bundle: line-oriented JSON requests on stdin, responses on stdout
+  help      Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help  Print help
 ```
 
-### 1. Run the DSE
+(`verify` is a hidden verb: it runs a bundle on the NPU harness and checks
+the output bit-exact against the golden model.)
+
+### 1. Design (DSE)
 
 Sweep the 38,880-candidate grid against the PDK budget and write the
-selected config plus JSON/Markdown reports:
+selected config plus JSON/Markdown reports. The model is a `model.toml` or
+a GGUF checkpoint (the graph is extracted from the GGUF metadata at
+`--seq-len` token rows); the `--pe-rows`-style flags pin individual DSE
+candidate parameters (doc §6):
 
 ```console
-$ ./target/release/k4core dse --model model_transformer_block.toml \
+$ ./target/release/k4core design --model model_transformer_block.toml \
       --tech tech.toml --out build/hw_config.toml
 DSE `transformer_block` on `sky130_small`: selected 64x64 PEs, 16+16+16 KiB SRAM, 64-bit bus
-  cycles=21851  area=1.324 mm²  TOPS=0.0078  TOPS/W=0.44  (695 of 38880 candidates feasible)
+  cycles=21205  area=1.324 mm²  TOPS=0.0080  TOPS/W=0.44  (3250 of 38880 candidates feasible)
   wrote build/hw_config.toml, build/hw_config.report.json, build/hw_config.report.md
 ```
 
-`k4core dse --help`:
+`k4core design --help`:
 
 ```
-Design-space exploration: sweep the candidate grid and write the selected config + JSON/Markdown reports
+Design-space exploration: sweep the candidate grid (optionally with pinned constraints) and write the selected config + JSON/Markdown reports
 
-Usage: k4core dse [OPTIONS] --model <MODEL> --tech <TECH> --out <OUT>
+Usage: k4core design [OPTIONS] --model <MODEL> --tech <TECH> --out <OUT>
 
 Options:
-      --model <MODEL>            Model file (model.toml)
-      --tech <TECH>              Technology file (tech.toml)
-      --out <OUT>                Output path for hw_config.toml (reports go to <out>.report.*)
-      --model-name <MODEL_NAME>  Model name within the file (default: the first model)
-  -h, --help                     Print help
+      --model <MODEL>                Model file (model.toml or model.gguf)
+      --tech <TECH>                  Technology file (tech.toml)
+      --out <OUT>                    Output path for hw_config.toml (reports go to <out>.report.*)
+      --model-name <MODEL_NAME>      Model name within a multi-model .toml file (default: the first; not used for .gguf models)
+      --seq-len <SEQ_LEN>            Token rows (m) of every block layer for a .gguf model (default 128) [default: 128]
+      --pe-rows <PE_ROWS>            Pin the systolic array rows (DSE constraint, doc §6)
+      --pe-cols <PE_COLS>            Pin the systolic array columns (DSE constraint, doc §6)
+      --weight-sram-kb <WEIGHT_SRAM_KB>
+                                     Pin the weight scratchpad in KiB (DSE constraint, doc §6)
+      --act-sram-kb <ACT_SRAM_KB>    Pin the activation scratchpad in KiB (DSE constraint, doc §6)
+      --acc-sram-kb <ACC_SRAM_KB>    Pin the accumulator scratchpad in KiB (DSE constraint, doc §6)
+      --dma-bus-bits <DMA_BUS_BITS>  Pin the off-chip DMA bus width in bits (DSE constraint, doc §6)
+      --spare-sram-rows <SPARE_SRAM_ROWS>
+                                     Pin the yield-hardening SRAM spare rows (overrides the derived default; DSE constraint, doc §6)
+  -h, --help                         Print help
 ```
 
 ### 2. Generate the RTL
 
 Emit SystemVerilog for a config (DSE-free), plus an `arch_summary.md`.
-When Verilator is on `PATH`, `gen` also runs `verilator --lint-only
+When Verilator is on `PATH`, `generate` also runs `verilator --lint-only
 -Wall --sv` over the emission and fails on any warning:
 
 ```console
-$ ./target/release/k4core gen --config build/hw_config.toml --out-dir build/rtl
+$ ./target/release/k4core generate --config build/hw_config.toml --out-dir build/rtl
   verilator --lint-only -Wall --sv: clean
-gen `transformer_block`: 64x64 PEs, 16+16+16 KiB SRAM, 64-bit bus, 256-uop ROM -> 7 .sv files in build/rtl
+generate `transformer_block`: 64x64 PEs, 16+16+16 KiB SRAM, 64-bit bus, 256-uop ROM -> 7 .sv files in build/rtl
 
 $ ls build/rtl
 arch_summary.md  k4core_sram_1rw.sv  k4core_stream_fifo.sv  npu_core.sv
 npu_top.sv       pe_int8.sv          selftest.sv            uop_seq.sv
 ```
 
-`k4core gen --help`:
+`k4core generate --help`:
 
 ```
-Emit the RTL for a config (DSE-free)
+Emit the RTL for a config (DSE-free): *.sv + arch_summary.md, with the verilator lint gate when Verilator is on PATH
 
-Usage: k4core gen [OPTIONS] --config <CONFIG> --out-dir <OUT_DIR>
+Usage: k4core generate [OPTIONS] --config <CONFIG> --out-dir <OUT_DIR>
 
 Options:
       --config <CONFIG>    hw_config.toml
@@ -206,45 +224,82 @@ You can lint the output yourself at any time:
 verilator --lint-only -Wall --sv build/rtl/*.sv
 ```
 
-### 3. Compile, simulate, and verify bit-exact
+### 3. Compile the bundle, verify it bit-exact, and serve it
 
-The full flow: DSE → arch build → compile → golden → `CycleSim` →
-bit-exact output check (a mismatch is a hard error at the first diverging
-element):
+`compile` packs a model + config into one self-contained `.k4core-bin`
+bundle (doc §5.4): the resolved `HwConfig`, the model graph, the off-chip
+tensor plan, the uop stream, the input embeddings, and the staged
+off-chip image:
 
 ```console
-$ ./target/release/k4core sim --model model_transformer_block.toml --tech tech.toml
-sim `transformer_block`: BIT-EXACT vs golden (2048 elements)
-  total cycles: 80057   (DSE prediction 21851, compiler est 235935)
+$ ./target/release/k4core compile --model model_transformer_block.toml \
+      --config build/hw_config.toml --out build/model.k4core-bin
+compile `transformer_block`: 133 uops, 55296-byte off-chip image, output 32x64 -> build/model.k4core-bin
+```
+
+The hidden `verify` verb runs the bundle on the full-NPU cycle-accurate
+harness and checks the output bit-exact against the golden model (a
+mismatch is a hard error at the first diverging element):
+
+```console
+$ ./target/release/k4core verify --bundle build/model.k4core-bin
+verify `transformer_block`: BIT-EXACT vs golden (2048 elements)
+  total cycles: 80057   (DSE prediction 21205, compiler est 235935)
   array utilization: 6.3%   (5029 array cycles)
   dma bytes: 94208   sram accesses: 1071688   effective MACs: 2428928
-  TOPS: 0.0061   energy: 0.010 nJ/run   TOPS/W: 0.47
 ```
 
-> **Sim scale.** `sim` on the 64×64 block model is MBIST-dominated (the
+`serve` answers line-oriented JSON requests on stdin — each request is one
+cold boot (MBIST self-test + harvest + run), so it is a reference server,
+not a throughput one. A request is `{"input": [i8; rows*cols]}` (the input
+tensor values, row-major) or `{}` to use the bundle's embeddings; the
+response is `{"output": [i32; m*n], "cycles": N}` — the model output read
+back from off-chip memory:
+
+```console
+$ echo '{}' | ./target/release/k4core serve --bundle build/model.k4core-bin
+{"cycles":80057,"output":[<2048 i32 values>]}
+```
+
+> **Sim scale.** `verify` on the 64×64 block model is MBIST-dominated (the
 > boot self-test sweeps every SRAM row) and takes on the order of an hour
 > in a release build — it is an optional deep verification. The routine
-> test path sims a small (8×8, KiB-scale) array in seconds, and
-> `k4core sim --config <hw_config.toml>` lets you pin any config you
-> chose instead of the DSE selection. Large PE arrays and full-sized
-> models are the RTL's domain: verify them with the emitted
-> SystemVerilog (lint / co-sim / FPGA), not the Rust cycle-sim. See
-> `AGENTS.md` for the policy.
+> test path sims a small (8×8, KiB-scale) array in seconds; `design`'s pin
+> flags (`--pe-rows`, `--pe-cols`, ...) pin any test-scale config instead
+> of the DSE selection. Large PE arrays and full-sized models are the
+> RTL's domain: verify them with the emitted SystemVerilog (lint / co-sim
+> / FPGA), not the Rust cycle-sim. See `AGENTS.md` for the policy.
 
-`k4core sim --help`:
+`k4core compile --help` / `serve --help` / `verify --help`:
 
 ```
-Full flow: dse -> arch build -> compile -> golden -> CycleSim -> bit-exact verification
+Compile a model + config into a self-contained .k4core-bin bundle (doc §5.4): the plan, the uop stream, and the staged off-chip image
 
-Usage: k4core sim [OPTIONS] --model <MODEL> --tech <TECH>
+Usage: k4core compile [OPTIONS] --model <MODEL> --config <CONFIG> --out <OUT>
 
 Options:
-      --model <MODEL>            Model file (model.toml)
-      --tech <TECH>              Technology file (tech.toml)
-      --model-name <MODEL_NAME>  Model name within the file (default: the first model)
-      --config <CONFIG>          Use this hw_config.toml directly instead of running the DSE (a test-scale config keeps the MBIST self-test sweep short)
-      --cap <CAP>                Simulation cycle cap (default 20M) [default: 20000000]
+      --model <MODEL>            Model file (model.toml or model.gguf)
+      --config <CONFIG>          hw_config.toml (the resolved design)
+      --out <OUT>                Output path for the bundle
+      --model-name <MODEL_NAME>  Model name within a multi-model .toml file (default: the first; not used for .gguf models)
+      --seq-len <SEQ_LEN>        Token rows (m) of every block layer for a .gguf model (default 128) [default: 128]
   -h, --help                     Print help
+
+Usage: k4core serve [OPTIONS] --bundle <BUNDLE>
+
+Options:
+      --bundle <BUNDLE>    The .k4core-bin bundle
+      --backend <BACKEND>  Cycle-sim backend: auto | jit | interp (default: $K4CORE_SIM_BACKEND, else auto)
+      --cap <CAP>          Simulation cycle cap per request (default 20M) [default: 20000000]
+  -h, --help               Print help
+
+Usage: k4core verify [OPTIONS] --bundle <BUNDLE>
+
+Options:
+      --bundle <BUNDLE>    The .k4core-bin bundle
+      --backend <BACKEND>  Cycle-sim backend: auto | jit | interp (default: $K4CORE_SIM_BACKEND, else auto)
+      --cap <CAP>          Simulation cycle cap (default 20M) [default: 20000000]
+  -h, --help               Print help
 ```
 
 ### Tests
@@ -277,9 +332,10 @@ What the test suite covers:
 - **`k4core-dse`** — hand-computed roofline/area anchors, fit and
   area-budget rejections, report round-trips, and integration runs on the
   repository model files.
-- **`k4core-cli`** — the `k4core` binary itself: a `dse → gen` round-trip
-  (the 64×64 emission passes the in-CLI Verilator gate) and a full
-  `sim` flow verified bit-exact on a small model.
+- **`k4core-cli`** — the `k4core` binary itself: a `design → generate`
+  round-trip (the 64×64 emission passes the in-CLI Verilator gate), a
+  `design → compile → verify → serve` flow verified bit-exact on a small
+  pinned model, and the GGUF input path end to end.
 
 ## Model and tech files
 
@@ -290,8 +346,11 @@ carries the PDK (die-area budget, frequency, off-chip bandwidth, PE/SRAM
 area and energy, standard-cell area, routing utilization, spare overhead).
 Two reference workloads ship in the repo root (`model_transformer_block.toml`,
 `model_transformer_medium.toml`) together with the default PDK
-(`tech.toml`). See `docs/architecture.md` for the full file formats, the
-NPU microarchitecture, the microcode encoding, and the fixed-point and
+(`tech.toml`). GGUF checkpoints also load directly (`k4core design` /
+`compile --model model.gguf`): the block sequence and hyperparameters are
+extracted from the file's metadata at `--seq-len` token rows. See
+`docs/architecture.md` for the full file formats, the NPU
+microarchitecture, the microcode encoding, and the fixed-point and
 RTL conventions.
 
 ## Development notes

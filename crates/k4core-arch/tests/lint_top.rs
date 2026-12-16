@@ -26,7 +26,7 @@ fn verilator_opted_out() -> bool {
 
 #[test]
 fn npu_top_lint_clean() {
-    // Strict by default (the harness gate, unlike the `k4core gen` binary's
+    // Strict by default (the harness gate, unlike the `k4core generate` binary's
     // lint step, must not silently skip).
     let out = match Command::new("verilator").arg("--version").output() {
         Ok(o) => o,

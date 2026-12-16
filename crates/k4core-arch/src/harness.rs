@@ -15,7 +15,7 @@
 //! enabled bytes land), reads arm the 1-cycle pending feed.
 
 use anyhow::{Result, anyhow, ensure};
-use k4core_hdl::sim::CycleSim;
+use k4core_hdl::sim::{CycleSim, SimBackend};
 use k4core_hdl::word::Word;
 use k4core_ir::microcode::{MicroOp, UOP_BITS};
 use k4core_ir::{HwConfig, Precision};
@@ -76,9 +76,21 @@ impl Harness {
     /// Build the full NPU for `cfg` with a `uop_count`-uop ROM and create
     /// the off-chip harness. `ext_len` sizes the external memory.
     pub fn new(cfg: &HwConfig, uop_count: u32, ext_len: usize) -> Result<Self> {
+        Self::new_with_backend(cfg, uop_count, ext_len, SimBackend::from_env()?)
+    }
+
+    /// Build a harness with an explicit cycle-sim backend (the CLI's
+    /// `--backend` flag; [`SimBackend::from_env`] — what [`Harness::new`]
+    /// uses — reads `K4CORE_SIM_BACKEND`).
+    pub fn new_with_backend(
+        cfg: &HwConfig,
+        uop_count: u32,
+        ext_len: usize,
+        backend: SimBackend,
+    ) -> Result<Self> {
         let mut ctx = k4core_hdl::Context::new();
         build_npu(&mut ctx, cfg, uop_count)?;
-        let mut sim = CycleSim::new(&ctx, TOP)?;
+        let mut sim = CycleSim::new_with_backend(&ctx, TOP, backend)?;
         // Reset: hold rst_n low for a few cycles, then release.
         for _ in 0..4 {
             sim.set_input_u64("rst_n", 0)?;

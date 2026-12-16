@@ -22,10 +22,13 @@
 //! | 6    | `weights`     | the staged off-chip image (`ext_len` bytes)        |
 //!
 //! The `weights` payload is exactly what [`crate::golden::fill_ext`]
-//! writes for a `.toml` model (the input draws + the `weight_draw`
-//! blocks, packed at each layer's weight precision); a GGUF-extracted
-//! bundle stages its requantized weights into the same image instead.
-//! Unknown section kinds are skipped on load (forward compatibility).
+//! writes (the input draws + the `weight_draw` blocks, packed at each
+//! layer's weight precision) — the image is the authoritative weight
+//! source for a run. The format supports staging a GGUF-extracted
+//! bundle's requantized tensors into the same image instead; that lands
+//! together with an image-aware golden (today the golden consumes the
+//! seed draws). Unknown section kinds are skipped on load (forward
+//! compatibility).
 //!
 //! # Load-time checks
 //!

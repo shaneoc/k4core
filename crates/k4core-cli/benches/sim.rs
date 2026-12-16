@@ -1,4 +1,4 @@
-//! `CycleSim` throughput bench: the full `k4core sim` flow (model ->
+//! `CycleSim` throughput bench: the `k4core verify` run path (model ->
 //! compile -> NPU harness -> run to halt) on a pinned config, reporting
 //! simulated cycles per second.
 //!

@@ -1,14 +1,19 @@
 //! CLI end-to-end (doc §9.6): the `k4core` binary itself.
 //!
-//! 1. `dse` -> `gen` round-trip on the repo's block model: the DSE writes
-//!    hw_config.toml + reports, and `gen` builds the NPU DAG and emits
+//! 1. `design` -> `generate` on the repo's block model: the DSE writes
+//!    hw_config.toml + reports, and `generate` builds the NPU DAG and emits
 //!    SystemVerilog that passes `verilator --lint-only -Wall --sv` (the
-//!    lint gate runs inside `gen` and fails the command on any warning).
-//! 2. `sim` on a small model: the full flow (dse -> arch build -> compile ->
-//!    golden -> CycleSim) verifies the output bit-exact against the golden.
+//!    lint gate runs inside `generate` and fails the command on any warning).
+//! 2. `design` (pinned) -> `compile` -> `verify` -> `serve` on a tiny model:
+//!    the bundle round-trips, the harness run is bit-exact against the
+//!    golden, and the serve loop answers JSON requests (embeddings, an
+//!    explicit input, and error responses for malformed ones).
+//! 3. `design` -> `compile` -> `verify` on a synthetic metadata-only GGUF:
+//!    the GGUF extraction path feeds the same pipeline.
 
+use std::io::Write;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 fn k4core() -> Command {
     Command::new(env!("CARGO_BIN_EXE_k4core"))
@@ -30,15 +35,20 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
+const TINY_TOML: &str = "# Tiny CLI e2e model: one 8x8x8 Int8 matmul + RmsNorm (m=8, n=8).\n\
+     [[model]]\nname = \"tiny\"\nseed = 7\n\n\
+     [[model.layers]]\nkind = \"MatMul\"\nm = 8\nn = 8\nk = 8\nweight = \"Int8\"\nact = \"Int8\"\n\n\
+     [[model.layers]]\nkind = \"RmsNorm\"\nm = 8\nn = 8\n";
+
 #[test]
-fn dse_then_gen_block_model() {
-    let dir = scratch("dse_gen");
+fn design_then_generate_block_model() {
+    let dir = scratch("design_gen");
     let out = dir.join("hw_block.toml");
     let rtl = dir.join("rtl");
 
     let dse = k4core()
         .args([
-            "dse",
+            "design",
             "--model",
             repo_file("model_transformer_block.toml")
                 .to_str()
@@ -49,10 +59,10 @@ fn dse_then_gen_block_model() {
             out.to_str().expect("utf-8 path"),
         ])
         .output()
-        .expect("runs k4core dse");
+        .expect("runs k4core design");
     assert!(
         dse.status.success(),
-        "dse failed: {}",
+        "design failed: {}",
         String::from_utf8_lossy(&dse.stderr)
     );
     assert!(out.exists(), "hw_config.toml written");
@@ -66,22 +76,22 @@ fn dse_then_gen_block_model() {
 
     let gen_result = k4core()
         .args([
-            "gen",
+            "generate",
             "--config",
             out.to_str().expect("utf-8 path"),
             "--out-dir",
             rtl.to_str().expect("utf-8 path"),
         ])
         .output()
-        .expect("runs k4core gen");
+        .expect("runs k4core generate");
     assert!(
         gen_result.status.success(),
-        "gen failed: {}",
+        "generate failed: {}",
         String::from_utf8_lossy(&gen_result.stderr)
     );
     let top = rtl.join("npu_top.sv");
     assert!(top.exists(), "npu_top.sv emitted");
-    // The lint gate ran inside gen (skipped only when verilator is absent).
+    // The lint gate ran inside generate (skipped only when verilator is absent).
     let gstdout = String::from_utf8_lossy(&gen_result.stdout);
     let gstderr = String::from_utf8_lossy(&gen_result.stderr);
     assert!(
@@ -91,37 +101,217 @@ fn dse_then_gen_block_model() {
 }
 
 #[test]
-fn sim_small_model_bit_exact() {
-    let dir = scratch("sim");
+fn design_compile_verify_serve_tiny_model() {
+    let dir = scratch("bundle_flow");
     let model = dir.join("tiny.toml");
-    std::fs::write(
-        &model,
-        "# Tiny CLI e2e model: one 8x8x8 Int8 matmul + RmsNorm (m=8, n=8).\n\
-         [[model]]\nname = \"tiny\"\nseed = 7\n\n\
-         [[model.layers]]\nkind = \"MatMul\"\nm = 8\nn = 8\nk = 8\nweight = \"Int8\"\nact = \"Int8\"\n\n\
-         [[model.layers]]\nkind = \"RmsNorm\"\nm = 8\nn = 8\n",
-    )
-    .expect("writes tiny.toml");
+    std::fs::write(&model, TINY_TOML).expect("writes tiny.toml");
+    let hw = dir.join("hw.toml");
+    let bin = dir.join("tiny.k4core-bin");
 
-    let sim = k4core()
+    // design with pinned PE shape (exercises the HwConstraints pins): the
+    // 8x8x8 matmul fits an 8x8 array, and the sweep collapses to that shape.
+    let d = k4core()
         .args([
-            "sim",
+            "design",
             "--model",
             model.to_str().expect("utf-8 path"),
             "--tech",
             repo_file("tech.toml").to_str().expect("utf-8 path"),
+            "--out",
+            hw.to_str().expect("utf-8 path"),
+            "--pe-rows",
+            "8",
+            "--pe-cols",
+            "8",
         ])
         .output()
-        .expect("runs k4core sim");
-    let stdout = String::from_utf8_lossy(&sim.stdout);
-    let stderr = String::from_utf8_lossy(&sim.stderr);
-    assert!(sim.status.success(), "sim failed: {stderr}\n{stdout}");
+        .expect("runs k4core design");
     assert!(
-        stdout.contains("BIT-EXACT"),
-        "bit-exact vs golden: {stdout}"
+        d.status.success(),
+        "design failed: {}\n{}",
+        String::from_utf8_lossy(&d.stderr),
+        String::from_utf8_lossy(&d.stdout)
+    );
+    let dstdout = String::from_utf8_lossy(&d.stdout);
+    assert!(
+        dstdout.contains("pinned: pe_rows = 8, pe_cols = 8"),
+        "pins echoed: {dstdout}"
     );
     assert!(
-        stdout.contains("DSE prediction"),
-        "DSE comparison printed: {stdout}"
+        dstdout.contains("8x8 PEs"),
+        "the pinned shape was selected: {dstdout}"
+    );
+
+    // compile: the bundle artifact.
+    let c = k4core()
+        .args([
+            "compile",
+            "--model",
+            model.to_str().expect("utf-8 path"),
+            "--config",
+            hw.to_str().expect("utf-8 path"),
+            "--out",
+            bin.to_str().expect("utf-8 path"),
+        ])
+        .output()
+        .expect("runs k4core compile");
+    assert!(
+        c.status.success(),
+        "compile failed: {}\n{}",
+        String::from_utf8_lossy(&c.stderr),
+        String::from_utf8_lossy(&c.stdout)
+    );
+    assert!(bin.exists(), "the bundle was written");
+
+    // verify: the harness run is bit-exact against the golden.
+    let v = k4core()
+        .args(["verify", "--bundle", bin.to_str().expect("utf-8 path")])
+        .output()
+        .expect("runs k4core verify");
+    let vstdout = String::from_utf8_lossy(&v.stdout);
+    assert!(
+        v.status.success(),
+        "verify failed: {}\n{vstdout}",
+        String::from_utf8_lossy(&v.stderr)
+    );
+    assert!(
+        vstdout.contains("BIT-EXACT"),
+        "bit-exact vs golden: {vstdout}"
+    );
+    assert!(
+        vstdout.contains("DSE prediction"),
+        "the config's DSE prediction is echoed: {vstdout}"
+    );
+
+    // serve: one valid request (the bundle's embeddings), then two malformed
+    // ones (error responses, the loop keeps going). Each valid request is a
+    // full cold boot, so the loop stays to a single run here.
+    let mut child = k4core()
+        .args(["serve", "--bundle", bin.to_str().expect("utf-8 path")])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawns k4core serve");
+    {
+        let mut stdin = child.stdin.take().expect("stdin");
+        writeln!(stdin, "{{}}").expect("writes the embeddings request");
+        writeln!(stdin, "{{\"input\": [1, 2, 3]}}").expect("writes the short input");
+        writeln!(stdin, "not json").expect("writes the malformed line");
+    }
+    let served = child.wait_with_output().expect("serve exits at EOF");
+    assert!(
+        served.status.success(),
+        "serve failed: {}\n{}",
+        String::from_utf8_lossy(&served.stderr),
+        String::from_utf8_lossy(&served.stdout)
+    );
+    let served_stdout = String::from_utf8_lossy(&served.stdout);
+    let lines: Vec<&str> = served_stdout.lines().collect();
+    assert_eq!(lines.len(), 3, "one response per request: {:?}", lines);
+    let ok: serde_json::Value = serde_json::from_str(lines[0]).expect("response JSON");
+    let out = ok["output"].as_array().expect("output array");
+    assert_eq!(out.len(), 64, "the 8x8 output tensor");
+    assert!(ok["cycles"].as_u64().expect("cycles") > 0);
+    assert!(
+        lines[1].contains("\"error\""),
+        "short input is an error response: {}",
+        lines[1]
+    );
+    assert!(
+        lines[2].contains("\"error\""),
+        "malformed JSON is an error response: {}",
+        lines[2]
+    );
+}
+
+#[test]
+fn design_compile_verify_gguf_model() {
+    use k4core_ir::gguf::{GgufBuilder, MetadataValue};
+
+    let dir = scratch("gguf_flow");
+    // A metadata-only synthetic GGUF: one block, d=16, 4 heads (d_head=4),
+    // ffn=32. extract_model_graph reads the metadata alone, so no tensors
+    // are needed (the bundle stages the golden-consistent seeded draws).
+    let mut b = GgufBuilder::new();
+    b.set_kv("general.architecture", MetadataValue::Str("llama".into()));
+    b.set_kv("llama.block_count", MetadataValue::U32(1));
+    b.set_kv("llama.embedding_length", MetadataValue::U32(16));
+    b.set_kv("llama.feed_forward_length", MetadataValue::U32(32));
+    b.set_kv("llama.attention.head_count", MetadataValue::U32(4));
+    let gguf = dir.join("tiny.gguf");
+    std::fs::write(&gguf, b.finish().expect("gguf bytes")).expect("writes tiny.gguf");
+
+    let hw = dir.join("hw.toml");
+    let d = k4core()
+        .args([
+            "design",
+            "--model",
+            gguf.to_str().expect("utf-8 path"),
+            "--tech",
+            repo_file("tech.toml").to_str().expect("utf-8 path"),
+            "--out",
+            hw.to_str().expect("utf-8 path"),
+            "--seq-len",
+            "8",
+            "--pe-rows",
+            "8",
+            "--pe-cols",
+            "8",
+        ])
+        .output()
+        .expect("runs k4core design");
+    let dstdout = String::from_utf8_lossy(&d.stdout);
+    assert!(
+        d.status.success(),
+        "design failed: {}\n{dstdout}",
+        String::from_utf8_lossy(&d.stderr)
+    );
+    assert!(
+        dstdout.contains("(gguf, seq_len 8)"),
+        "the GGUF source is echoed: {dstdout}"
+    );
+
+    let bin = dir.join("tiny.k4core-bin");
+    let c = k4core()
+        .args([
+            "compile",
+            "--model",
+            gguf.to_str().expect("utf-8 path"),
+            "--config",
+            hw.to_str().expect("utf-8 path"),
+            "--out",
+            bin.to_str().expect("utf-8 path"),
+            "--seq-len",
+            "8",
+        ])
+        .output()
+        .expect("runs k4core compile");
+    assert!(
+        c.status.success(),
+        "compile failed: {}\n{}",
+        String::from_utf8_lossy(&c.stderr),
+        String::from_utf8_lossy(&c.stdout)
+    );
+    assert!(bin.exists(), "the bundle was written");
+    let cstderr = String::from_utf8_lossy(&c.stderr);
+    assert!(
+        cstderr.contains("GGUF tensor weights are not staged"),
+        "the seeded-draw note is printed for GGUF input: {cstderr}"
+    );
+
+    let v = k4core()
+        .args(["verify", "--bundle", bin.to_str().expect("utf-8 path")])
+        .output()
+        .expect("runs k4core verify");
+    let vstdout = String::from_utf8_lossy(&v.stdout);
+    assert!(
+        v.status.success(),
+        "verify failed: {}\n{vstdout}",
+        String::from_utf8_lossy(&v.stderr)
+    );
+    assert!(
+        vstdout.contains("BIT-EXACT"),
+        "the GGUF-derived bundle runs bit-exact: {vstdout}"
     );
 }

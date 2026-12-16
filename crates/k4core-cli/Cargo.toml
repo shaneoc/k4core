@@ -1,6 +1,6 @@
 [package]
 name = "k4core-cli"
-description = "k4core command-line interface: dse / gen / sim"
+description = "k4core command-line interface: design / generate / compile / serve"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

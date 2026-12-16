@@ -1,25 +1,36 @@
 //! `k4core` — the command-line interface (doc §7).
 //!
 //! ```text
-//! k4core dse --model <model.toml> --tech <tech.toml> --out <hw_config.toml>
-//!               [--model-name NAME]
-//!     # writes hw_config.toml + <out>.report.json + <out>.report.md
-//! k4core gen --config <hw_config.toml> --out-dir <build_rtl/> [--uops N]
-//!     # DSE-free: builds the NPU DAG, emits *.sv + arch_summary.md
-//! k4core sim --model <model.toml> --tech <tech.toml> [--model-name NAME]
-//!     # dse -> arch build -> compile -> golden -> CycleSim -> bit-exact verify
-//!     # prints: total cycles, DSE prediction, utilization %, TOPS, TOPS/W
+//! k4core design --model <model.toml|model.gguf> --tech <tech.toml> --out <hw_config.toml>
+//!               [--model-name NAME] [--seq-len N] [--pe-rows N] [--pe-cols N]
+//!               [--weight-sram-kb N] [--act-sram-kb N] [--acc-sram-kb N]
+//!               [--dma-bus-bits N] [--spare-sram-rows N]
+//!     # DSE (optionally pinned, doc §6) -> hw_config.toml + <out>.report.{json,md}
+//! k4core generate --config <hw_config.toml> --out-dir <build_rtl/> [--uops N]
+//!     # builds the NPU DAG, emits *.sv + arch_summary.md (+ verilator lint gate)
+//! k4core compile --model <model.toml|model.gguf> --config <hw_config.toml>
+//!                --out <model.k4core-bin> [--model-name NAME] [--seq-len N]
+//!     # graph + config -> Bundle (plan + uops + staged image) -> one artifact
+//! k4core serve --bundle <model.k4core-bin> [--backend auto|jit|interp] [--cap N]
+//!     # line-oriented JSON requests on stdin -> {"output": [...], "cycles": N}
+//!     # on stdout; each request is one cold boot (MBIST + harvest + run)
+//! k4core verify --bundle <model.k4core-bin> [--backend ...] [--cap N]   (hidden)
+//!     # run the bundle on the NPU harness, bit-exact vs the golden model
 //! ```
 
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
-use k4core_compiler::{Compiler, fill_ext, golden_run};
-use k4core_dse::{energy_pj, explore, tops};
+use k4core_arch::{Harness, SimStats};
+use k4core_compiler::bundle::Bundle;
+use k4core_compiler::{est_cycles, golden_run};
+use k4core_dse::explore;
+use k4core_hdl::sim::SimBackend;
 use k4core_ir::model::{ModelFile, ModelGraph};
-use k4core_ir::{HwConfig, TechSpec};
+use k4core_ir::{GgufFile, HwConfig, HwConstraints, TechSpec};
 
 #[derive(Parser)]
 #[command(
@@ -33,10 +44,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Design-space exploration: sweep the candidate grid and write the
-    /// selected config + JSON/Markdown reports.
-    Dse {
-        /// Model file (model.toml)
+    /// Design-space exploration: sweep the candidate grid (optionally with
+    /// pinned constraints) and write the selected config + JSON/Markdown
+    /// reports.
+    Design {
+        /// Model file (model.toml or model.gguf)
         #[arg(long)]
         model: PathBuf,
         /// Technology file (tech.toml)
@@ -45,12 +57,39 @@ enum Cmd {
         /// Output path for hw_config.toml (reports go to <out>.report.*)
         #[arg(long)]
         out: PathBuf,
-        /// Model name within the file (default: the first model)
+        /// Model name within a multi-model .toml file (default: the first;
+        /// not used for .gguf models)
         #[arg(long)]
         model_name: Option<String>,
+        /// Token rows (m) of every block layer for a .gguf model (default 128)
+        #[arg(long, default_value_t = 128u32)]
+        seq_len: u32,
+        /// Pin the systolic array rows (DSE constraint, doc §6)
+        #[arg(long)]
+        pe_rows: Option<u32>,
+        /// Pin the systolic array columns (DSE constraint, doc §6)
+        #[arg(long)]
+        pe_cols: Option<u32>,
+        /// Pin the weight scratchpad in KiB (DSE constraint, doc §6)
+        #[arg(long)]
+        weight_sram_kb: Option<u32>,
+        /// Pin the activation scratchpad in KiB (DSE constraint, doc §6)
+        #[arg(long)]
+        act_sram_kb: Option<u32>,
+        /// Pin the accumulator scratchpad in KiB (DSE constraint, doc §6)
+        #[arg(long)]
+        acc_sram_kb: Option<u32>,
+        /// Pin the off-chip DMA bus width in bits (DSE constraint, doc §6)
+        #[arg(long)]
+        dma_bus_bits: Option<u32>,
+        /// Pin the yield-hardening SRAM spare rows (overrides the derived
+        /// default; DSE constraint, doc §6)
+        #[arg(long)]
+        spare_sram_rows: Option<u32>,
     },
-    /// Emit the RTL for a config (DSE-free).
-    Gen {
+    /// Emit the RTL for a config (DSE-free): *.sv + arch_summary.md, with
+    /// the verilator lint gate when Verilator is on PATH.
+    Generate {
         /// hw_config.toml
         #[arg(long)]
         config: PathBuf,
@@ -61,22 +100,51 @@ enum Cmd {
         #[arg(long, default_value_t = 256u32)]
         uops: u32,
     },
-    /// Full flow: dse -> arch build -> compile -> golden -> CycleSim ->
-    /// bit-exact verification.
-    Sim {
-        /// Model file (model.toml)
+    /// Compile a model + config into a self-contained .k4core-bin bundle
+    /// (doc §5.4): the plan, the uop stream, and the staged off-chip image.
+    Compile {
+        /// Model file (model.toml or model.gguf)
         #[arg(long)]
         model: PathBuf,
-        /// Technology file (tech.toml)
+        /// hw_config.toml (the resolved design)
         #[arg(long)]
-        tech: PathBuf,
-        /// Model name within the file (default: the first model)
+        config: PathBuf,
+        /// Output path for the bundle
+        #[arg(long)]
+        out: PathBuf,
+        /// Model name within a multi-model .toml file (default: the first;
+        /// not used for .gguf models)
         #[arg(long)]
         model_name: Option<String>,
-        /// Use this hw_config.toml directly instead of running the DSE
-        /// (a test-scale config keeps the MBIST self-test sweep short)
+        /// Token rows (m) of every block layer for a .gguf model (default 128)
+        #[arg(long, default_value_t = 128u32)]
+        seq_len: u32,
+    },
+    /// Serve a compiled bundle: line-oriented JSON requests on stdin,
+    /// responses on stdout. Each request is one cold boot (MBIST self-test,
+    /// harvest, run), so the loop is a reference server, not a throughput
+    /// one.
+    Serve {
+        /// The .k4core-bin bundle
         #[arg(long)]
-        config: Option<PathBuf>,
+        bundle: PathBuf,
+        /// Cycle-sim backend: auto | jit | interp (default: $K4CORE_SIM_BACKEND, else auto)
+        #[arg(long)]
+        backend: Option<String>,
+        /// Simulation cycle cap per request (default 20M)
+        #[arg(long, default_value_t = 20_000_000u64)]
+        cap: u64,
+    },
+    /// Verify a bundle: run it on the NPU harness and check the output
+    /// bit-exact against the golden model (mismatch = hard error).
+    #[command(hide = true)]
+    Verify {
+        /// The .k4core-bin bundle
+        #[arg(long)]
+        bundle: PathBuf,
+        /// Cycle-sim backend: auto | jit | interp (default: $K4CORE_SIM_BACKEND, else auto)
+        #[arg(long)]
+        backend: Option<String>,
         /// Simulation cycle cap (default 20M)
         #[arg(long, default_value_t = 20_000_000u64)]
         cap: u64,
@@ -85,34 +153,61 @@ enum Cmd {
 
 fn main() -> Result<()> {
     match Cli::parse().cmd {
-        Cmd::Dse {
+        Cmd::Design {
             model,
             tech,
             out,
             model_name,
-        } => cmd_dse(&model, &tech, &out, model_name.as_deref()),
-        Cmd::Gen {
+            seq_len,
+            pe_rows,
+            pe_cols,
+            weight_sram_kb,
+            act_sram_kb,
+            acc_sram_kb,
+            dma_bus_bits,
+            spare_sram_rows,
+        } => cmd_design(
+            &model,
+            &tech,
+            &out,
+            model_name.as_deref(),
+            seq_len,
+            HwConstraints {
+                pe_rows,
+                pe_cols,
+                weight_sram_kb,
+                act_sram_kb,
+                acc_sram_kb,
+                dma_bus_bits,
+                spare_sram_rows,
+            },
+        ),
+        Cmd::Generate {
             config,
             out_dir,
             uops,
-        } => cmd_gen(&config, &out_dir, uops),
-        Cmd::Sim {
+        } => cmd_generate(&config, &out_dir, uops),
+        Cmd::Compile {
             model,
-            tech,
-            model_name,
             config,
+            out,
+            model_name,
+            seq_len,
+        } => cmd_compile(&model, &config, &out, model_name.as_deref(), seq_len),
+        Cmd::Serve {
+            bundle,
+            backend,
             cap,
-        } => cmd_sim(&model, &tech, model_name.as_deref(), config.as_deref(), cap),
+        } => cmd_serve(&bundle, backend.as_deref(), cap),
+        Cmd::Verify {
+            bundle,
+            backend,
+            cap,
+        } => cmd_verify(&bundle, backend.as_deref(), cap),
     }
 }
 
 // ---- shared loading --------------------------------------------------------
-
-fn load_model(path: &Path) -> Result<ModelFile> {
-    let text = std::fs::read_to_string(path)
-        .with_context(|| format!("reading model file {}", path.display()))?;
-    ModelFile::from_toml(&text).with_context(|| format!("parsing model file {}", path.display()))
-}
 
 fn load_tech(path: &Path) -> Result<TechSpec> {
     let text = std::fs::read_to_string(path)
@@ -121,7 +216,36 @@ fn load_tech(path: &Path) -> Result<TechSpec> {
 }
 
 fn load_model_graph(path: &Path, name: Option<&str>) -> Result<ModelGraph> {
-    Ok(load_model(path)?.get(name)?.clone())
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("reading model file {}", path.display()))?;
+    let file = ModelFile::from_toml(&text)
+        .with_context(|| format!("parsing model file {}", path.display()))?;
+    Ok(file.get(name)?.clone())
+}
+
+/// Load a model graph: `.gguf` files go through the GGUF reader (the graph
+/// is extracted from the metadata at `seq_len` token rows), everything else
+/// is a `.toml` model file. Returns the graph and whether it came from GGUF.
+fn load_graph(path: &Path, name: Option<&str>, seq_len: u32) -> Result<(ModelGraph, bool)> {
+    let is_gguf = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+    if is_gguf {
+        if let Some(n) = name {
+            bail!(
+                "--model-name `{n}` does not apply to GGUF models (a .gguf file carries one model)"
+            );
+        }
+        let f = GgufFile::from_path(path)
+            .with_context(|| format!("reading GGUF file {}", path.display()))?;
+        let graph = f
+            .extract_model_graph(seq_len)
+            .with_context(|| format!("extracting the model graph from {}", path.display()))?;
+        Ok((graph, true))
+    } else {
+        Ok((load_model_graph(path, name)?, false))
+    }
 }
 
 /// `<out>.report.<ext>` alongside `out` (hw_config.toml -> hw_config.report.json).
@@ -140,13 +264,29 @@ fn report_path(out: &Path, ext: &str) -> PathBuf {
     out.with_file_name(format!("{stem}.report.{ext}"))
 }
 
-// ---- dse -------------------------------------------------------------------
+/// The model-source suffix for summaries (` (gguf, seq_len 128)`).
+fn source_note(gguf: bool, seq_len: u32) -> String {
+    if gguf {
+        format!(" (gguf, seq_len {seq_len})")
+    } else {
+        String::new()
+    }
+}
 
-fn cmd_dse(model: &Path, tech: &Path, out: &Path, name: Option<&str>) -> Result<()> {
-    let graph = load_model_graph(model, name)?;
+// ---- design -----------------------------------------------------------------
+
+fn cmd_design(
+    model: &Path,
+    tech: &Path,
+    out: &Path,
+    name: Option<&str>,
+    seq_len: u32,
+    pins: HwConstraints,
+) -> Result<()> {
+    let (graph, gguf) = load_graph(model, name, seq_len)?;
     let t: TechSpec = load_tech(tech)?;
-    let report =
-        explore(&graph, &t, None).with_context(|| format!("DSE for model `{}`", graph.name))?;
+    let report = explore(&graph, &t, if pins.is_empty() { None } else { Some(&pins) })
+        .with_context(|| format!("DSE for model `{}`", graph.name))?;
 
     if let Some(parent) = out.parent() {
         std::fs::create_dir_all(parent).ok();
@@ -161,9 +301,15 @@ fn cmd_dse(model: &Path, tech: &Path, out: &Path, name: Option<&str>) -> Result<
     std::fs::write(&mpath, md).with_context(|| format!("writing {}", mpath.display()))?;
 
     let c = &report.selected.config;
+    let pin_note = if pins.is_empty() {
+        String::new()
+    } else {
+        format!(", pinned: {}", pins.describe())
+    };
     println!(
-        "DSE `{}` on `{}`: selected {}x{} PEs, {}+{}+{} KiB SRAM, {}-bit bus",
+        "DSE `{}`{} on `{}`{pin_note}: selected {}x{} PEs, {}+{}+{} KiB SRAM, {}-bit bus",
         graph.name,
+        source_note(gguf, seq_len),
         t.name,
         c.pe_rows,
         c.pe_cols,
@@ -190,9 +336,9 @@ fn cmd_dse(model: &Path, tech: &Path, out: &Path, name: Option<&str>) -> Result<
     Ok(())
 }
 
-// ---- gen -------------------------------------------------------------------
+// ---- generate ----------------------------------------------------------------
 
-fn cmd_gen(config: &Path, out_dir: &Path, uops: u32) -> Result<()> {
+fn cmd_generate(config: &Path, out_dir: &Path, uops: u32) -> Result<()> {
     let text = std::fs::read_to_string(config)
         .with_context(|| format!("reading config {}", config.display()))?;
     let cfg = HwConfig::from_toml(&text)
@@ -227,7 +373,7 @@ fn cmd_gen(config: &Path, out_dir: &Path, uops: u32) -> Result<()> {
     }
 
     println!(
-        "gen `{}`: {}x{} PEs, {}+{}+{} KiB SRAM, {}-bit bus, {}-uop ROM -> {} .sv files in {}",
+        "generate `{}`: {}x{} PEs, {}+{}+{} KiB SRAM, {}-bit bus, {}-uop ROM -> {} .sv files in {}",
         cfg.model,
         cfg.pe_rows,
         cfg.pe_cols,
@@ -282,132 +428,125 @@ fn arch_summary(cfg: &HwConfig, uops: u32, files: &[std::path::PathBuf]) -> Stri
     s
 }
 
-// ---- sim -------------------------------------------------------------------
+// ---- compile ------------------------------------------------------------------
 
-fn cmd_sim(
+fn cmd_compile(
     model: &Path,
-    tech: &Path,
+    config: &Path,
+    out: &Path,
     name: Option<&str>,
-    config: Option<&Path>,
-    cap: u64,
+    seq_len: u32,
 ) -> Result<()> {
-    let graph = load_model_graph(model, name)?;
-    let t: TechSpec = load_tech(tech)?;
+    let (graph, gguf) = load_graph(model, name, seq_len)?;
+    let text = std::fs::read_to_string(config)
+        .with_context(|| format!("reading config {}", config.display()))?;
+    let cfg = HwConfig::from_toml(&text)
+        .with_context(|| format!("parsing config {}", config.display()))?;
 
-    // 1. Select the HwConfig: from the DSE, or a user-pinned config file
-    //    (pinning a small array keeps the MBIST self-test sweep short).
-    let (cfg, dse_cycles) = match config {
-        Some(path) => {
-            let text = std::fs::read_to_string(path)
-                .with_context(|| format!("reading config {}", path.display()))?;
-            let cfg = HwConfig::from_toml(&text)
-                .with_context(|| format!("parsing config {}", path.display()))?;
-            cfg.validate()
-                .with_context(|| format!("config {} is invalid", path.display()))?;
-            (cfg, None)
-        }
-        None => {
-            let report = explore(&graph, &t, None)
-                .with_context(|| format!("DSE for model `{}`", graph.name))?;
-            (
-                report.selected.config.clone(),
-                Some(report.selected.total_cycles),
-            )
-        }
-    };
+    let bundle = Bundle::compile(&cfg, &graph)
+        .with_context(|| format!("compiling `{}` for the config", graph.name))?;
+    bundle.to_file(out)?;
 
-    // 2. Compile: Program + plan + uop schedule.
-    let program = Compiler::lower(&graph)?;
-    let (plan, sched) = Compiler::schedule(&program, &cfg)?;
-
-    // 3. Golden reference.
-    let golden = golden_run(&program)?;
-
-    // 4. Cycle-accurate simulation of the full NPU.
-    let ext_len = (plan.total_bytes as usize).next_multiple_of(4).max(4);
-    let mut h = k4core_arch::Harness::new(&cfg, sched.uops.len() as u32, ext_len)?;
-    fill_ext(&mut h.ext, &program, &plan)?;
-    h.load_program(&sched.uops)?;
-    let t0 = std::time::Instant::now();
-    h.start()?;
-    h.run_to_halt(cap).context("simulation did not halt")?;
-    let sim_secs = t0.elapsed().as_secs_f64();
-    let stats = h.stats()?;
-
-    // 5. Bit-exact output check (hard error at the first divergence).
-    check_output(&h, &program, &plan, &golden)?;
-
-    // 6. Report.
-    let freq = t.target_freq_mhz * 1e6;
-    let secs = stats.cycles as f64 / freq;
-    let tops = tops(stats.cycles, stats.macs, &t);
-    let energy = energy_pj(
-        &k4core_dse::Candidate {
-            config: cfg.clone(),
-            area: k4core_dse::area(&cfg, &t),
-            rows: Vec::new(),
-            total_cycles: stats.cycles,
-            dma_bytes: stats.dma_bytes,
-        },
-        stats.macs,
-        &t,
-    );
-    let tops_per_w = if energy > 0.0 && secs > 0.0 {
-        tops / (energy * 1e-12 / secs)
-    } else {
-        0.0
-    };
-    let util = 100.0 * stats.array_cycles as f64 / stats.cycles.max(1) as f64;
-
+    let out_t = bundle.program.tensor(bundle.program.output)?;
     println!(
-        "sim `{}`: BIT-EXACT vs golden ({} elements)",
+        "compile `{}`{}: {} uops, {}-byte off-chip image, output {}x{} -> {}",
         graph.name,
-        golden.len()
+        source_note(gguf, seq_len),
+        bundle.uops.len(),
+        bundle.ext_image.len(),
+        out_t.rows,
+        out_t.cols,
+        out.display()
     );
-    let dse_label = match dse_cycles {
-        Some(c) => format!("DSE prediction {c}, "),
-        None => String::from(""),
-    };
-    println!(
-        "  total cycles: {}   ({dse_label}compiler est {})",
-        stats.cycles, sched.est_cycles
-    );
-    let sim_cps = if sim_secs > 0.0 {
-        stats.cycles as f64 / sim_secs
-    } else {
-        f64::INFINITY
-    };
-    println!(
-        "  sim speed: {:.0} cycles/s   ({:.2} s wall for the run window, backend: {})",
-        sim_cps,
-        sim_secs,
-        h.backend_name()
-    );
-    println!(
-        "  array utilization: {:.1}%   ({} array cycles)",
-        util, stats.array_cycles
-    );
-    println!(
-        "  dma bytes: {}   sram accesses: {}   effective MACs: {}",
-        stats.dma_bytes, stats.sram_accesses, stats.macs
-    );
-    println!(
-        "  TOPS: {:.4}   energy: {:.3} nJ/run   TOPS/W: {:.2}",
-        tops,
-        energy * 1e-9,
-        tops_per_w
-    );
+    if gguf {
+        eprintln!(
+            "note: the bundle image carries the golden-consistent seeded draws; GGUF \
+             tensor weights are not staged into it yet (real-weight staging lands with \
+             the image-aware golden)"
+        );
+    }
     Ok(())
 }
 
-/// Read the model output back from off-chip memory and compare bit-for-bit
-/// against the golden run (doc §7: mismatch = hard error, first offset).
-fn check_output(
-    h: &k4core_arch::Harness,
+// ---- serve / verify -------------------------------------------------------------
+
+/// The requested cycle-sim backend: the `--backend` flag wins, otherwise
+/// `K4CORE_SIM_BACKEND` (unset = auto).
+fn resolve_backend(flag: Option<&str>) -> Result<SimBackend> {
+    match flag {
+        Some("auto") => Ok(SimBackend::Auto),
+        Some("jit") => Ok(SimBackend::Jit),
+        Some("interp") => Ok(SimBackend::Interp),
+        Some(other) => bail!("invalid --backend `{other}` (expected auto, jit, or interp)"),
+        None => SimBackend::from_env(),
+    }
+}
+
+/// One cold-boot run of a bundle: a fresh harness, the staged image (with
+/// the input region overwritten by `input` when given), the uop program,
+/// and a run to halt. Returns the output tensor values, the sim stats, and
+/// the cycle-sim backend that actually ran (the JIT falls back silently to
+/// the interpreter under `Auto`).
+fn run_bundle(
+    bundle: &Bundle,
+    backend: SimBackend,
+    cap: u64,
+    input: Option<&[u8]>,
+) -> Result<(Vec<i32>, SimStats, &'static str)> {
+    let mut h = Harness::new_with_backend(
+        &bundle.cfg,
+        bundle.uops.len() as u32,
+        bundle.ext_image.len(),
+        backend,
+    )
+    .context("building the NPU harness")?;
+    let actual_backend = h.backend_name();
+    h.ext.copy_from_slice(&bundle.ext_image);
+    if let Some(vals) = input {
+        stage_input(&mut h, bundle, vals)?;
+    }
+    h.load_program(&bundle.uops)
+        .context("boot-loading the uop ROM")?;
+    h.start().context("start pulse")?;
+    h.run_to_halt(cap).context("simulation did not halt")?;
+    let stats = h.stats().context("reading sim stats")?;
+    let out = read_output(&h, &bundle.program, &bundle.plan)?;
+    Ok((out, stats, actual_backend))
+}
+
+/// Overwrite the input region with `vals` (rows*cols i8 bytes, row-major —
+/// the same addressing [`k4core_compiler::fill_ext`] stages it at).
+fn stage_input(h: &mut Harness, bundle: &Bundle, vals: &[u8]) -> Result<()> {
+    let in_t = bundle.program.tensor(bundle.program.input)?;
+    let region = bundle
+        .plan
+        .region(bundle.program.input)
+        .ok_or_else(|| anyhow::anyhow!("plan has no input region"))?;
+    let n = (in_t.rows * in_t.cols) as usize;
+    ensure!(
+        vals.len() == n,
+        "input has {} values, expected {} (the input tensor's {}x{})",
+        vals.len(),
+        n,
+        in_t.rows,
+        in_t.cols
+    );
+    for r in 0..in_t.rows {
+        for c in 0..in_t.cols {
+            let off = region.ext_addr as usize + r as usize * region.stride as usize + c as usize;
+            h.ext[off] = vals[r as usize * in_t.cols as usize + c as usize];
+        }
+    }
+    Ok(())
+}
+
+/// Read the model output back from the off-chip memory (the same readback
+/// the bit-exact check uses).
+fn read_output(
+    h: &Harness,
     program: &k4core_compiler::program::Program,
     plan: &k4core_compiler::plan::TensorPlan,
-    golden: &[i32],
-) -> Result<()> {
+) -> Result<Vec<i32>> {
     let out = program.output;
     let tensor = &program.tensors[out as usize];
     let (m, n) = (tensor.rows, tensor.cols);
@@ -432,17 +571,162 @@ fn check_output(
             got[i as usize * n as usize + j as usize] = v;
         }
     }
+    Ok(got)
+}
+
+/// Compare the read-back output against the golden values bit-for-bit
+/// (doc §7: mismatch = hard error at the first diverging element).
+fn compare_output(got: &[i32], golden: &[i32], cols: u32) -> Result<()> {
+    ensure!(
+        got.len() == golden.len(),
+        "output length {} != golden length {}",
+        got.len(),
+        golden.len()
+    );
     for (i, (g, w)) in got.iter().zip(golden.iter()).enumerate() {
         if g != w {
             bail!(
                 "output mismatch at element {} (row {}, col {}): hw={} golden={}",
                 i,
-                i as u32 / n,
-                i as u32 % n,
+                i as u32 / cols,
+                i as u32 % cols,
                 g,
                 w
             );
         }
     }
+    Ok(())
+}
+
+fn cmd_serve(bundle_path: &Path, backend_flag: Option<&str>, cap: u64) -> Result<()> {
+    let bundle = Bundle::from_file(bundle_path)?;
+    let backend = resolve_backend(backend_flag)?;
+    let in_t = bundle.program.tensor(bundle.program.input)?;
+    let out_t = bundle.program.tensor(bundle.program.output)?;
+
+    eprintln!(
+        "serve `{}`: {}x{} PEs, {} uops, input {}x{}, output {}x{} — ready (backend: {})",
+        bundle.graph.name,
+        bundle.cfg.pe_rows,
+        bundle.cfg.pe_cols,
+        bundle.uops.len(),
+        in_t.rows,
+        in_t.cols,
+        out_t.rows,
+        out_t.cols,
+        backend.name(),
+    );
+
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    for (i, line) in stdin.lock().lines().enumerate() {
+        let line = line.context("reading stdin")?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let result = handle_request(&bundle, backend, cap, &line);
+        match result {
+            Ok((output, cycles, actual)) => {
+                let json = serde_json::json!({ "output": output, "cycles": cycles });
+                writeln!(out, "{json}")?;
+                eprintln!(
+                    "serve: request {} -> {cycles} cycles (backend: {actual})",
+                    i + 1
+                );
+            }
+            Err(e) => {
+                let json = serde_json::json!({ "error": e.to_string() });
+                writeln!(out, "{json}")?;
+                eprintln!("serve: request {} failed: {e}", i + 1);
+            }
+        }
+        out.flush()?;
+    }
+    Ok(())
+}
+
+/// One serve request: a JSON object with an optional `input` array of i8
+/// values (rows*cols, row-major; absent = the bundle's embeddings). Runs
+/// the bundle once and returns the output values + the cycle count. The
+/// input length is validated against the input tensor's shape in
+/// [`stage_input`].
+fn handle_request(
+    bundle: &Bundle,
+    backend: SimBackend,
+    cap: u64,
+    line: &str,
+) -> Result<(Vec<i32>, u64, &'static str)> {
+    let req: serde_json::Value = serde_json::from_str(line).context("parsing the request JSON")?;
+    let input: Option<Vec<u8>> = match req.get("input") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Array(items)) => {
+            let mut v = Vec::with_capacity(items.len());
+            for (i, it) in items.iter().enumerate() {
+                let n = it
+                    .as_i64()
+                    .with_context(|| format!("input[{i}] is not an integer"))?;
+                ensure!(
+                    (-128..=127).contains(&n),
+                    "input[{i}] = {n} is out of i8 range"
+                );
+                v.push(n as i8 as u8);
+            }
+            Some(v)
+        }
+        Some(other) => bail!("`input` must be an array of integers, got {other}"),
+    };
+    let (output, stats, actual) = run_bundle(bundle, backend, cap, input.as_deref())?;
+    Ok((output, stats.cycles, actual))
+}
+
+fn cmd_verify(bundle_path: &Path, backend_flag: Option<&str>, cap: u64) -> Result<()> {
+    let bundle = Bundle::from_file(bundle_path)?;
+    let backend = resolve_backend(backend_flag)?;
+
+    // The golden reference (the Program is the bundle's recomputed one).
+    let golden = golden_run(&bundle.program)?;
+
+    let t0 = std::time::Instant::now();
+    let (got, stats, actual) = run_bundle(&bundle, backend, cap, None)?;
+    let sim_secs = t0.elapsed().as_secs_f64();
+
+    // Bit-exact output check (hard error at the first divergence).
+    let out_t = bundle.program.tensor(bundle.program.output)?;
+    compare_output(&got, &golden, out_t.cols)?;
+
+    println!(
+        "verify `{}`: BIT-EXACT vs golden ({} elements)",
+        bundle.graph.name,
+        golden.len()
+    );
+    let dse_label = if bundle.cfg.dse.total_cycles > 0 {
+        format!("DSE prediction {}, ", bundle.cfg.dse.total_cycles)
+    } else {
+        String::new()
+    };
+    println!(
+        "  total cycles: {}   ({dse_label}compiler est {})",
+        stats.cycles,
+        est_cycles(&bundle.uops, &bundle.cfg)
+    );
+    let sim_cps = if sim_secs > 0.0 {
+        stats.cycles as f64 / sim_secs
+    } else {
+        f64::INFINITY
+    };
+    println!(
+        "  sim speed: {:.0} cycles/s   ({:.2} s wall, backend: {})",
+        sim_cps, sim_secs, actual
+    );
+    let util = 100.0 * stats.array_cycles as f64 / stats.cycles.max(1) as f64;
+    println!(
+        "  array utilization: {:.1}%   ({} array cycles)",
+        util, stats.array_cycles
+    );
+    println!(
+        "  dma bytes: {}   sram accesses: {}   effective MACs: {}",
+        stats.dma_bytes, stats.sram_accesses, stats.macs
+    );
     Ok(())
 }
