@@ -25,9 +25,10 @@ pub mod plan;
 pub mod program;
 pub mod scheduler;
 
-pub use bundle::{BUNDLE_MAGIC, BUNDLE_VERSION, Bundle, ext_len};
+pub use bundle::{BUNDLE_MAGIC, BUNDLE_VERSION, Bundle, GgufStageReport, ext_len};
 pub use golden::{
-    fill_ext, input_values, run as golden_run, run_all as golden_run_all, weight_draw,
+    fill_ext, input_values, run as golden_run, run_all as golden_run_all,
+    run_all_seeded as golden_run_all_seeded, run_seeded as golden_run_seeded, weight_draw,
 };
 pub use lowering::lower;
 pub use plan::{Region, RegionLayout, TensorPlan, build_plan};

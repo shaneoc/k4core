@@ -10,6 +10,10 @@
 //!    explicit input, and error responses for malformed ones).
 //! 3. `design` -> `compile` -> `verify` on a synthetic metadata-only GGUF:
 //!    the GGUF extraction path feeds the same pipeline.
+//! 4. `design` -> `compile` -> `verify` -> `serve` on a synthetic GGUF with
+//!    real (in, out)-oriented quantized weights: the staged weights run
+//!    bit-exact on the harness and the serve loop answers with exactly the
+//!    image-backed golden's output.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -294,10 +298,14 @@ fn design_compile_verify_gguf_model() {
         String::from_utf8_lossy(&c.stdout)
     );
     assert!(bin.exists(), "the bundle was written");
-    let cstderr = String::from_utf8_lossy(&c.stderr);
+    let cstdout = String::from_utf8_lossy(&c.stdout);
     assert!(
-        cstderr.contains("GGUF tensor weights are not staged"),
-        "the seeded-draw note is printed for GGUF input: {cstderr}"
+        cstdout.contains("staged 0/6 weight tensors from the GGUF"),
+        "the metadata-only GGUF stages nothing: {cstdout}"
+    );
+    assert!(
+        cstdout.contains("kept seeded draws for: wq2, wk2, wv2, wo2, wu6, wd6"),
+        "the fallback list is echoed: {cstdout}"
     );
 
     let v = k4core()
@@ -314,4 +322,193 @@ fn design_compile_verify_gguf_model() {
         vstdout.contains("BIT-EXACT"),
         "the GGUF-derived bundle runs bit-exact: {vstdout}"
     );
+}
+
+/// A synthetic GGUF with real weights: one block, d=16, 4 heads with GQA
+/// (`head_count_kv = 2`), ffn=32, seq_len=8, with Q8_0 / Q4_0 / TQ2_0 /
+/// F16 tensors in the real llama.cpp orientation (`dims = [in, out]`, in
+/// fastest). The full pipeline must stage every tensor, run the staged
+/// weights bit-exact on the harness, and serve exactly the image-backed
+/// golden's output.
+#[test]
+fn design_compile_verify_serve_gguf_real_weights() {
+    use k4core_ir::gguf::{GgmlType, GgufBuilder, MetadataValue};
+
+    /// Deterministic non-zero f32 values spread over [-125/64, 125/64].
+    fn weights(n: usize, salt: u32) -> Vec<f32> {
+        (0..n)
+            .map(|i| {
+                let h = (i as u32)
+                    .wrapping_mul(2654435761)
+                    .wrapping_add(salt)
+                    .rotate_left(13);
+                ((h % 251) as f32 - 125.0) / 64.0
+            })
+            .collect()
+    }
+
+    let dir = scratch("gguf_real_weights");
+    let mut b = GgufBuilder::new();
+    b.set_kv("general.architecture", MetadataValue::Str("llama".into()));
+    b.set_kv("llama.block_count", MetadataValue::U32(1));
+    b.set_kv("llama.embedding_length", MetadataValue::U32(16));
+    b.set_kv("llama.feed_forward_length", MetadataValue::U32(32));
+    b.set_kv("llama.attention.head_count", MetadataValue::U32(4));
+    b.set_kv("llama.attention.head_count_kv", MetadataValue::U32(2));
+    // dims = [in_features, out_features], in fastest (llama.cpp); the
+    // GQA K/V projections are the non-square [16, 8].
+    b.add_tensor_quantized(
+        "blk.0.attn_q.weight",
+        &[16, 16],
+        GgmlType::Q8_0,
+        &weights(256, 1),
+    )
+    .expect("attn_q");
+    b.add_tensor_quantized(
+        "blk.0.attn_k.weight",
+        &[16, 8],
+        GgmlType::Q4_0,
+        &weights(128, 2),
+    )
+    .expect("attn_k");
+    b.add_tensor_quantized(
+        "blk.0.attn_v.weight",
+        &[16, 8],
+        GgmlType::F16,
+        &weights(128, 3),
+    )
+    .expect("attn_v");
+    b.add_tensor_quantized(
+        "blk.0.attn_output.weight",
+        &[16, 16],
+        GgmlType::TQ2_0,
+        &(0..256).map(|i| (i % 5) as f32 - 2.0).collect::<Vec<f32>>(),
+    )
+    .expect("attn_output");
+    b.add_tensor_quantized(
+        "blk.0.ffn_up.weight",
+        &[16, 32],
+        GgmlType::Q8_0,
+        &weights(512, 4),
+    )
+    .expect("ffn_up");
+    b.add_tensor_quantized(
+        "blk.0.ffn_down.weight",
+        &[32, 16],
+        GgmlType::Q4_0,
+        &weights(512, 5),
+    )
+    .expect("ffn_down");
+    let gguf = dir.join("real.gguf");
+    std::fs::write(&gguf, b.finish().expect("gguf bytes")).expect("writes real.gguf");
+
+    let hw = dir.join("hw.toml");
+    let d = k4core()
+        .args([
+            "design",
+            "--model",
+            gguf.to_str().expect("utf-8 path"),
+            "--tech",
+            repo_file("tech.toml").to_str().expect("utf-8 path"),
+            "--out",
+            hw.to_str().expect("utf-8 path"),
+            "--seq-len",
+            "8",
+            "--pe-rows",
+            "8",
+            "--pe-cols",
+            "8",
+        ])
+        .output()
+        .expect("runs k4core design");
+    assert!(
+        d.status.success(),
+        "design failed: {}\n{}",
+        String::from_utf8_lossy(&d.stderr),
+        String::from_utf8_lossy(&d.stdout)
+    );
+
+    let bin = dir.join("real.k4core-bin");
+    let c = k4core()
+        .args([
+            "compile",
+            "--model",
+            gguf.to_str().expect("utf-8 path"),
+            "--config",
+            hw.to_str().expect("utf-8 path"),
+            "--out",
+            bin.to_str().expect("utf-8 path"),
+            "--seq-len",
+            "8",
+        ])
+        .output()
+        .expect("runs k4core compile");
+    let cstdout = String::from_utf8_lossy(&c.stdout);
+    assert!(
+        c.status.success(),
+        "compile failed: {}\n{cstdout}",
+        String::from_utf8_lossy(&c.stderr)
+    );
+    assert!(
+        cstdout.contains("staged 6/6 weight tensors from the GGUF"),
+        "every weight tensor stages: {cstdout}"
+    );
+
+    // verify: the harness run of the *staged* image is bit-exact against
+    // the image-backed golden.
+    let v = k4core()
+        .args(["verify", "--bundle", bin.to_str().expect("utf-8 path")])
+        .output()
+        .expect("runs k4core verify");
+    let vstdout = String::from_utf8_lossy(&v.stdout);
+    assert!(
+        v.status.success(),
+        "verify failed: {}\n{vstdout}",
+        String::from_utf8_lossy(&v.stderr)
+    );
+    assert!(
+        vstdout.contains("BIT-EXACT"),
+        "the staged GGUF weights run bit-exact: {vstdout}"
+    );
+
+    // serve: the embeddings request answers with exactly the golden's
+    // output on the bundle's staged image.
+    let mut child = k4core()
+        .args(["serve", "--bundle", bin.to_str().expect("utf-8 path")])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawns k4core serve");
+    {
+        let mut stdin = child.stdin.take().expect("stdin");
+        writeln!(stdin, "{{}}").expect("writes the embeddings request");
+    }
+    let served = child.wait_with_output().expect("serve exits at EOF");
+    assert!(
+        served.status.success(),
+        "serve failed: {}\n{}",
+        String::from_utf8_lossy(&served.stderr),
+        String::from_utf8_lossy(&served.stdout)
+    );
+    let served_stdout = String::from_utf8_lossy(&served.stdout);
+    let line = served_stdout
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .expect("a response line");
+    let resp: serde_json::Value = serde_json::from_str(line).expect("response JSON");
+    let got = resp["output"].as_array().expect("output array");
+
+    // The in-process golden on the bundle's staged image.
+    let bundle = k4core_compiler::bundle::Bundle::from_file(&bin).expect("load bundle");
+    let golden = k4core_compiler::golden_run(&bundle.program, &bundle.plan, &bundle.ext_image)
+        .expect("golden");
+    assert_eq!(got.len(), golden.len(), "output length");
+    for (i, (g, w)) in got.iter().zip(golden.iter()).enumerate() {
+        assert_eq!(
+            g.as_i64(),
+            Some(*w as i64),
+            "serve output[{i}] != golden (the staged GGUF weights)"
+        );
+    }
 }

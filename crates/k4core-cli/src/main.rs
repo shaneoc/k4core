@@ -11,6 +11,7 @@
 //! k4core compile --model <model.toml|model.gguf> --config <hw_config.toml>
 //!                --out <model.k4core-bin> [--model-name NAME] [--seq-len N]
 //!     # graph + config -> Bundle (plan + uops + staged image) -> one artifact
+//!     # (.gguf: the requantized tensor weights are staged into the image)
 //! k4core serve --bundle <model.k4core-bin> [--backend auto|jit|interp] [--cap N]
 //!     # line-oriented JSON requests on stdin -> {"output": [...], "cycles": N}
 //!     # on stdout; each request is one cold boot (MBIST + harvest + run)
@@ -224,9 +225,15 @@ fn load_model_graph(path: &Path, name: Option<&str>) -> Result<ModelGraph> {
 }
 
 /// Load a model graph: `.gguf` files go through the GGUF reader (the graph
-/// is extracted from the metadata at `seq_len` token rows), everything else
-/// is a `.toml` model file. Returns the graph and whether it came from GGUF.
-fn load_graph(path: &Path, name: Option<&str>, seq_len: u32) -> Result<(ModelGraph, bool)> {
+/// is extracted from the metadata at `seq_len` token rows, and the parsed
+/// file is returned for weight staging at compile time), everything else
+/// is a `.toml` model file. Returns the graph and the parsed GGUF (when
+/// the model came from one).
+fn load_graph(
+    path: &Path,
+    name: Option<&str>,
+    seq_len: u32,
+) -> Result<(ModelGraph, Option<GgufFile>)> {
     let is_gguf = path
         .extension()
         .and_then(|e| e.to_str())
@@ -242,9 +249,9 @@ fn load_graph(path: &Path, name: Option<&str>, seq_len: u32) -> Result<(ModelGra
         let graph = f
             .extract_model_graph(seq_len)
             .with_context(|| format!("extracting the model graph from {}", path.display()))?;
-        Ok((graph, true))
+        Ok((graph, Some(f)))
     } else {
-        Ok((load_model_graph(path, name)?, false))
+        Ok((load_model_graph(path, name)?, None))
     }
 }
 
@@ -309,7 +316,7 @@ fn cmd_design(
     println!(
         "DSE `{}`{} on `{}`{pin_note}: selected {}x{} PEs, {}+{}+{} KiB SRAM, {}-bit bus",
         graph.name,
-        source_note(gguf, seq_len),
+        source_note(gguf.is_some(), seq_len),
         t.name,
         c.pe_rows,
         c.pe_cols,
@@ -443,27 +450,41 @@ fn cmd_compile(
     let cfg = HwConfig::from_toml(&text)
         .with_context(|| format!("parsing config {}", config.display()))?;
 
-    let bundle = Bundle::compile(&cfg, &graph)
-        .with_context(|| format!("compiling `{}` for the config", graph.name))?;
+    // GGUF models stage their requantized tensors into the image; `.toml`
+    // models keep the seeded golden-consistent staging (doc §5.4).
+    let (bundle, report) = match &gguf {
+        Some(g) => {
+            let (b, r) = Bundle::compile_gguf(&cfg, &graph, g)
+                .with_context(|| format!("compiling `{}` for the config", graph.name))?;
+            (b, Some(r))
+        }
+        None => (
+            Bundle::compile(&cfg, &graph)
+                .with_context(|| format!("compiling `{}` for the config", graph.name))?,
+            None,
+        ),
+    };
     bundle.to_file(out)?;
 
     let out_t = bundle.program.tensor(bundle.program.output)?;
     println!(
         "compile `{}`{}: {} uops, {}-byte off-chip image, output {}x{} -> {}",
         graph.name,
-        source_note(gguf, seq_len),
+        source_note(gguf.is_some(), seq_len),
         bundle.uops.len(),
         bundle.ext_image.len(),
         out_t.rows,
         out_t.cols,
         out.display()
     );
-    if gguf {
-        eprintln!(
-            "note: the bundle image carries the golden-consistent seeded draws; GGUF \
-             tensor weights are not staged into it yet (real-weight staging lands with \
-             the image-aware golden)"
+    if let Some(r) = &report {
+        println!(
+            "  staged {}/{} weight tensors from the GGUF",
+            r.staged, r.total
         );
+        if !r.fallbacks.is_empty() {
+            println!("  kept seeded draws for: {}", r.fallbacks.join(", "));
+        }
     }
     Ok(())
 }
@@ -684,8 +705,9 @@ fn cmd_verify(bundle_path: &Path, backend_flag: Option<&str>, cap: u64) -> Resul
     let bundle = Bundle::from_file(bundle_path)?;
     let backend = resolve_backend(backend_flag)?;
 
-    // The golden reference (the Program is the bundle's recomputed one).
-    let golden = golden_run(&bundle.program)?;
+    // The golden reference: the image-backed golden reads the bundle's
+    // staged image (the seeded draws, or the staged GGUF weights).
+    let golden = golden_run(&bundle.program, &bundle.plan, &bundle.ext_image)?;
 
     let t0 = std::time::Instant::now();
     let (got, stats, actual) = run_bundle(&bundle, backend, cap, None)?;

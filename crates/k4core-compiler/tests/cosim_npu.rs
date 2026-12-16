@@ -262,11 +262,11 @@ fn cosim_graph(tag: &str, graph: &ModelGraph, cfg: &HwConfig) {
     let p = lower(graph).expect("lowers");
     let plan = build_plan(&p, cfg).expect("plans");
     let sched = schedule(&p, &plan, cfg).expect("schedules");
-    let all = golden_run_all(&p).expect("golden");
 
     let ext_len = ((plan.total_bytes as usize) + 63) & !63;
     let mut ext = vec![0u8; ext_len];
     fill_ext(&mut ext, &p, &plan).expect("fills");
+    let all = golden_run_all(&p, &plan, &ext).expect("golden");
     let (expect, mask) = expected_ext(&ext, &p, &plan, cfg, &all, &sched.uops);
 
     let t_plan = t0.elapsed();

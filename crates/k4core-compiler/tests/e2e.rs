@@ -10,7 +10,7 @@ use anyhow::Result;
 use k4core_arch::harness::Harness;
 use k4core_compiler::{
     Domain, MatMul, NO_TENSOR, PrimOp, Program, Tensor, TensorPlan, VecOp, build_plan, fill_ext,
-    golden_run, lower, schedule,
+    golden_run_seeded, lower, schedule,
 };
 use k4core_hdl::word::Word;
 use k4core_ir::microcode::{BANK_A0, DMA_PACK_INT4, DMA_PACK_TERNARY, UopKind, VecKind};
@@ -124,21 +124,21 @@ fn check_output(h: &Harness, p: &Program, c: &HwConfig, golden: &[i32]) -> Resul
 #[test]
 fn e2e_single_matmul_bit_exact() -> Result<()> {
     let (h, p, _s) = run_model(vec![mm(8, 8, 8)])?;
-    let golden = golden_run(&p)?;
+    let golden = golden_run_seeded(&p, &cfg())?;
     check_output(&h, &p, &cfg(), &golden)
 }
 
 #[test]
 fn e2e_two_layer_matmul_bit_exact() -> Result<()> {
     let (h, p, _s) = run_model(vec![mm(8, 8, 8), mm(8, 8, 8)])?;
-    let golden = golden_run(&p)?;
+    let golden = golden_run_seeded(&p, &cfg())?;
     check_output(&h, &p, &cfg(), &golden)
 }
 
 #[test]
 fn e2e_matmul_rmsnorm_bit_exact() -> Result<()> {
     let (h, p, _s) = run_model(vec![mm(8, 8, 8), LayerSpec::RmsNorm { m: 8, n: 8 }])?;
-    let golden = golden_run(&p)?;
+    let golden = golden_run_seeded(&p, &cfg())?;
     check_output(&h, &p, &cfg(), &golden)
 }
 
@@ -148,7 +148,7 @@ fn e2e_matmul_rmsnorm_bit_exact() -> Result<()> {
 #[test]
 fn e2e_matmul_l2norm_bit_exact() -> Result<()> {
     let (h, p, _s) = run_model(vec![mm(8, 8, 8), LayerSpec::L2Norm { m: 8, n: 8 }])?;
-    let golden = golden_run(&p)?;
+    let golden = golden_run_seeded(&p, &cfg())?;
     check_output(&h, &p, &cfg(), &golden)
 }
 
@@ -166,7 +166,7 @@ fn e2e_wide_l2norm_bit_exact() -> Result<()> {
             .any(|u| u.kind == UopKind::LoopBegin && u.len == 8),
         "the wide L2Norm per-row body should roll into one 8-trip loop"
     );
-    let golden = golden_run(&p)?;
+    let golden = golden_run_seeded(&p, &cfg())?;
     check_output(&h, &p, &cfg(), &golden)
 }
 
@@ -186,7 +186,7 @@ fn e2e_wide_rmsnorm_bit_exact() -> Result<()> {
             .any(|u| u.kind == UopKind::LoopBegin && u.len == 8),
         "the wide RmsNorm per-row body should roll into one 8-trip loop"
     );
-    let golden = golden_run(&p)?;
+    let golden = golden_run_seeded(&p, &cfg())?;
     check_output(&h, &p, &cfg(), &golden)
 }
 
@@ -196,7 +196,7 @@ fn e2e_wide_rmsnorm_bit_exact() -> Result<()> {
 #[test]
 fn e2e_wide_rmsnorm_deep_bit_exact() -> Result<()> {
     let (h, p, _s) = run_model(vec![mm(8, 128, 8), LayerSpec::RmsNorm { m: 8, n: 128 }])?;
-    let golden = golden_run(&p)?;
+    let golden = golden_run_seeded(&p, &cfg())?;
     check_output(&h, &p, &cfg(), &golden)
 }
 
@@ -212,7 +212,7 @@ fn e2e_wide_softmax_bit_exact() -> Result<()> {
         !s.uops.iter().any(|u| u.kind == UopKind::LoopBegin),
         "disagreed C/A strides must not roll the wide Softmax body"
     );
-    let golden = golden_run(&p)?;
+    let golden = golden_run_seeded(&p, &cfg())?;
     check_output(&h, &p, &cfg(), &golden)
 }
 
@@ -225,7 +225,7 @@ fn e2e_swiglu_bit_exact() -> Result<()> {
         weight: Precision::Int8,
         act: Precision::Int8,
     }])?;
-    let golden = golden_run(&p)?;
+    let golden = golden_run_seeded(&p, &cfg())?;
     check_output(&h, &p, &cfg(), &golden)
 }
 
@@ -240,7 +240,7 @@ fn e2e_attention_bit_exact() -> Result<()> {
         kv_heads: None,
         rope_dim: None,
     }])?;
-    let golden = golden_run(&p)?;
+    let golden = golden_run_seeded(&p, &cfg())?;
     check_output(&h, &p, &cfg(), &golden)
 }
 
@@ -285,7 +285,7 @@ fn e2e_gdn_bit_exact() -> Result<()> {
         (4, 1, 3, 8),
         "the rolled GDN body is 5 DMAs + 3 computes + 8 vec uops: {body:?}"
     );
-    let golden = golden_run(&p)?;
+    let golden = golden_run_seeded(&p, &cfg())?;
     check_output(&h, &p, &cfg(), &golden)
 }
 
@@ -306,7 +306,7 @@ fn e2e_wide_attention_bit_exact() -> Result<()> {
         kv_heads: None,
         rope_dim: None,
     }])?;
-    let golden = golden_run(&p)?;
+    let golden = golden_run_seeded(&p, &cfg())?;
     check_output(&h, &p, &cfg(), &golden)
 }
 
@@ -317,7 +317,7 @@ fn e2e_wide_attention_bit_exact() -> Result<()> {
 #[test]
 fn e2e_wide_two_layer_bit_exact() -> Result<()> {
     let (h, p, _s) = run_model(vec![mm(8, 16, 8), mm(8, 8, 16)])?;
-    let golden = golden_run(&p)?;
+    let golden = golden_run_seeded(&p, &cfg())?;
     check_output(&h, &p, &cfg(), &golden)
 }
 
@@ -332,7 +332,7 @@ fn e2e_wide_swiglu_bit_exact() -> Result<()> {
         weight: Precision::Int8,
         act: Precision::Int8,
     }])?;
-    let golden = golden_run(&p)?;
+    let golden = golden_run_seeded(&p, &cfg())?;
     check_output(&h, &p, &cfg(), &golden)
 }
 
@@ -344,7 +344,7 @@ fn e2e_wide_swiglu_bit_exact() -> Result<()> {
 #[test]
 fn e2e_wide_matmul_3d_tiled_bit_exact() -> Result<()> {
     let (h, p, _s) = run_model(vec![mm(16, 32, 16)])?;
-    let golden = golden_run(&p)?;
+    let golden = golden_run_seeded(&p, &cfg())?;
     check_output(&h, &p, &cfg(), &golden)
 }
 
@@ -354,7 +354,7 @@ fn e2e_wide_matmul_3d_tiled_bit_exact() -> Result<()> {
 #[test]
 fn e2e_ragged_matmul_3d_tiled_bit_exact() -> Result<()> {
     let (h, p, _s) = run_model(vec![mm(14, 20, 13)])?;
-    let golden = golden_run(&p)?;
+    let golden = golden_run_seeded(&p, &cfg())?;
     check_output(&h, &p, &cfg(), &golden)
 }
 
@@ -366,7 +366,7 @@ fn e2e_ragged_matmul_3d_tiled_bit_exact() -> Result<()> {
 #[test]
 fn e2e_wide_matmul_16x16_bit_exact() -> Result<()> {
     let (h, p, _s) = run_model_with(vec![mm(32, 33, 17)], cfg16())?;
-    let golden = golden_run(&p)?;
+    let golden = golden_run_seeded(&p, &cfg16())?;
     check_output(&h, &p, &cfg16(), &golden)
 }
 
@@ -375,7 +375,7 @@ fn e2e_wide_matmul_16x16_bit_exact() -> Result<()> {
 #[test]
 fn e2e_deep_k_matmul_bit_exact() -> Result<()> {
     let (h, p, _s) = run_model(vec![mm(8, 8, 20)])?;
-    let golden = golden_run(&p)?;
+    let golden = golden_run_seeded(&p, &cfg())?;
     check_output(&h, &p, &cfg(), &golden)
 }
 
@@ -388,7 +388,7 @@ fn e2e_deep_k_matmul_bit_exact() -> Result<()> {
 #[test]
 fn e2e_deep_k_264_two_layer_bit_exact() -> Result<()> {
     let (h, p, _s) = run_model(vec![mm(8, 8, 264), mm(8, 8, 8)])?;
-    let golden = golden_run(&p)?;
+    let golden = golden_run_seeded(&p, &cfg())?;
     check_output(&h, &p, &cfg(), &golden)
 }
 
@@ -416,7 +416,7 @@ fn e2e_defect_injection_harvest_still_exact() -> Result<()> {
     h.start()?;
     h.run_to_halt(1_000_000)?;
     assert_eq!(h.output("selftest_fail")?.as_u64(), 0, "no fatal fault");
-    let golden = golden_run(&p)?;
+    let golden = golden_run_seeded(&p, &cfg())?;
     check_output(&h, &p, &cfg(), &golden)
 }
 
@@ -439,7 +439,7 @@ fn attn(m: u32, d: u32, heads: u32, kv_heads: Option<u32>, rope_dim: Option<u32>
 #[test]
 fn e2e_gqa_attention_bit_exact() -> Result<()> {
     let (h, p, _s) = run_model(vec![attn(8, 8, 4, Some(2), None)])?;
-    let golden = golden_run(&p)?;
+    let golden = golden_run_seeded(&p, &cfg())?;
     check_output(&h, &p, &cfg(), &golden)
 }
 
@@ -454,7 +454,7 @@ fn e2e_relu2ffn_ternary_bit_exact() -> Result<()> {
         weight: Precision::Ternary,
         act: Precision::Int8,
     }])?;
-    let golden = golden_run(&p)?;
+    let golden = golden_run_seeded(&p, &cfg())?;
     check_output(&h, &p, &cfg(), &golden)
 }
 
@@ -486,7 +486,7 @@ fn e2e_packed_ternary_matmul_bit_exact() -> Result<()> {
                 "the W load carries the ternary packing mode"
             );
         }
-        let golden = golden_run(&p)?;
+        let golden = golden_run_seeded(&p, &cfg())?;
         check_output(&h, &p, &cfg(), &golden)?;
     }
     Ok(())
@@ -517,7 +517,7 @@ fn e2e_packed_int4_matmul_bit_exact() -> Result<()> {
             "the W load carries the int4 packing mode"
         );
     }
-    let golden = golden_run(&p)?;
+    let golden = golden_run_seeded(&p, &cfg())?;
     check_output(&h, &p, &cfg(), &golden)
 }
 
@@ -564,7 +564,7 @@ fn e2e_mixed_precision_bit_exact() -> Result<()> {
         flags.contains(&DMA_PACK_TERNARY),
         "the Ternary W load is packed"
     );
-    let golden = golden_run(&p)?;
+    let golden = golden_run_seeded(&p, &cfg())?;
     check_output(&h, &p, &cfg(), &golden)
 }
 
@@ -593,7 +593,7 @@ fn e2e_rope_standalone_full_and_partial_bit_exact() -> Result<()> {
             pos_offset: 3,
         },
     ])?;
-    let golden = golden_run(&p)?;
+    let golden = golden_run_seeded(&p, &cfg())?;
     check_output(&h, &p, &cfg(), &golden)
 }
 
@@ -609,7 +609,7 @@ fn e2e_residual_add_bit_exact() -> Result<()> {
         mm(8, 8, 8),
         LayerSpec::ResidualAdd { slot: 0 },
     ])?;
-    let golden = golden_run(&p)?;
+    let golden = golden_run_seeded(&p, &cfg())?;
     check_output(&h, &p, &cfg(), &golden)
 }
 
@@ -637,7 +637,7 @@ fn e2e_pre_norm_block_gqa_rope_residual_bit_exact() -> Result<()> {
         mm(8, 8, 4),
         LayerSpec::ResidualAdd { slot: 1 },
     ])?;
-    let golden = golden_run(&p)?;
+    let golden = golden_run_seeded(&p, &cfg())?;
     check_output(&h, &p, &cfg(), &golden)
 }
 
@@ -682,7 +682,7 @@ fn e2e_residual_colocation_rowoff_bit_exact() -> Result<()> {
             .any(|u| u.kind == UopKind::DmaStore && u.row_off_a > 0),
         "the lazy A-store must read the co-located tenant at a non-zero row offset"
     );
-    let golden = golden_run(&p)?;
+    let golden = golden_run_seeded(&p, &cfg())?;
     check_output(&h, &p, &cfg(), &golden)
 }
 
@@ -883,7 +883,7 @@ fn e2e_sub_bit_exact() -> Result<()> {
         output: 7,
     };
     let (h, _s) = run_program(&p, &cfg())?;
-    let golden = golden_run(&p)?;
+    let golden = golden_run_seeded(&p, &cfg())?;
     check_output(&h, &p, &cfg(), &golden)
 }
 
@@ -926,7 +926,7 @@ fn e2e_scale_bit_exact() -> Result<()> {
         .expect("the Scale uop");
     assert_eq!(sc.scale_u, 200);
     assert_eq!(sc.shift, 0);
-    let golden = golden_run(&p)?;
+    let golden = golden_run_seeded(&p, &cfg())?;
     check_output(&h, &p, &cfg(), &golden)
 }
 
@@ -980,7 +980,7 @@ fn e2e_conv1d_bit_exact() -> Result<()> {
         output: 6,
     };
     let (h, _s) = run_program(&p, &cfg())?;
-    let golden = golden_run(&p)?;
+    let golden = golden_run_seeded(&p, &cfg())?;
     check_output(&h, &p, &cfg(), &golden)
 }
 
@@ -1029,7 +1029,7 @@ fn e2e_conv1d_k1_inplace_bit_exact() -> Result<()> {
         .find(|u| u.kind == UopKind::VecPost && u.vec_op == VecKind::Conv1D as u8)
         .expect("the Conv1D uop");
     assert_eq!(cv.src, cv.dst, "K=1 in place on the x bank");
-    let golden = golden_run(&p)?;
+    let golden = golden_run_seeded(&p, &cfg())?;
     check_output(&h, &p, &cfg(), &golden)
 }
 

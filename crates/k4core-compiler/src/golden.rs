@@ -10,49 +10,54 @@
 //!   true sign-extended value, so the stored i32 is exactly the word the
 //!   pipe would see (including the Int8-in-C regions, whose words hold the
 //!   Int8 value sign-extended);
-//! - a matmul's B operand is either a weight tensor — drawn from
-//!   `weight_seed(seed, op_index)` exactly as [`fill_ext`] stages the
-//!   off-chip block — or a computed A8 region (the FusedAttention A->W
-//!   re-packs), taken from the program data.
+//! - the run is **image-backed**: [`run`] / [`run_all`] read the model
+//!   input and every weight block straight out of the staged off-chip
+//!   image (`ext`) at the plan's region addresses — the same bytes the
+//!   hardware's DMA loads — so a bundle whose image carries staged GGUF
+//!   weights verifies against exactly those weights. A matmul's B operand
+//!   is either an off-chip weight tensor (read from the image) or a
+//!   computed A8 region (the FusedAttention A->W re-packs), taken from the
+//!   program data;
+//! - [`run_seeded`] / [`run_all_seeded`] are the convenience helpers for
+//!   the `.toml` path: they stage the image with [`fill_ext`] (the seeded
+//!   `weight_draw` blocks + input draws) and delegate, so their results
+//!   are bit-identical to reading a `fill_ext`-staged image.
 
 use anyhow::{Result, bail, ensure};
+use k4core_ir::HwConfig;
 use k4core_ir::Precision;
 use k4core_ir::fp;
 use k4core_ir::microcode::VecKind;
-use k4core_ir::model::pack_weights;
+use k4core_ir::model::{pack_weights, unpack_weights};
 use k4core_ir::rng::XorShift64;
 
 use crate::plan::TensorPlan;
 use crate::program::{Domain, PrimOp, Program, VecOp, flatten_ops};
 
-/// Run the program and return the output tensor's values (row-major i32).
-pub fn run(program: &Program) -> Result<Vec<i32>> {
-    let mut data = run_all(program)?;
-    let out_t = program.tensor(program.output)?;
-    let vals = data
-        .get_mut(program.output as usize)
-        .and_then(std::option::Option::take)
-        .ok_or_else(|| anyhow::anyhow!("output tensor not produced"))?;
-    Ok(vals
-        .into_iter()
-        .take((out_t.rows * out_t.cols) as usize)
-        .collect())
+/// Run the program against the staged off-chip image and return the output
+/// tensor's values (row-major i32). `ext` holds the input draws and the
+/// packed weight blocks at the plan's region addresses (what the hardware
+/// `ext` holds at start); see [`run_seeded`] for the seeded-image path.
+pub fn run(program: &Program, plan: &TensorPlan, ext: &[u8]) -> Result<Vec<i32>> {
+    let mut data = run_all(program, plan, ext)?;
+    take_output(program, &mut data)
 }
 
 /// Run the program and return every produced tensor's final values,
 /// indexed by tensor id (row-major i32). Weight tensors are never
-/// produced (they are only read off-chip) and stay `None`.
+/// produced (they are only read off-chip from the image) and stay `None`.
 ///
 /// The staged off-chip regions of a run hold exactly these values at
 /// halt: a region's final content is the last value stored into it, and
 /// every tile/store of a region lands the corresponding slice of the
 /// tensor's final data.
-pub fn run_all(program: &Program) -> Result<Vec<Option<Vec<i32>>>> {
+pub fn run_all(program: &Program, plan: &TensorPlan, ext: &[u8]) -> Result<Vec<Option<Vec<i32>>>> {
     let mut data: Vec<Option<Vec<i32>>> = vec![None; program.tensors.len()];
 
-    // Model input: seeded Int8 draws, row-major.
+    // Model input: the staged input region (the seeded Int8 draws for a
+    // `fill_ext` image, the bundle embeddings otherwise).
     let in_t = program.tensor(program.input)?;
-    data[in_t.id as usize] = Some(input_values(program)?);
+    data[in_t.id as usize] = Some(input_from_ext(program, plan, ext)?);
 
     for (i, op) in program.ops.iter().enumerate() {
         match op {
@@ -62,12 +67,9 @@ pub fn run_all(program: &Program) -> Result<Vec<Option<Vec<i32>>>> {
                     anyhow::anyhow!("op {i}: matmul A tensor {} not produced", mm.a)
                 })?;
                 let b = if program.tensor(mm.b)?.domain == Domain::W {
-                    // The off-chip block (tensor, b_off) is staged by the
-                    // first op that uses it — the DMA re-reads those same
-                    // bytes for every later user, so the golden must draw
-                    // with that op's seed.
-                    let filler = first_b_consumer(program, mm.b, mm.b_off)?;
-                    weight_draw(program, filler, mm.k, mm.n, mm.weight)
+                    // The off-chip block (tensor, b_off) — the exact bytes
+                    // the DMA W-loads for every consumer.
+                    weight_block_from_ext(plan, ext, mm.b, mm.b_off, mm.weight)?
                 } else {
                     data[mm.b as usize].clone().ok_or_else(|| {
                         anyhow::anyhow!("op {i}: matmul B tensor {} not produced", mm.b)
@@ -100,7 +102,7 @@ pub fn run_all(program: &Program) -> Result<Vec<Option<Vec<i32>>>> {
                 let in2 = (v.in2 != crate::program::NO_TENSOR)
                     .then(|| data[v.in2 as usize].as_ref())
                     .flatten();
-                let o = vec_compute(program, i, v, in1, in2.map(Vec::as_slice))?;
+                let o = vec_compute(program, plan, ext, i, v, in1, in2.map(Vec::as_slice))?;
                 // In-place RoPE over a sub-view of a wider tensor: write
                 // the region back into a copy of the full tensor's data
                 // (every other op's output is exactly the region).
@@ -141,7 +143,7 @@ pub fn run_all(program: &Program) -> Result<Vec<Option<Vec<i32>>>> {
                         data[*c as usize] = Some(vec![0i32; *size]);
                     }
                     for (j, bop) in body.iter().enumerate() {
-                        run_body_op(program, &mut data, i, j, bop, streams, t)?;
+                        run_body_op(program, plan, ext, &mut data, i, j, bop, streams, t)?;
                     }
                 }
             }
@@ -151,12 +153,118 @@ pub fn run_all(program: &Program) -> Result<Vec<Option<Vec<i32>>>> {
     Ok(data)
 }
 
+/// Run the program on a freshly staged seeded image and return the output
+/// tensor's values: `build_plan` -> [`fill_ext`] (the seeded input draws +
+/// `weight_draw` blocks) -> [`run`]. Bit-identical to running the
+/// `fill_ext`-staged image (the `.toml` path and the unit tests).
+pub fn run_seeded(program: &Program, cfg: &HwConfig) -> Result<Vec<i32>> {
+    let mut data = run_all_seeded(program, cfg)?;
+    take_output(program, &mut data)
+}
+
+/// [`run_all`] on a freshly staged seeded image (see [`run_seeded`]).
+pub fn run_all_seeded(program: &Program, cfg: &HwConfig) -> Result<Vec<Option<Vec<i32>>>> {
+    let plan = crate::plan::build_plan(program, cfg)?;
+    let mut ext = vec![0u8; crate::bundle::ext_len(&plan)];
+    fill_ext(&mut ext, program, &plan)?;
+    run_all(program, &plan, &ext)
+}
+
+/// Take the output tensor's values out of a finished `run_all` state.
+fn take_output(program: &Program, data: &mut [Option<Vec<i32>>]) -> Result<Vec<i32>> {
+    let out_t = program.tensor(program.output)?;
+    let vals = data
+        .get_mut(program.output as usize)
+        .and_then(std::option::Option::take)
+        .ok_or_else(|| anyhow::anyhow!("output tensor not produced"))?;
+    Ok(vals
+        .into_iter()
+        .take((out_t.rows * out_t.cols) as usize)
+        .collect())
+}
+
+/// The model input values read from the staged input region: the region's
+/// `rows x cols` Int8 bytes at the region stride (what [`fill_ext`] and
+/// the CLI `stage_input` write).
+fn input_from_ext(program: &Program, plan: &TensorPlan, ext: &[u8]) -> Result<Vec<i32>> {
+    let in_t = program.tensor(program.input)?;
+    let region = plan
+        .region(program.input)
+        .ok_or_else(|| anyhow::anyhow!("plan has no input region"))?;
+    let mut vals = Vec::with_capacity((in_t.rows * in_t.cols) as usize);
+    for r in 0..in_t.rows {
+        for c in 0..in_t.cols {
+            let off = region.ext_addr as usize + r as usize * region.stride as usize + c as usize;
+            let byte = *ext.get(off).ok_or_else(|| {
+                anyhow::anyhow!("input region byte {off} past the {}-byte image", ext.len())
+            })?;
+            vals.push(byte as i8 as i32);
+        }
+    }
+    Ok(vals)
+}
+
+/// The off-chip block `(tensor, b_off)` of a matmul's W operand, unpacked
+/// from the staged image at the plan's block address — the exact bytes the
+/// DMA W-load reads (packed at the tensor's weight precision; HeadSliced
+/// blocks are contiguous at `block_addr`).
+fn weight_block_from_ext(
+    plan: &TensorPlan,
+    ext: &[u8],
+    tensor: u32,
+    b_off: u32,
+    weight: Precision,
+) -> Result<Vec<i32>> {
+    let region = plan
+        .region(tensor)
+        .ok_or_else(|| anyhow::anyhow!("plan has no off-chip region for weight tensor {tensor}"))?;
+    let (rows, cols) = region.w_load_shape(b_off);
+    let base = region.block_addr(b_off) as usize;
+    let need = rows as usize * k4core_ir::packed_row_bytes(cols, weight) as usize;
+    let src = ext.get(base..base + need).ok_or_else(|| {
+        anyhow::anyhow!(
+            "weight block [{base}, {}) past the {}-byte image",
+            base + need,
+            ext.len()
+        )
+    })?;
+    unpack_weights(src, rows, cols, weight)
+}
+
+/// The weights of a W tensor consumed by a vec op (`Conv1D` weights): the
+/// raw Int8 bytes the image stages at the region (what [`fill_ext`] writes
+/// — a W tensor with no matmul consumer keeps the raw byte layout).
+fn vec_weight_from_ext(
+    program: &Program,
+    plan: &TensorPlan,
+    ext: &[u8],
+    tensor: u32,
+) -> Result<Vec<i32>> {
+    let w_t = program.tensor(tensor)?;
+    let region = plan
+        .region(tensor)
+        .ok_or_else(|| anyhow::anyhow!("plan has no off-chip region for weight tensor {tensor}"))?;
+    let mut vals = Vec::with_capacity((w_t.rows * w_t.cols) as usize);
+    for r in 0..w_t.rows {
+        for c in 0..w_t.cols {
+            let off = region.ext_addr as usize + r as usize * region.stride as usize + c as usize;
+            let byte = *ext.get(off).ok_or_else(|| {
+                anyhow::anyhow!("weight byte {off} past the {}-byte image", ext.len())
+            })?;
+            vals.push(byte as i8 as i32);
+        }
+    }
+    Ok(vals)
+}
+
 /// The `m x n` values of one loop-body vec op (doc §5.1): the exact
 /// element-wise formulas of the top-level `Vec` arm, over already-resolved
 /// operand views (a body op resolves them itself — streams at the
 /// iteration's row, unproduced reads as zero).
 fn vec_compute(
     program: &Program,
+    plan: &TensorPlan,
+    ext: &[u8],
     i: usize,
     v: &VecOp,
     in1: &[i32],
@@ -166,9 +274,9 @@ fn vec_compute(
     if v.kind == VecKind::Conv1D {
         // Depthwise causal over the m axis: the per-column delay state
         // spans rows, so the golden computes the whole m x n region at
-        // once. The weights are a W-domain tensor drawn from the first
-        // consumer's seed (the same draw [`fill_ext`] stages).
-        let w = vec_weight_draw(program, v.in2)?;
+        // once. The weights are the raw Int8 bytes the image stages for
+        // the W tensor (the same bytes [`fill_ext`] writes).
+        let w = vec_weight_from_ext(program, plan, ext, v.in2)?;
         o.copy_from_slice(&fp::conv1d(in1, v.m, v.n, &w, u32::from(v.shift)));
     } else {
         for r in 0..v.m {
@@ -346,8 +454,11 @@ fn body_view(
 /// value flow of the top-level `MatMul`/`Vec` arms over the body operand
 /// views (`body_view`), with the stream write-back for a stream `out`.
 /// `i`/`j` are the (loop op, body position) of error messages.
+#[allow(clippy::too_many_arguments)]
 fn run_body_op(
     program: &Program,
+    plan: &TensorPlan,
+    ext: &[u8],
     data: &mut [Option<Vec<i32>>],
     i: usize,
     j: usize,
@@ -363,10 +474,9 @@ fn run_body_op(
             );
             let a = body_view(program, data, streams, t, mm.a, mm.m, mm.k, "matmul A")?;
             let b = if program.tensor(mm.b)?.domain == Domain::W {
-                // The off-chip block is staged by the first consumer in
-                // flattened order (the same draw [`fill_ext`] writes).
-                let filler = first_b_consumer(program, mm.b, mm.b_off)?;
-                weight_draw(program, filler, mm.k, mm.n, mm.weight)
+                // The off-chip block (tensor, b_off) — the exact bytes the
+                // DMA W-loads for every consumer.
+                weight_block_from_ext(plan, ext, mm.b, mm.b_off, mm.weight)?
             } else {
                 body_view(program, data, streams, t, mm.b, mm.k, mm.n, "matmul B")?
             };
@@ -397,7 +507,7 @@ fn run_body_op(
             let in2 = (v.in2 != crate::program::NO_TENSOR)
                 .then(|| body_view(program, data, streams, t, v.in2, v.m, v.n, "vec in2"))
                 .transpose()?;
-            let o = vec_compute(program, i, v, &in1, in2.as_deref())?;
+            let o = vec_compute(program, plan, ext, i, v, &in1, in2.as_deref())?;
             if streams.iter().any(|&s| s == v.out) {
                 // Stream write-back: the row-`t` slice of the region (the
                 // region starts zero — the off-chip A/CSlot fill — and the
@@ -435,7 +545,9 @@ pub fn weight_draw(program: &Program, i: usize, k: u32, n: u32, weight: Precisio
 }
 
 /// The model input values: seeded Int8 draws, row-major — the exact
-/// values [`fill_ext`] stages into the input region and [`run`] consumes.
+/// values [`fill_ext`] stages into the input region (what [`run_seeded`]
+/// consumes and [`Bundle::build`](crate::bundle::Bundle) snapshots as the
+/// embeddings).
 pub fn input_values(program: &Program) -> Result<Vec<i32>> {
     let in_t = program.tensor(program.input)?;
     let mut rng = XorShift64::new(program.seed);
@@ -525,20 +637,6 @@ pub fn fill_ext(ext: &mut [u8], program: &Program, plan: &TensorPlan) -> Result<
     Ok(())
 }
 
-/// The flattened op index that stages the off-chip block `(tensor, b_off)`:
-/// the first matmul referencing it in DFS pre-order (its `weight_draw` is
-/// what `fill_ext` writes).
-fn first_b_consumer(program: &Program, tensor: u32, b_off: u32) -> Result<usize> {
-    for (i, op) in flatten_ops(&program.ops).iter().enumerate() {
-        if let PrimOp::MatMul(mm) = op {
-            if mm.b == tensor && mm.b_off == b_off && program.tensor(mm.b)?.domain == Domain::W {
-                return Ok(i);
-            }
-        }
-    }
-    bail!("weight tensor {tensor} (b_off {b_off}) has no matmul consumer")
-}
-
 /// The weight values of a W tensor consumed by a vec op (`Conv1D`
 /// weights): drawn exactly as [`fill_ext`] stages its region — from the
 /// seed of the first op that references the tensor. A tensor that is
@@ -579,6 +677,27 @@ mod tests {
         }
     }
 
+    /// 8x8 Int8, 1 KiB scratchpads, 64-bit bus, 8 lanes (the compiler e2e
+    /// config): the config [`run_seeded`] stages the seeded image on.
+    fn cfg() -> HwConfig {
+        HwConfig {
+            model: "golden-test".into(),
+            tech: "t".into(),
+            pe_rows: 8,
+            pe_cols: 8,
+            precision: Precision::Int8,
+            weight_sram_kb: 1,
+            act_sram_kb: 1,
+            acc_sram_kb: 1,
+            dma_bus_bits: 64,
+            vector_lanes: 8,
+            fifo_depth: 16,
+            spare_pe_cols: 1,
+            spare_sram_rows: 1,
+            dse: Default::default(),
+        }
+    }
+
     fn mm(m: u32, n: u32, k: u32) -> LayerSpec {
         LayerSpec::MatMul {
             m,
@@ -613,7 +732,7 @@ mod tests {
     #[test]
     fn single_matmul_matches_naive() {
         let p = lower(&graph(vec![mm(8, 8, 8)])).expect("lowers");
-        let got = run(&p).expect("runs");
+        let got = run_seeded(&p, &cfg()).expect("runs");
         let x = input_draws(&p, 8, 8);
         let w = weight_draw(&p, 0, 8, 8, Precision::Int8);
         assert_eq!(got, naive_mm(&x, 8, &w, 8, 8, 8));
@@ -622,7 +741,7 @@ mod tests {
     #[test]
     fn two_matmul_matches_naive() {
         let p = lower(&graph(vec![mm(8, 8, 8), mm(8, 8, 8)])).expect("lowers");
-        let got = run(&p).expect("runs");
+        let got = run_seeded(&p, &cfg()).expect("runs");
         let x = input_draws(&p, 8, 8);
         let c1 = naive_mm(&x, 8, &weight_draw(&p, 0, 8, 8, Precision::Int8), 8, 8, 8);
         // The inserted ScaleShift quantizes with the producer's shift.
@@ -636,7 +755,7 @@ mod tests {
     fn matmul_rmsnorm_matches_naive() {
         let p =
             lower(&graph(vec![mm(8, 8, 8), LayerSpec::RmsNorm { m: 8, n: 8 }])).expect("lowers");
-        let got = run(&p).expect("runs");
+        let got = run_seeded(&p, &cfg()).expect("runs");
         let x = input_draws(&p, 8, 8);
         let c1 = naive_mm(&x, 8, &weight_draw(&p, 0, 8, 8, Precision::Int8), 8, 8, 8);
         // RmsNorm reads the Int8-in-C values: quantize, then sign-extend.
@@ -654,7 +773,7 @@ mod tests {
     #[test]
     fn matmul_l2norm_matches_naive() {
         let p = lower(&graph(vec![mm(8, 8, 8), LayerSpec::L2Norm { m: 8, n: 8 }])).expect("lowers");
-        let got = run(&p).expect("runs");
+        let got = run_seeded(&p, &cfg()).expect("runs");
         let x = input_draws(&p, 8, 8);
         let c1 = naive_mm(&x, 8, &weight_draw(&p, 0, 8, 8, Precision::Int8), 8, 8, 8);
         // L2Norm reads the Int8-in-C values: quantize, then sign-extend.
@@ -678,7 +797,7 @@ mod tests {
             act: Precision::Int8,
         }]))
         .expect("lowers");
-        let got = run(&p).expect("runs");
+        let got = run_seeded(&p, &cfg()).expect("runs");
         // Input is 8x8 (the gate/up matmuls reduce over k=2n=8); the gate
         // and up regions are 8x4.
         let x = input_draws(&p, 8, 8);
@@ -834,7 +953,7 @@ mod tests {
             input: 0,
             output: 7,
         };
-        let got = run(&p).expect("runs");
+        let got = run_seeded(&p, &cfg()).expect("runs");
         let x8 = stream_x8(&p);
         // Ops: 0 mm, 1 SS, 2 Extend, 3 mm, 4 SS, 5 Sub — the second
         // matmul's draw is seeded by op 3.
@@ -876,7 +995,7 @@ mod tests {
                 input: 0,
                 output: 4,
             };
-            let got = run(&p).expect("runs");
+            let got = run_seeded(&p, &cfg()).expect("runs");
             let x8c = stream_x8(&p);
             let want: Vec<i32> = x8c.iter().map(|v| fp::scale8(*v, u)).collect();
             assert_eq!(got, want, "u = {u}");
@@ -919,7 +1038,7 @@ mod tests {
                 input: 0,
                 output: out,
             };
-            let got = run(&p).expect("runs");
+            let got = run_seeded(&p, &cfg()).expect("runs");
             let x8c = stream_x8(&p);
             // Ops: 0 mm, 1 SS, 2 Extend, 3 Conv1D — the weight draw is
             // seeded by the conv op index.
@@ -949,7 +1068,7 @@ mod tests {
             act: Precision::Int8,
         }]))
         .expect("lowers");
-        let got = run(&p).expect("runs");
+        let got = run_seeded(&p, &cfg()).expect("runs");
         let d_h = d / heads;
         let x = input_draws(&p, m, d);
         let proj_shift = fp::shift_to_bits(d, 8);

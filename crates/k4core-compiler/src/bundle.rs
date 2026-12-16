@@ -24,11 +24,11 @@
 //! The `weights` payload is exactly what [`crate::golden::fill_ext`]
 //! writes (the input draws + the `weight_draw` blocks, packed at each
 //! layer's weight precision) — the image is the authoritative weight
-//! source for a run. The format supports staging a GGUF-extracted
-//! bundle's requantized tensors into the same image instead; that lands
-//! together with an image-aware golden (today the golden consumes the
-//! seed draws). Unknown section kinds are skipped on load (forward
-//! compatibility).
+//! source for a run, and the golden reads it back
+//! ([`crate::golden::run`]). [`Bundle::compile_gguf`] stages a GGUF
+//! model's requantized tensors into the same image (the container format
+//! is unchanged; tensors absent from the GGUF keep their seeded draws).
+//! Unknown section kinds are skipped on load (forward compatibility).
 //!
 //! # Load-time checks
 //!
@@ -41,19 +41,33 @@
 
 use std::path::Path;
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
+use k4core_ir::gguf::{GgufFile, requantize};
 use k4core_ir::microcode::{MicroOp, UOP_WORDS};
-use k4core_ir::{HwConfig, ModelGraph};
+use k4core_ir::model::LayerSpec;
+use k4core_ir::{HwConfig, ModelGraph, Precision, pack_weights};
 
 use crate::golden::{fill_ext, input_values};
-use crate::plan::{TensorPlan, build_plan};
-use crate::program::Program;
+use crate::plan::{RegionLayout, TensorPlan, build_plan, weight_precisions};
+use crate::program::{Domain, PrimOp, Program, flatten_ops};
 use crate::scheduler::{Schedule, est_cycles};
 
 /// The bundle magic: the ASCII bytes `K4COREBIN`.
 pub const BUNDLE_MAGIC: [u8; 9] = *b"K4COREBIN";
 /// The only supported bundle version.
 pub const BUNDLE_VERSION: u32 = 1;
+
+/// What [`Bundle::compile_gguf`] staged from the GGUF file.
+#[derive(Debug, Clone, Default)]
+pub struct GgufStageReport {
+    /// The weight tensors staged from the GGUF.
+    pub staged: usize,
+    /// The total weight tensors in the program.
+    pub total: usize,
+    /// The names of the weight tensors that kept their seeded
+    /// `weight_draw` blocks (absent from the GGUF), in tensor-id order.
+    pub fallbacks: Vec<String>,
+}
 
 // Section kinds (u32 tags in the container).
 const SEC_HW_CONFIG: u32 = 1;
@@ -104,6 +118,21 @@ impl Bundle {
         let program = crate::lowering::lower(graph)?;
         let (plan, sched) = crate::Compiler::schedule(&program, cfg)?;
         Bundle::build(cfg, graph, &program, &plan, &sched.uops)
+    }
+
+    /// Compile with GGUF weight staging: [`Bundle::compile`] as usual (the
+    /// image starts as the seeded `fill_ext` staging), then overwrite the
+    /// mapped weight regions with the GGUF's requantized tensors
+    /// ([`stage_gguf_weights`]). Tensors absent from the GGUF keep their
+    /// seeded draws. Returns the bundle and what was staged.
+    pub fn compile_gguf(
+        cfg: &HwConfig,
+        graph: &ModelGraph,
+        gguf: &GgufFile,
+    ) -> Result<(Bundle, GgufStageReport)> {
+        let mut bundle = Bundle::compile(cfg, graph)?;
+        let report = stage_gguf_weights(&mut bundle, gguf)?;
+        Ok((bundle, report))
     }
 
     /// Bundle compiled artifacts: verifies the config/graph/plan/uops,
@@ -336,6 +365,412 @@ impl Bundle {
 }
 
 // ---------------------------------------------------------------------------
+// GGUF weight staging (doc §5.4)
+// ---------------------------------------------------------------------------
+
+/// Where a program weight tensor's weights come from in the GGUF.
+enum GgufSource {
+    /// A standalone tensor whose `dims` must equal `[rows, cols]` — the
+    /// GGUF stores projection weights as `[in_features, out_features]`
+    /// with `in_features` fastest (the llama.cpp convention), so the
+    /// staging path transposes them into the program orientation.
+    Plain(String),
+    /// A part of a merged QKV tensor (`dims = [d, d + 2*kv_d]`), split
+    /// along the output dimension: part 0 = Q (columns `[0, d)`),
+    /// 1 = K (`[d, d + kv_d)`), 2 = V (`[d + kv_d, d + 2*kv_d)`).
+    QkvPart {
+        name: String,
+        part: u8,
+        /// The residual width `d` (the Q part's out width).
+        d: u32,
+        /// The KV width `kv_d = kv_heads * d_head`.
+        kv_d: u32,
+    },
+}
+
+/// One program weight tensor and the GGUF sources to try, in priority
+/// order (the first present in the file wins).
+struct StageSpec {
+    /// The program weight tensor's id.
+    tensor: u32,
+    /// The candidate GGUF sources.
+    candidates: Vec<GgufSource>,
+}
+
+/// The requantized weights of one program weight tensor, in the program
+/// orientation: `rows x cols` row-major (`rows` = k = in_features,
+/// `cols` = n = out_features).
+struct GgufWeights {
+    /// The GGUF tensor the values came from (error messages).
+    source: String,
+    rows: u32,
+    cols: u32,
+    /// Row-major `rows * cols` values, requantized into the tensor's
+    /// weight precision (per-tensor absmax).
+    vals: Vec<i32>,
+}
+
+/// Map the graph's weight layers onto GGUF tensor names (graph order):
+/// each FusedAttention/GatedDeltaNet layer's `wq/wk/wv/wo{li}` <- the
+/// block's `attn_{q,k,v,output}.weight` (with the merged `attn_qkv.weight`
+/// and `attn_out.weight` fallbacks); each Relu2FFN's `wu{li}` <-
+/// `ffn_up.weight` (fallback `ffn_gate.weight`) and `wd{li}` <-
+/// `ffn_down.weight`; each SwiGLU's `wg{li}` <- `ffn_gate.weight` and
+/// `wu{li}` <- `ffn_up.weight`. The block index `i` counts attention and
+/// FFN weight layers in graph order (in the reference block layouts both
+/// equal the `blk.{i}.*` block index).
+fn gguf_weight_mapping(graph: &ModelGraph, program: &Program) -> Result<Vec<StageSpec>> {
+    let find = |name: &str| -> Result<u32> {
+        program
+            .tensors
+            .iter()
+            .find(|t| t.name == name && t.domain == Domain::W)
+            .map(|t| t.id)
+            .ok_or_else(|| anyhow::anyhow!("program has no weight tensor `{name}`"))
+    };
+    let mut out: Vec<StageSpec> = Vec::new();
+    let mut i_attn = 0u32;
+    let mut i_ffn = 0u32;
+    for (li, layer) in graph.layers.iter().enumerate() {
+        match layer {
+            LayerSpec::FusedAttention { .. } | LayerSpec::GatedDeltaNet { .. } => {
+                let b = i_attn;
+                let wq = find(&format!("wq{li}"))?;
+                let wk = find(&format!("wk{li}"))?;
+                // The merged-QKV split points: d = the Q out width,
+                // kv_d = the K out width (the program tensors' cols).
+                let d = program.tensor(wq)?.cols;
+                let kv_d = program.tensor(wk)?.cols;
+                let qkv = |part: u8| GgufSource::QkvPart {
+                    name: format!("blk.{b}.attn_qkv.weight"),
+                    part,
+                    d,
+                    kv_d,
+                };
+                out.push(StageSpec {
+                    tensor: wq,
+                    candidates: vec![GgufSource::Plain(format!("blk.{b}.attn_q.weight")), qkv(0)],
+                });
+                out.push(StageSpec {
+                    tensor: wk,
+                    candidates: vec![GgufSource::Plain(format!("blk.{b}.attn_k.weight")), qkv(1)],
+                });
+                out.push(StageSpec {
+                    tensor: find(&format!("wv{li}"))?,
+                    candidates: vec![GgufSource::Plain(format!("blk.{b}.attn_v.weight")), qkv(2)],
+                });
+                out.push(StageSpec {
+                    tensor: find(&format!("wo{li}"))?,
+                    candidates: vec![
+                        GgufSource::Plain(format!("blk.{b}.attn_output.weight")),
+                        GgufSource::Plain(format!("blk.{b}.attn_out.weight")),
+                    ],
+                });
+                i_attn += 1;
+            }
+            LayerSpec::Relu2FFN { .. } => {
+                let b = i_ffn;
+                out.push(StageSpec {
+                    tensor: find(&format!("wu{li}"))?,
+                    candidates: vec![
+                        GgufSource::Plain(format!("blk.{b}.ffn_up.weight")),
+                        GgufSource::Plain(format!("blk.{b}.ffn_gate.weight")),
+                    ],
+                });
+                out.push(StageSpec {
+                    tensor: find(&format!("wd{li}"))?,
+                    candidates: vec![GgufSource::Plain(format!("blk.{b}.ffn_down.weight"))],
+                });
+                i_ffn += 1;
+            }
+            LayerSpec::SwiGLU { .. } => {
+                let b = i_ffn;
+                out.push(StageSpec {
+                    tensor: find(&format!("wg{li}"))?,
+                    candidates: vec![GgufSource::Plain(format!("blk.{b}.ffn_gate.weight"))],
+                });
+                out.push(StageSpec {
+                    tensor: find(&format!("wu{li}"))?,
+                    candidates: vec![GgufSource::Plain(format!("blk.{b}.ffn_up.weight"))],
+                });
+                i_ffn += 1;
+            }
+            // The remaining layers carry no weight tensors.
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+/// Resolve one [`StageSpec`] against the GGUF: the first candidate present
+/// in the file wins. The dequantized values are validated against the
+/// GGUF orientation convention (`dims = [in, out]`, in fastest),
+/// requantized per-tensor (absmax), and transposed into the program
+/// orientation (row-major `rows x cols`). `None` when no candidate is in
+/// the file (the tensor keeps its seeded draw).
+fn resolve_gguf_tensor(
+    gguf: &GgufFile,
+    program: &Program,
+    spec: &StageSpec,
+    precision: Precision,
+) -> Result<Option<GgufWeights>> {
+    let t = program.tensor(spec.tensor)?;
+    for candidate in &spec.candidates {
+        match candidate {
+            GgufSource::Plain(name) => {
+                let Some(info) = gguf.tensor(name) else {
+                    continue;
+                };
+                let v = gguf.dequantize(info)?;
+                ensure!(
+                    info.dims.len() == 2 && info.dims[0] == t.rows && info.dims[1] == t.cols,
+                    "GGUF tensor `{name}` has dims {:?}, but weight tensor `{}` is {}x{} \
+                     (rows k x cols n) — GGUF projection weights are stored as \
+                     [in_features, out_features] with in_features fastest (the llama.cpp \
+                     convention), and staging transposes them, so the dims must match the \
+                     program tensor",
+                    info.dims,
+                    t.name,
+                    t.rows,
+                    t.cols
+                );
+                let q = requantize(&v, precision);
+                // Storage order: index = i_in + i_out * rows (in fastest);
+                // the program orientation is W[i_in][i_out].
+                let mut vals = vec![0i32; (t.rows * t.cols) as usize];
+                for i in 0..t.rows {
+                    for j in 0..t.cols {
+                        vals[i as usize * t.cols as usize + j as usize] =
+                            q[i as usize + j as usize * t.rows as usize];
+                    }
+                }
+                return Ok(Some(GgufWeights {
+                    source: name.clone(),
+                    rows: t.rows,
+                    cols: t.cols,
+                    vals,
+                }));
+            }
+            GgufSource::QkvPart {
+                name,
+                part,
+                d,
+                kv_d,
+            } => {
+                let Some(info) = gguf.tensor(name) else {
+                    continue;
+                };
+                let total = d + 2 * kv_d;
+                let v = gguf.dequantize(info)?;
+                ensure!(
+                    info.dims.len() == 2 && info.dims[0] == *d && info.dims[1] == total,
+                    "GGUF merged-QKV tensor `{name}` has dims {:?}, expected [{} x {}] \
+                     ([in, out] with in_features fastest; out = d + 2*kv_d = {} + 2*{})",
+                    info.dims,
+                    d,
+                    total,
+                    d,
+                    kv_d
+                );
+                ensure!(
+                    t.rows == *d,
+                    "weight tensor `{}` is {}x{} — the merged-QKV split expects {} rows",
+                    t.name,
+                    t.rows,
+                    t.cols,
+                    d
+                );
+                // Requantize the *whole* merged tensor first (the
+                // per-tensor absmax scale spans Q/K/V, preserving their
+                // relative magnitudes), then split along the output dim:
+                // Q [0, d), K [d, d + kv_d), V [d + kv_d, d + 2*kv_d).
+                let q = requantize(&v, precision);
+                let (lo, width) = match part {
+                    0 => (0, *d),
+                    1 => (*d, *kv_d),
+                    2 => (*d + *kv_d, *kv_d),
+                    other => bail!("QKV part {other} out of range"),
+                };
+                let mut vals = vec![0i32; (*d * width) as usize];
+                for i in 0..*d {
+                    for j in 0..width {
+                        vals[i as usize * width as usize + j as usize] =
+                            q[i as usize + (lo + j) as usize * *d as usize];
+                    }
+                }
+                return Ok(Some(GgufWeights {
+                    source: format!("{name} (part {part})"),
+                    rows: *d,
+                    cols: width,
+                    vals,
+                }));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The packed image patches for one staged weight tensor: `(ext offset,
+/// packed bytes)` per off-chip block — one patch for a `Dense` tensor, one
+/// per consumed block for a `HeadSliced` tensor (column slices for the
+/// Q/K/V projections, row slices for the output projection).
+fn gguf_region_patches(
+    program: &Program,
+    plan: &TensorPlan,
+    tensor: u32,
+    w: &GgufWeights,
+    precision: Precision,
+) -> Result<Vec<(usize, Vec<u8>)>> {
+    let t = program.tensor(tensor)?;
+    let region = plan.region(tensor).ok_or_else(|| {
+        anyhow::anyhow!("plan has no off-chip region for weight tensor `{}`", t.name)
+    })?;
+    ensure!(
+        w.rows == t.rows && w.cols == t.cols,
+        "staged weights for `{}` (from `{}`) are {}x{}, the tensor is {}x{}",
+        t.name,
+        w.source,
+        w.rows,
+        w.cols,
+        t.rows,
+        t.cols
+    );
+    match region.layout {
+        RegionLayout::HeadSliced { .. } => {
+            // The consumed blocks, by their `b_off` (the block's start in
+            // tensor coordinates: a column offset for the Q/K/V
+            // projections, a row offset for the output projection).
+            let mut offs: Vec<u32> = Vec::new();
+            for op in flatten_ops(&program.ops) {
+                if let PrimOp::MatMul(mm) = op {
+                    if mm.b == tensor && !offs.contains(&mm.b_off) {
+                        let (rows, cols) = region.w_load_shape(mm.b_off);
+                        ensure!(
+                            mm.k == rows && mm.n == cols,
+                            "op on `{}`: matmul {}x{} vs the block's {}x{}",
+                            t.name,
+                            mm.k,
+                            mm.n,
+                            rows,
+                            cols
+                        );
+                        offs.push(mm.b_off);
+                    }
+                }
+            }
+            ensure!(
+                !offs.is_empty(),
+                "weight tensor `{}` has no matmul consumer to stage",
+                t.name
+            );
+            let (block_rows, block_cols) = region.w_load_shape(offs[0]);
+            let n_blocks = offs.len() as u64;
+            let col_sliced =
+                t.rows == block_rows && u64::from(t.cols) == n_blocks * u64::from(block_cols);
+            let row_sliced =
+                t.cols == block_cols && u64::from(t.rows) == n_blocks * u64::from(block_rows);
+            ensure!(
+                col_sliced || row_sliced,
+                "weight tensor `{}`: {}x{} does not tile into {} {}x{} blocks",
+                t.name,
+                t.rows,
+                t.cols,
+                n_blocks,
+                block_rows,
+                block_cols
+            );
+            let mut patches = Vec::with_capacity(offs.len());
+            for &b_off in &offs {
+                let mut vals = vec![0i32; (block_rows * block_cols) as usize];
+                for i in 0..block_rows {
+                    for j in 0..block_cols {
+                        vals[i as usize * block_cols as usize + j as usize] = if col_sliced {
+                            w.vals[i as usize * t.cols as usize + (b_off + j) as usize]
+                        } else {
+                            w.vals[(b_off + i) as usize * t.cols as usize + j as usize]
+                        };
+                    }
+                }
+                let mut buf = vec![
+                    0u8;
+                    block_rows as usize
+                        * k4core_ir::packed_row_bytes(block_cols, precision) as usize
+                ];
+                pack_weights(&mut buf, block_rows, &vals, block_cols, precision)?;
+                patches.push((region.block_addr(b_off) as usize, buf));
+            }
+            Ok(patches)
+        }
+        _ => {
+            // Dense: the whole tensor packed at the region stride.
+            let mut buf = vec![
+                0u8;
+                t.rows as usize
+                    * k4core_ir::packed_row_bytes(t.cols, precision) as usize
+            ];
+            pack_weights(&mut buf, t.rows, &w.vals, t.cols, precision)?;
+            Ok(vec![(region.ext_addr as usize, buf)])
+        }
+    }
+}
+
+/// Stage the GGUF weights into the bundle's image (doc §5.4): map each
+/// weight layer to its GGUF source, dequantize -> requantize (per-tensor
+/// absmax) -> transpose to the program orientation -> pack at the plan's
+/// block addresses, and overwrite the seeded image. Tensors absent from
+/// the GGUF keep their seeded `weight_draw` blocks.
+fn stage_gguf_weights(bundle: &mut Bundle, gguf: &GgufFile) -> Result<GgufStageReport> {
+    let precs = weight_precisions(&bundle.program)?;
+    let mapping = gguf_weight_mapping(&bundle.graph, &bundle.program)?;
+    let mut patches: Vec<(usize, Vec<u8>)> = Vec::new();
+    let mut staged_ids: Vec<u32> = Vec::new();
+    for spec in &mapping {
+        let precision = *precs
+            .get(spec.tensor as usize)
+            .ok_or_else(|| anyhow::anyhow!("weight tensor {} out of range", spec.tensor))?;
+        let Some(w) = resolve_gguf_tensor(gguf, &bundle.program, spec, precision)? else {
+            continue;
+        };
+        patches.extend(gguf_region_patches(
+            &bundle.program,
+            &bundle.plan,
+            spec.tensor,
+            &w,
+            precision,
+        )?);
+        staged_ids.push(spec.tensor);
+    }
+    // Apply the patches (bounds-checked against the image).
+    for (off, buf) in patches {
+        ensure!(
+            off + buf.len() <= bundle.ext_image.len(),
+            "staged weight patch [{off}, {}) past the {}-byte image",
+            off + buf.len(),
+            bundle.ext_image.len()
+        );
+        bundle.ext_image[off..off + buf.len()].copy_from_slice(&buf);
+    }
+    let total = bundle
+        .program
+        .tensors
+        .iter()
+        .filter(|t| t.domain == Domain::W)
+        .count();
+    let fallbacks = bundle
+        .program
+        .tensors
+        .iter()
+        .filter(|t| t.domain == Domain::W && !staged_ids.contains(&t.id))
+        .map(|t| t.name.clone())
+        .collect();
+    Ok(GgufStageReport {
+        staged: staged_ids.len(),
+        total,
+        fallbacks,
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Little-endian section reader
 // ---------------------------------------------------------------------------
 
@@ -490,7 +925,7 @@ mod tests {
         h.start().expect("start");
         h.run_to_halt(1_000_000).expect("halts");
 
-        let golden = golden_run(&back.program).expect("golden");
+        let golden = golden_run(&back.program, &back.plan, &back.ext_image).expect("golden");
         let out = back
             .program
             .tensor(back.program.output)

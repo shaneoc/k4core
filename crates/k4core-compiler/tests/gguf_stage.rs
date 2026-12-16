@@ -1,0 +1,537 @@
+//! GGUF weight staging (doc §5.4): `Bundle::compile_gguf` stages a GGUF
+//! model's requantized tensors into the bundle image, and the image-backed
+//! golden reads them back.
+//!
+//! The synthetic files below write tensors in the real llama.cpp
+//! orientation — `dims = [in_features, out_features]` with `in_features`
+//! fastest — and the expected staged bytes are computed here from the
+//! dequantized values with the documented convention spelled out
+//! independently of the staging implementation:
+//!
+//! ```text
+//! W[i_in][i_out] = requantize(dequant)[i_in + i_out * in_features]
+//! ```
+//!
+//! (per-tensor absmax requantize, then the transpose into the program's
+//! `(rows = k = in, cols = n = out)` row-major layout, then the region's
+//! block slicing + packing).
+//!
+//! The model: one block, d=16, 4 heads with GQA (`head_count_kv = 2`, so
+//! the K/V projections are the non-square 16x8), ffn=32, seq_len=8, with
+//! Q8_0 / Q4_0 / TQ2_0 / F16 tensors.
+
+use k4core_compiler::bundle::Bundle;
+use k4core_compiler::{Program, Tensor, build_plan, fill_ext, golden_run, golden_run_seeded};
+use k4core_ir::gguf::{GgmlType, GgufBuilder, GgufFile, MetadataValue, requantize};
+use k4core_ir::model::pack_weights;
+use k4core_ir::{HwConfig, Precision};
+
+/// 8x8 Int8, 1 KiB scratchpads, 64-bit bus, 8 lanes (the compiler e2e
+/// config).
+fn cfg() -> HwConfig {
+    HwConfig {
+        model: "gguf-stage".into(),
+        tech: "t".into(),
+        pe_rows: 8,
+        pe_cols: 8,
+        precision: Precision::Int8,
+        weight_sram_kb: 1,
+        act_sram_kb: 1,
+        acc_sram_kb: 1,
+        dma_bus_bits: 64,
+        vector_lanes: 8,
+        fifo_depth: 16,
+        spare_pe_cols: 1,
+        spare_sram_rows: 1,
+        dse: Default::default(),
+    }
+}
+
+/// Deterministic non-zero f32 values spread over [-125/64, 125/64].
+fn weights(n: usize, salt: u32) -> Vec<f32> {
+    (0..n)
+        .map(|i| {
+            let h = (i as u32)
+                .wrapping_mul(2654435761)
+                .wrapping_add(salt)
+                .rotate_left(13);
+            ((h % 251) as f32 - 125.0) / 64.0
+        })
+        .collect()
+}
+
+/// TQ2_0-friendly values: {-2, -1, 0, +1, +2} (one 256-weight block; the
+/// quantizer's scale is the block absmax, so every non-zero value stays
+/// representable after the round trip).
+fn tq2_values() -> Vec<f32> {
+    (0..256).map(|i| (i % 5) as f32 - 2.0).collect()
+}
+
+/// The metadata KV pairs of the synthetic one-block model.
+fn set_meta(b: &mut GgufBuilder) {
+    b.set_kv("general.architecture", MetadataValue::Str("llama".into()));
+    b.set_kv("llama.block_count", MetadataValue::U32(1));
+    b.set_kv("llama.embedding_length", MetadataValue::U32(16));
+    b.set_kv("llama.feed_forward_length", MetadataValue::U32(32));
+    b.set_kv("llama.attention.head_count", MetadataValue::U32(4));
+    b.set_kv("llama.attention.head_count_kv", MetadataValue::U32(2));
+}
+
+/// The synthetic GGUF with real (in, out)-oriented weights: d=16, 4 heads,
+/// kv_heads=2 (attn_k/v are the non-square [16, 8]), ffn=32.
+fn synth_gguf() -> GgufFile {
+    let mut b = GgufBuilder::new();
+    set_meta(&mut b);
+    // dims = [in_features, out_features], in fastest (llama.cpp).
+    b.add_tensor_quantized(
+        "blk.0.attn_q.weight",
+        &[16, 16],
+        GgmlType::Q8_0,
+        &weights(256, 1),
+    )
+    .expect("attn_q");
+    b.add_tensor_quantized(
+        "blk.0.attn_k.weight",
+        &[16, 8],
+        GgmlType::Q4_0,
+        &weights(128, 2),
+    )
+    .expect("attn_k");
+    b.add_tensor_quantized(
+        "blk.0.attn_v.weight",
+        &[16, 8],
+        GgmlType::F16,
+        &weights(128, 3),
+    )
+    .expect("attn_v");
+    b.add_tensor_quantized(
+        "blk.0.attn_output.weight",
+        &[16, 16],
+        GgmlType::TQ2_0,
+        &tq2_values(),
+    )
+    .expect("attn_output");
+    b.add_tensor_quantized(
+        "blk.0.ffn_up.weight",
+        &[16, 32],
+        GgmlType::Q8_0,
+        &weights(512, 4),
+    )
+    .expect("ffn_up");
+    b.add_tensor_quantized(
+        "blk.0.ffn_down.weight",
+        &[32, 16],
+        GgmlType::Q4_0,
+        &weights(512, 5),
+    )
+    .expect("ffn_down");
+    GgufFile::parse(&b.finish().expect("gguf bytes")).expect("parses")
+}
+
+fn tensor<'a>(program: &'a Program, name: &str) -> &'a Tensor {
+    program
+        .tensors
+        .iter()
+        .find(|t| t.name == name)
+        .unwrap_or_else(|| panic!("no tensor `{name}`"))
+}
+
+/// The requantized program-orientation matrix of a dequantized GGUF
+/// tensor: `W[i][j] = q[i + j * rows]` (the [in, out] storage transposed
+/// into the program's (rows = in, cols = out) row-major layout).
+fn program_matrix(gguf: &GgufFile, name: &str, rows: u32, cols: u32) -> Vec<i32> {
+    let deq = gguf
+        .dequantize_named(name)
+        .expect("dequantizes")
+        .expect("tensor present");
+    let q = requantize(&deq, Precision::Int8);
+    let mut vals = vec![0i32; (rows * cols) as usize];
+    for i in 0..rows {
+        for j in 0..cols {
+            vals[i as usize * cols as usize + j as usize] =
+                q[i as usize + j as usize * rows as usize];
+        }
+    }
+    vals
+}
+
+/// The packed bytes of a `rows x cols` Int8 block.
+fn packed(rows: u32, cols: u32, vals: &[i32]) -> Vec<u8> {
+    let mut buf =
+        vec![0u8; rows as usize * k4core_ir::packed_row_bytes(cols, Precision::Int8) as usize];
+    pack_weights(&mut buf, rows, vals, cols, Precision::Int8).expect("packs");
+    buf
+}
+
+/// Full staging: every mapped tensor is in the file, the staged bytes are
+/// exactly `pack(requantize(transpose(dequant)))` at the plan's block
+/// addresses, and the image-backed golden runs on them.
+#[test]
+fn gguf_weights_stage_bit_exact() {
+    let gguf = synth_gguf();
+    let graph = gguf.extract_model_graph(8).expect("graph");
+    let (bundle, report) = Bundle::compile_gguf(&cfg(), &graph, &gguf).expect("compile_gguf");
+    assert_eq!(report.staged, 6, "all six weight tensors stage");
+    assert_eq!(report.total, 6);
+    assert!(report.fallbacks.is_empty(), "{:?}", report.fallbacks);
+
+    let program = &bundle.program;
+    let plan = &bundle.plan;
+
+    // wq2: HeadSliced, column-sliced (d x d_h) blocks, one per query head;
+    // block h = W_q[:, h*4 .. h*4+4] packed at block_addr(h*4).
+    let wq = tensor(program, "wq2");
+    let region = plan.region(wq.id).expect("wq2 region");
+    let wq_vals = program_matrix(&gguf, "blk.0.attn_q.weight", 16, 16);
+    for h in 0..4u32 {
+        let mut block = vec![0i32; 16 * 4];
+        for i in 0..16u32 {
+            for j in 0..4u32 {
+                block[i as usize * 4 + j as usize] =
+                    wq_vals[i as usize * 16 + (h * 4 + j) as usize];
+            }
+        }
+        let want = packed(16, 4, &block);
+        let base = region.block_addr(h * 4) as usize;
+        assert_eq!(
+            &bundle.ext_image[base..base + want.len()],
+            &want[..],
+            "wq2 head block {h}"
+        );
+    }
+
+    // wk2/wv2: GQA — kv_heads=2 column-sliced (16 x 4) blocks.
+    for (name, gguf_name) in [
+        ("wk2", "blk.0.attn_k.weight"),
+        ("wv2", "blk.0.attn_v.weight"),
+    ] {
+        let t = tensor(program, name);
+        let region = plan.region(t.id).expect("region");
+        let vals = program_matrix(&gguf, gguf_name, 16, 8);
+        for kv in 0..2u32 {
+            let mut block = vec![0i32; 16 * 4];
+            for i in 0..16u32 {
+                for j in 0..4u32 {
+                    block[i as usize * 4 + j as usize] =
+                        vals[i as usize * 8 + (kv * 4 + j) as usize];
+                }
+            }
+            let want = packed(16, 4, &block);
+            let base = region.block_addr(kv * 4) as usize;
+            assert_eq!(
+                &bundle.ext_image[base..base + want.len()],
+                &want[..],
+                "{name} kv block {kv}"
+            );
+        }
+    }
+
+    // wo2: HeadSliced, row-sliced (d_h x d) blocks; block h =
+    // W_o[h*4 .. h*4+4, :] (the per-head input-feature slice).
+    let wo = tensor(program, "wo2");
+    let region = plan.region(wo.id).expect("wo2 region");
+    let wo_vals = program_matrix(&gguf, "blk.0.attn_output.weight", 16, 16);
+    for h in 0..4u32 {
+        let mut block = vec![0i32; 4 * 16];
+        for i in 0..4u32 {
+            for j in 0..16u32 {
+                block[i as usize * 16 + j as usize] =
+                    wo_vals[(h * 4 + i) as usize * 16 + j as usize];
+            }
+        }
+        let want = packed(4, 16, &block);
+        let base = region.block_addr(h * 4) as usize;
+        assert_eq!(
+            &bundle.ext_image[base..base + want.len()],
+            &want[..],
+            "wo2 head block {h}"
+        );
+    }
+
+    // wu6/wd6: Dense (the FFN up/down projections), whole-tensor pack.
+    for (name, gguf_name, rows, cols) in [
+        ("wu6", "blk.0.ffn_up.weight", 16u32, 32u32),
+        ("wd6", "blk.0.ffn_down.weight", 32u32, 16u32),
+    ] {
+        let t = tensor(program, name);
+        let region = plan.region(t.id).expect("region");
+        let want = packed(rows, cols, &program_matrix(&gguf, gguf_name, rows, cols));
+        let base = region.ext_addr as usize;
+        assert_eq!(
+            &bundle.ext_image[base..base + want.len()],
+            &want[..],
+            "{name}"
+        );
+    }
+
+    // The image-backed golden runs on the staged image (the harness
+    // bit-exactness is the CLI e2e's job; here the image simply executes).
+    let out = golden_run(&bundle.program, &bundle.plan, &bundle.ext_image).expect("golden");
+    let out_t = bundle
+        .program
+        .tensor(bundle.program.output)
+        .expect("output");
+    assert_eq!(out.len(), (out_t.rows * out_t.cols) as usize);
+    // The staged weights actually changed the run (vs the seeded draws).
+    let seeded = golden_run_seeded(&bundle.program, &cfg()).expect("seeded golden");
+    assert_ne!(out, seeded, "the staged weights change the output");
+}
+
+/// A metadata-only GGUF stages nothing: every tensor keeps its seeded
+/// draw, and the image is exactly the plain `Bundle::compile` staging.
+#[test]
+fn gguf_metadata_only_keeps_seeded_draws() {
+    let mut b = GgufBuilder::new();
+    set_meta(&mut b);
+    let gguf = GgufFile::parse(&b.finish().expect("gguf bytes")).expect("parses");
+    let graph = gguf.extract_model_graph(8).expect("graph");
+
+    let (bundle, report) = Bundle::compile_gguf(&cfg(), &graph, &gguf).expect("compile_gguf");
+    assert_eq!(report.staged, 0);
+    assert_eq!(report.total, 6);
+    assert_eq!(report.fallbacks.len(), 6, "{:?}", report.fallbacks);
+    let seeded = Bundle::compile(&cfg(), &graph).expect("seeded compile");
+    assert_eq!(bundle.ext_image, seeded.ext_image);
+}
+
+/// A partial GGUF stages the tensors it carries and keeps the seeded draws
+/// for the rest (the region bytes of a fallback tensor are untouched).
+#[test]
+fn gguf_partial_falls_back_per_tensor() {
+    let mut b = GgufBuilder::new();
+    set_meta(&mut b);
+    b.add_tensor_quantized(
+        "blk.0.attn_q.weight",
+        &[16, 16],
+        GgmlType::Q8_0,
+        &weights(256, 1),
+    )
+    .expect("attn_q");
+    b.add_tensor_quantized(
+        "blk.0.ffn_up.weight",
+        &[16, 32],
+        GgmlType::Q8_0,
+        &weights(512, 4),
+    )
+    .expect("ffn_up");
+    let gguf = GgufFile::parse(&b.finish().expect("gguf bytes")).expect("parses");
+    let graph = gguf.extract_model_graph(8).expect("graph");
+
+    let (bundle, report) = Bundle::compile_gguf(&cfg(), &graph, &gguf).expect("compile_gguf");
+    assert_eq!(report.staged, 2);
+    assert_eq!(report.total, 6);
+    let mut fallbacks = report.fallbacks.clone();
+    fallbacks.sort();
+    assert_eq!(fallbacks, vec!["wd6", "wk2", "wo2", "wv2"], "{fallbacks:?}");
+
+    // The staged tensors match the full-file staging ...
+    let full = Bundle::compile_gguf(&cfg(), &graph, &synth_gguf()).expect("full staging");
+    for name in ["wq2", "wu6"] {
+        let t = tensor(&bundle.program, name);
+        let region = bundle.plan.region(t.id).expect("region");
+        let (a, bimg) = (&bundle.ext_image, &full.0.ext_image);
+        let size = region.size() as usize;
+        assert_eq!(
+            a[region.ext_addr as usize..region.ext_addr as usize + size],
+            bimg[region.ext_addr as usize..region.ext_addr as usize + size],
+            "{name} matches the full staging"
+        );
+    }
+    // ... and the fallback tensors keep the seeded image's bytes.
+    let seeded = Bundle::compile(&cfg(), &graph).expect("seeded compile");
+    for name in ["wk2", "wv2", "wo2", "wd6"] {
+        let t = tensor(&bundle.program, name);
+        let region = bundle.plan.region(t.id).expect("region");
+        let size = region.size() as usize;
+        assert_eq!(
+            bundle.ext_image[region.ext_addr as usize..region.ext_addr as usize + size],
+            seeded.ext_image[region.ext_addr as usize..region.ext_addr as usize + size],
+            "{name} keeps the seeded draw"
+        );
+    }
+}
+
+/// A merged `attn_qkv.weight` (plus the `attn_out.weight` naming variant)
+/// stages q/k/v by splitting the merged tensor along the output dimension
+/// and wo from the fallback name.
+#[test]
+fn gguf_merged_qkv_and_attn_out_fallback() {
+    let d = 16u32;
+    let kv_d = 8u32;
+    let mut b = GgufBuilder::new();
+    set_meta(&mut b);
+    // [in, out] = [d, d + 2*kv_d], split q | k | v along the output dim.
+    b.add_tensor_quantized(
+        "blk.0.attn_qkv.weight",
+        &[d, d + 2 * kv_d],
+        GgmlType::Q8_0,
+        &weights(((d + 2 * kv_d) * d) as usize, 9),
+    )
+    .expect("attn_qkv");
+    b.add_tensor_quantized(
+        "blk.0.attn_out.weight",
+        &[d, d],
+        GgmlType::Q8_0,
+        &weights(256, 10),
+    )
+    .expect("attn_out");
+    let gguf = GgufFile::parse(&b.finish().expect("gguf bytes")).expect("parses");
+    let graph = gguf.extract_model_graph(8).expect("graph");
+
+    let (bundle, report) = Bundle::compile_gguf(&cfg(), &graph, &gguf).expect("compile_gguf");
+    assert_eq!(report.staged, 4, "q/k/v from the split + wo");
+    assert_eq!(
+        report.fallbacks,
+        vec!["wu6", "wd6"],
+        "{:?}",
+        report.fallbacks
+    );
+
+    // The requantized *whole* merged tensor (the per-tensor absmax scale
+    // spans Q/K/V), split along the output dimension.
+    let deq = gguf
+        .dequantize_named("blk.0.attn_qkv.weight")
+        .expect("dequantizes")
+        .expect("present");
+    let q = requantize(&deq, Precision::Int8);
+    let merged = |i: u32, out: u32| q[i as usize + out as usize * d as usize];
+
+    let program = &bundle.program;
+    let plan = &bundle.plan;
+    // wq2: column slice [0, d) of the merged output dim.
+    let wq = tensor(program, "wq2");
+    let region = plan.region(wq.id).expect("wq2 region");
+    for h in 0..4u32 {
+        let mut block = vec![0i32; 16 * 4];
+        for i in 0..16u32 {
+            for j in 0..4u32 {
+                block[i as usize * 4 + j as usize] = merged(i, h * 4 + j);
+            }
+        }
+        let want = packed(16, 4, &block);
+        let base = region.block_addr(h * 4) as usize;
+        assert_eq!(
+            &bundle.ext_image[base..base + want.len()],
+            &want[..],
+            "wq2 block {h}"
+        );
+    }
+    // wk2: column slice [d, d + kv_d).
+    let wk = tensor(program, "wk2");
+    let region = plan.region(wk.id).expect("wk2 region");
+    for kv in 0..2u32 {
+        let mut block = vec![0i32; 16 * 4];
+        for i in 0..16u32 {
+            for j in 0..4u32 {
+                block[i as usize * 4 + j as usize] = merged(i, d + kv * 4 + j);
+            }
+        }
+        let want = packed(16, 4, &block);
+        let base = region.block_addr(kv * 4) as usize;
+        assert_eq!(
+            &bundle.ext_image[base..base + want.len()],
+            &want[..],
+            "wk2 block {kv}"
+        );
+    }
+    // wv2: column slice [d + kv_d, d + 2*kv_d).
+    let wv = tensor(program, "wv2");
+    let region = plan.region(wv.id).expect("wv2 region");
+    for kv in 0..2u32 {
+        let mut block = vec![0i32; 16 * 4];
+        for i in 0..16u32 {
+            for j in 0..4u32 {
+                block[i as usize * 4 + j as usize] = merged(i, d + kv_d + kv * 4 + j);
+            }
+        }
+        let want = packed(16, 4, &block);
+        let base = region.block_addr(kv * 4) as usize;
+        assert_eq!(
+            &bundle.ext_image[base..base + want.len()],
+            &want[..],
+            "wv2 block {kv}"
+        );
+    }
+    // wo2 from `attn_out.weight`: row-sliced blocks.
+    let wo = tensor(program, "wo2");
+    let region = plan.region(wo.id).expect("wo2 region");
+    let wo_vals = program_matrix(&gguf, "blk.0.attn_out.weight", 16, 16);
+    for h in 0..4u32 {
+        let mut block = vec![0i32; 4 * 16];
+        for i in 0..4u32 {
+            for j in 0..16u32 {
+                block[i as usize * 16 + j as usize] =
+                    wo_vals[(h * 4 + i) as usize * 16 + j as usize];
+            }
+        }
+        let want = packed(4, 16, &block);
+        let base = region.block_addr(h * 4) as usize;
+        assert_eq!(
+            &bundle.ext_image[base..base + want.len()],
+            &want[..],
+            "wo2 block {h}"
+        );
+    }
+}
+
+/// A GGUF tensor whose dims disagree with the program tensor's orientation
+/// is a hard error (the [in, out] convention is unconditional).
+#[test]
+fn gguf_orientation_mismatch_is_rejected() {
+    let mut b = GgufBuilder::new();
+    set_meta(&mut b);
+    // attn_q written in the PyTorch (out, in) orientation — 8x16 instead
+    // of the required 16x16 ... a non-square mismatch on a square tensor
+    // is caught by the dims check.
+    b.add_tensor_quantized(
+        "blk.0.attn_q.weight",
+        &[8, 16],
+        GgmlType::Q8_0,
+        &weights(128, 1),
+    )
+    .expect("attn_q");
+    let gguf = GgufFile::parse(&b.finish().expect("gguf bytes")).expect("parses");
+    let graph = gguf.extract_model_graph(8).expect("graph");
+    let err = Bundle::compile_gguf(&cfg(), &graph, &gguf)
+        .expect_err("dims mismatch")
+        .to_string();
+    assert!(
+        err.contains("attn_q.weight") && err.contains("dims"),
+        "{err}"
+    );
+
+    // The transposed (non-square) K projection: [8, 16] instead of [16, 8].
+    let mut b = GgufBuilder::new();
+    set_meta(&mut b);
+    b.add_tensor_quantized(
+        "blk.0.attn_k.weight",
+        &[8, 16],
+        GgmlType::Q4_0,
+        &weights(128, 2),
+    )
+    .expect("attn_k");
+    let gguf = GgufFile::parse(&b.finish().expect("gguf bytes")).expect("parses");
+    let graph = gguf.extract_model_graph(8).expect("graph");
+    let err = Bundle::compile_gguf(&cfg(), &graph, &gguf)
+        .expect_err("dims mismatch")
+        .to_string();
+    assert!(
+        err.contains("attn_k.weight") && err.contains("dims"),
+        "{err}"
+    );
+}
+
+/// The seeded staging and the image-backed golden agree: `fill_ext` +
+/// `golden::run` reproduce `golden::run_seeded` exactly (the invariant
+/// every staged-bundle run relies on).
+#[test]
+fn seeded_image_matches_run_seeded() {
+    let graph = synth_gguf().extract_model_graph(8).expect("graph");
+    let program = k4core_compiler::lower(&graph).expect("lowers");
+    let plan = build_plan(&program, &cfg()).expect("plans");
+    let mut ext = vec![0u8; k4core_compiler::ext_len(&plan)];
+    fill_ext(&mut ext, &program, &plan).expect("fills");
+    let via_image = golden_run(&program, &plan, &ext).expect("image golden");
+    let seeded = golden_run_seeded(&program, &cfg()).expect("seeded golden");
+    assert_eq!(via_image, seeded);
+}

@@ -51,6 +51,18 @@
 //! Quantized tensors must have a number of elements divisible by their
 //! block size (llama.cpp pads at quantization time); anything else is a
 //! parse error.
+//!
+//! # Weight orientation
+//!
+//! Real llama.cpp/GGUF files store projection weights as
+//! `dims = [in_features, out_features]` with `in_features` fastest (the
+//! ggml `mul_mat` contract reduces along `ne[0]`; the HF->GGUF conversion
+//! transposes the PyTorch `(out, in)` weights). This reader stays
+//! format-faithful — `dequantize` returns the values in storage order
+//! (`dims[0]` fastest) and makes no orientation claim — the conversion
+//! into the k4core program layout lives at the staging boundary
+//! (`k4core-compiler`'s `Bundle::compile_gguf`: validate the dims,
+//! transpose, requantize, pack; doc §5.4/§7).
 
 use std::collections::HashMap;
 use std::path::Path;

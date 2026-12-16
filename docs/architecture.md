@@ -1494,17 +1494,23 @@ rolled wide row sums to the same per-row cost; Transpose `m·n`; A-load
 ### 5.3 Golden reference — `golden::run`
 
 A Rust interpreter over `Program` (the exact `ir::fp` formulas, i64
-intermediates). Inputs and weights are drawn from `ir::rng` by tensor id /
-Program op index — `golden::run(&Program) -> Vec<i32>` (the output tensor's
-i32 words) is what every e2e test compares against bit-for-bit, and
-`golden::fill_ext` writes the input/weight regions into offchip memory at
-the plan's offsets for the simulator. A `PrimOp::Loop` runs its `body`
-`count` times, re-shaping each stream tensor's region row `t` (a flat
-`cols`-element slice) into the consuming op's view (a body `MatMul`
-operand to `m·k`/`k·n`, a body `Vec` operand to `m·n`, both required to
-equal `cols`). Two loop rules keep the golden in lock-step with the
-scheduler's frame: (1) a body `MatMul` with a **non-stream** `c` is
-**fresh every iteration** — the interpreter resets the C output before
+intermediates). The run is **image-backed**: `golden::run(&Program,
+&TensorPlan, &[u8]) -> Vec<i32>` reads the model input and every weight
+block straight out of the staged off-chip image — the same bytes the
+hardware's DMA loads, at the plan's region addresses (packed weight
+blocks unpacked at the tensor's precision, HeadSliced blocks at their
+`block_addr`) — so a bundle whose image carries staged GGUF weights
+(doc §5.4) verifies against exactly those weights.
+`golden::run_seeded(&Program, &HwConfig)` is the convenience path for the
+`.toml` flow: it stages the image with `golden::fill_ext` (the seeded
+`ir::rng` draws by tensor id / Program op index) and delegates, and is
+what every e2e test compares against bit-for-bit. A `PrimOp::Loop` runs
+its `body` `count` times, re-shaping each stream tensor's region row `t`
+(a flat `cols`-element slice) into the consuming op's view (a body
+`MatMul` operand to `m·k`/`k·n`, a body `Vec` operand to `m·n`, both
+required to equal `cols`). Two loop rules keep the golden in lock-step
+with the scheduler's frame: (1) a body `MatMul` with a **non-stream** `c`
+is **fresh every iteration** — the interpreter resets the C output before
 each iteration's body (the zero-accumulation contract, doc §5.2; the
 hardware zero-accumulates the body C at iteration 0's launch and the
 frame's per-iteration relaunch), so accumulation is only *within* one
@@ -1533,12 +1539,17 @@ sections   count x (kind u32 | byte_len u64 | payload)
 
 The `weights` payload is exactly what `golden::fill_ext` stages (input
 draws + `weight_draw` blocks, packed per layer) — the image is the
-authoritative weight source for a run. The format supports staging a
-GGUF-extracted bundle's requantized tensors into the same image instead;
-that lands together with an image-aware golden (today the golden consumes
-the seed draws, so the CLI stages the golden-consistent image for both
-model sources — doc §7). The
-`Program` is **not** stored (it is a pure function of the graph): the
+authoritative weight source for a run, and the image-backed golden
+(doc §5.3) reads it back. `Bundle::compile_gguf` stages a GGUF model's
+requantized tensors into the same image (the mapping and the orientation
+conversion are doc §7): each mapped weight tensor is dequantized,
+requantized per-tensor (absmax), transposed from the GGUF's
+`[in_features, out_features]` orientation into the program's
+`(rows = k, cols = n)` row-major layout, and packed at the plan's block
+addresses (HeadSliced tensors split into their per-head blocks); tensors
+absent from the file keep their seeded draws. The container format is
+unchanged. The `Program` is **not** stored (it is a pure function of the
+graph): the
 loader recomputes it via `lower` and verifies the stored plan against
 `build_plan(program, cfg)`, re-decodes and verifies the uop stream
 (`Schedule::verify`), and bounds-checks every section against the
@@ -1665,6 +1676,7 @@ k4core generate --config <hw_config.toml> --out-dir <build_rtl/> [--uops N]
 k4core compile --model <model.toml|model.gguf> --config <hw_config.toml>
                --out <model.k4core-bin> [--model-name NAME] [--seq-len N]
     # graph + config -> Bundle (plan + uops + staged image, doc §5.4)
+    # (.gguf: the requantized tensor weights are staged into the image)
 k4core serve --bundle <model.k4core-bin> [--backend auto|jit|interp] [--cap N]
     # line-oriented JSON requests on stdin -> {"output": [...], "cycles": N}
     # on stdout; each request is one cold boot (MBIST + harvest + run)
@@ -1675,19 +1687,38 @@ k4core verify --bundle <model.k4core-bin> [--backend ...] [--cap N]   (hidden)
 `design` flow: load model+tech (`.toml` or `.gguf`) -> `dse::explore` with
 the optional `HwConstraints` pins -> write the config + reports.
 `compile` flow: load model+config -> `Bundle::compile` (lower -> plan ->
-schedule -> stage the off-chip image) -> one `.k4core-bin` artifact.
-`verify` flow: load bundle -> `golden::run` -> `Harness::run_to_halt` ->
+schedule -> stage the off-chip image; `.gguf`: `Bundle::compile_gguf`
+additionally stages the requantized tensor weights) -> one
+`.k4core-bin` artifact.
+`verify` flow: load bundle -> `golden::run` (the image-backed golden over
+the bundle's staged image, doc §5.3) -> `Harness::run_to_halt` ->
 compare the output tensor bit-for-bit -> report (cycles, DSE prediction,
 utilization, DMA/SRAM/MAC counters). Mismatch = hard error with the first
 diverging offset. `serve`/`verify` pick their cycle-sim backend from
 `--backend`, falling back to `K4CORE_SIM_BACKEND` (`auto` default).
 
-The GGUF weight staging note: a bundle's `weights` section is the
-authoritative weight source for a run, but the golden consumes the
-seed-drawn weights (`golden::weight_draw`), so the CLI stages the
-golden-consistent image for both model sources today — staging the
-requantized GGUF tensors into the image lands together with an
-image-aware golden.
+GGUF weight staging: a bundle's `weights` section is the authoritative
+weight source for a run, and for a `.gguf` model `compile` stages the
+requantized tensors into it (`Bundle::compile_gguf`), printing a
+`staged N/M weight tensors from the GGUF` summary (the fallback list when
+some tensors are absent). The mapping: each block's `wq/wk/wv/wo` <-
+`blk.{i}.attn_{q,k,v,output}.weight` (fallbacks: the merged
+`attn_qkv.weight`, split along the output dimension into q | k | v, and
+`attn_out.weight`); `Relu2FFN`'s `wu/wd` <- `ffn_up.weight` (fallback
+`ffn_gate.weight`) + `ffn_down.weight`; `SwiGLU`'s `wg/wu` <-
+`ffn_gate.weight` + `ffn_up.weight`; the block index `i` counts attention
+and FFN weight layers in graph order. GGUF projection weights are stored
+as `dims = [in_features, out_features]` with `in_features` fastest (the
+llama.cpp convention — `ir::gguf` stays format-faithful and returns the
+values in storage order); staging validates the dims against the program
+tensor (hard error on mismatch — the convention is unconditional),
+requantizes per-tensor (absmax, so the relative magnitudes across heads /
+Q|K|V are preserved), and transposes into the program's
+`(rows = k, cols = n)` row-major layout, splitting HeadSliced tensors
+into their per-head blocks. Tensors absent from the file keep their
+seeded `weight_draw` blocks, and `verify` checks the run against the
+image-backed golden — so a staged bundle is bit-exact against exactly the
+weights it carries.
 
 ---
 
