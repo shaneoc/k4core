@@ -259,7 +259,7 @@ fn pre_norm_block() -> ModelGraph {
 
 fn cosim_graph(tag: &str, graph: &ModelGraph, cfg: &HwConfig) {
     let t0 = std::time::Instant::now();
-    let p = lower(graph).expect("lowers");
+    let p = lower(graph, cfg).expect("lowers");
     let plan = build_plan(&p, cfg).expect("plans");
     let sched = schedule(&p, &plan, cfg).expect("schedules");
 

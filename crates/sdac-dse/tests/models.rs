@@ -29,11 +29,12 @@ fn transformer_block_dse() {
     let t = tech(4.0);
 
     let r = explore(model, &t, None).expect("feasible");
-    // 3D tiling makes every (pe_rows >= m=32, pe_cols >= m=32) grid point
-    // feasible: the QKV/Y reductions k-tile and the wide Y n-tiles (CSlot
-    // strips); d_h = 16 only needs pe_rows/pe_cols >= 16. The sweep still
-    // selects the 64x64 shape — the largest array amortizes the per-tile
-    // k-sweep and the n=64 widths fit bank-wide without n/m tiling.
+    // Every (pe_rows >= 16, pe_cols >= 16) grid point is feasible: d_h = 16
+    // needs pe_rows/pe_cols >= 16 (the QKV output width), m = 32 rides the
+    // single-block fast path when min(pe_rows, pe_cols) >= 32 and the Flash
+    // Attention tiling otherwise (doc §2.2). The sweep still selects the
+    // 64x64 shape — the largest array amortizes the per-tile k-sweep and
+    // the n=64 widths fit bank-wide without n/m tiling.
     assert_eq!(r.selected.config.pe_rows, 64, "64x64 wins the cycle sweep");
     assert_eq!(r.selected.config.pe_cols, 64, "n=64 fits bank-wide");
     assert!(r.candidates_feasible > 0);

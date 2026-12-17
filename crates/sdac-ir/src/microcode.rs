@@ -36,7 +36,10 @@
 //! - `VEC_POST` (non-RoPE): `row_off_a` in `w1[0:16]` (dst A bank),
 //!   `row_off_asrc` in `w1[16:32]` (src A bank), `row_off_c` in
 //!   `w5[0:16]` (C banks; `w5[23:16]` carries the `Scale` factor `u` —
-//!   0 for every other op; `w5[31:24]` must be 0).
+//!   0 for every other op; `w5[31:24]` carries `ext_addr` for
+//!   `FlashSoftmax` — the O_acc accumulator width `d_h` riding the
+//!   pipe's `vec_pos` input, the rescale write masks its slices < d_h —
+//!   and must be 0 for every other op).
 //! - `VEC_POST` RoPE keeps its legacy `k_t`/`k_off`/`ext_addr` uses (FREQ
 //!   class / rope_dim / pos_offset) and forces all row offsets to 0.
 //!
@@ -192,6 +195,45 @@ pub enum VecKind {
     /// the previous row's y write, and the per-column delay rows hold the
     /// pre-write values.
     Conv1D = 13,
+    /// One KV tile of the Flash Attention online-softmax recurrence (doc
+    /// §2.2/§5.1, see `ir::fp::flash_attn_block`), one query row per uop
+    /// (`m = 1`, the scheduler emits B_r of them per tile; the row state
+    /// `(m_i, l_i)` lives in the pipe's `v_mx`/`v_se` registers across the
+    /// uops — `flags = 0` holds it, [`VEC_FLAG_RESET`] on the first uop of
+    /// a query block clears it to `m_i = i32::MIN` / `l_i = 0`):
+    /// - reads the score row `S_ij` (Int32) from the `src` C bank at
+    ///   `row_off_c` (the `n`-wide row, `n = B_c`),
+    /// - updates the row state: `m_new = max(m_i, max_c S)`,
+    ///   `alpha = EXP_LUT[clamp((m_new − m_i) >> shift, 0, 255)]` (`shift`
+    ///   = the softmax temperature `smx_shift`); the row sum becomes
+    ///   `l_i = ((l_i·alpha) >> 11) + Σ_c P8[c]`, where each tile's
+    ///   weights are `P8[c] = min(EXP_LUT[clamp((m_new − S[c]) >> shift,
+    ///   0, 255)] >> 4, 127)`,
+    /// - writes the `P8` row (Int8) to the `dst` A bank at `row_off_a`,
+    /// - rescales the running output accumulator `O_acc` **in place on the
+    ///   opposite C bank** (`src ^ 1`, the dual-C-bank pattern): the
+    ///   `ext_addr` field (the pipe's `vec_pos` input, free for non-RoPE
+    ///   VEC_POST) carries the accumulator's row width `d_h` (the S/P8
+    ///   width is `n`), each word is `(sext64(O_acc)·zext64(alpha)) >>
+    ///   11` (64-bit lane math; the first tile's `alpha` is 0, which
+    ///   zeroes the untouched accumulator). The accumulating `P8·V` matmul
+    ///   follows.
+    ///
+    /// The `O_acc` matmul's C drain must target `src ^ 1` (the scheduler
+    /// pins it), so the rescale and the accumulation meet in one bank.
+    FlashSoftmax = 14,
+    /// The Flash Attention normalization (doc §2.2/§5.1, see
+    /// `ir::fp::FlashAttnState::normalize`), one query row per uop (`m = 1`):
+    /// reads the accumulator row `O_acc` (Int32, width `n = d_h`) from the
+    /// `src` C bank at `row_off_c`, runs the pipe's 33-step reciprocal
+    /// division `q = recip32(2^32, l_i)` on the held `l_i` (the softmax
+    /// divider path), and writes `y = clamp8(((sext64(O_acc)·zext64(q)) >>
+    /// 16 + 64) >> (7 + shift))` (Int8) to the `dst` A bank at `row_off_a`.
+    /// `shift` carries `o_shift = shift_to_bits(m, 8)` — the fast path's O
+    /// `ScaleShift`, so the flash `o8` lands in the same fixed-point domain
+    /// (see the `fp` module note). The row state is untouched (the next
+    /// query block's first `FlashSoftmax` carries the RESET).
+    FlashNormalize = 15,
 }
 
 impl VecKind {
@@ -211,6 +253,8 @@ impl VecKind {
             11 => Ok(VecKind::Sub),
             12 => Ok(VecKind::Scale),
             13 => Ok(VecKind::Conv1D),
+            14 => Ok(VecKind::FlashSoftmax),
+            15 => Ok(VecKind::FlashNormalize),
             other => bail!("invalid vec op {other}"),
         }
     }
@@ -592,10 +636,13 @@ impl MicroOp {
         };
         // `w5[0:16]` is the C row offset for non-RoPE VEC_POST;
         // `w5[23:16]` carries the `Scale` factor `u` (0 for every other
-        // op) and `w5[31:24]` is reserved zero. `ext_addr` elsewhere.
+        // op); `w5[31:24]` carries `ext_addr` for `FlashSoftmax` (the
+        // accumulator width d_h riding the pipe's `vec_pos` input — 0 for
+        // every other non-RoPE op, so pre-flash schedules encode
+        // bit-identically). `ext_addr` elsewhere.
         let w5 = match self.kind {
             UopKind::VecPost if !self.is_rope_vec() => {
-                u32::from(self.row_off_c) | (u32::from(self.scale_u) << 16)
+                u32::from(self.row_off_c) | (u32::from(self.scale_u) << 16) | (self.ext_addr << 24)
             }
             _ => self.ext_addr,
         };
@@ -657,8 +704,10 @@ impl MicroOp {
         let n_t = (w[3] >> 8) as u8;
         let shift = ((w[3] >> 20) as u8) & 0x1f;
         let len = w[4];
+        // Non-RoPE VEC_POST: `ext_addr` rides `w5[31:24]` (FlashSoftmax's
+        // accumulator width d_h); 0 for every other op.
         let ext_addr = match kind {
-            UopKind::VecPost if !is_rope => 0,
+            UopKind::VecPost if !is_rope => w[5] >> 24,
             _ => w[5],
         };
         // `w5[23:16]` of a non-RoPE VEC_POST carries the Scale factor `u`
@@ -690,11 +739,13 @@ impl MicroOp {
             }
         }
         if matches!(kind, UopKind::VecPost) && !is_rope {
-            if w[5] >> 24 != 0 {
+            // `w5[31:24]` (the non-RoPE VEC_POST `ext_addr` slot) is only
+            // legal on FlashSoftmax — its O_acc accumulator width d_h
+            // riding the pipe's `vec_pos` input.
+            if ext_addr != 0 && vec_op != VecKind::FlashSoftmax as u8 {
                 bail!(
-                    "uop reserved byte {:#x} must be zero (non-RoPE VEC_POST w5 \
-                     carries the C row offset and the Scale factor)",
-                    w[5] >> 24
+                    "uop ext_addr {ext_addr:#x} is only legal on FlashSoftmax \
+                     (non-RoPE VEC_POST w5[31:24]; got vec_op {vec_op})"
                 );
             }
             if scale_u != 0 && vec_op != VecKind::Scale as u8 {
@@ -766,6 +817,20 @@ mod tests {
             MicroOp::vec_post(BANK_A0, BANK_A1, VecKind::Sub, 0, 8, 8),
             MicroOp::vec_post(BANK_C0, BANK_C0, VecKind::Scale, 0, 8, 8).with_scale_u(200),
             MicroOp::vec_post(BANK_C1, BANK_C0, VecKind::Conv1D, 4, 8, 8),
+            // Flash Attention: per-row uops carrying the row offsets, the
+            // smx shift (FlashSoftmax) / o_shift (FlashNormalize), and the
+            // accumulator width d_h in the free `ext_addr` slot
+            // (FlashSoftmax).
+            {
+                let mut f = MicroOp::vec_post(BANK_A0, BANK_C0, VecKind::FlashSoftmax, 8, 1, 8);
+                f.row_off_a = 3;
+                f.row_off_c = 3;
+                f.ext_addr = 16;
+                f
+            },
+            MicroOp::vec_post(BANK_A1, BANK_C1, VecKind::FlashNormalize, 12, 1, 16)
+                .with_row_off_a(5)
+                .with_row_off_c(5),
             MicroOp::loop_begin(64, 128),
             MicroOp::loop_end(),
             MicroOp::self_test(),
@@ -1011,10 +1076,16 @@ mod tests {
         assert_eq!(op.vec_kind().expect("vec"), VecKind::Silu);
         let bad = MicroOp::nop();
         assert!(bad.vec_kind().is_err());
-        // corrupt the vec_op field to an invalid selector (14 is unused)
-        let mut w = op.to_words();
-        w[3] = (w[3] & 0xffff) | (0xe << 16);
-        let bad = MicroOp::from_words(w).expect("decodes (kind is valid)");
-        assert!(bad.vec_kind().is_err());
+        // The Flash Attention selectors round-trip (14/15 are valid since
+        // the flash path landed; every 4-bit selector 0..=15 is now used).
+        for vk in [VecKind::FlashSoftmax, VecKind::FlashNormalize] {
+            let fop = MicroOp::vec_post(BANK_A0, BANK_C0, vk, 8, 1, 8);
+            assert_eq!(fop.vec_kind().expect("vec"), vk);
+            let back = MicroOp::from_words(fop.to_words()).expect("decodes");
+            assert_eq!(back.vec_kind().expect("vec"), vk);
+        }
+        // Out-of-range selectors still reject at the enum boundary.
+        assert!(VecKind::from_u8(16).is_err());
+        assert!(VecKind::from_u8(255).is_err());
     }
 }

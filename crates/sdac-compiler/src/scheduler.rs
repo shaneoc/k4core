@@ -220,6 +220,17 @@ impl Schedule {
                                 u.vec_kind()?
                             );
                         }
+                        // The flash ops read their score/O_acc row from the
+                        // src C bank and write P8/o8 to the dst A bank (the
+                        // FlashSoftmax O_acc rescale is an in-place RMW on
+                        // the opposite C bank, not visible in src/dst).
+                        VecKind::FlashSoftmax | VecKind::FlashNormalize => {
+                            ensure!(
+                                is_c(u.src) && is_a(u.dst),
+                                "uop {i}: {:?} reads a C bank and writes an A bank",
+                                u.vec_kind()?
+                            );
+                        }
                         VecKind::Silu | VecKind::RmsNorm | VecKind::L2Norm => {
                             ensure!(
                                 is_c(u.src) && is_c(u.dst),
@@ -347,7 +358,9 @@ fn verify_loop_structure(uops: &[MicroOp]) -> Result<()> {
 
 /// Validate a `VEC_POST` uop's wide-strip mode flag: it must be `0` (legacy)
 /// or exactly one of the `VEC_FLAG_*` modes, and a non-zero mode is only
-/// legal on `RmsNorm`/`L2Norm`/`Softmax`.
+/// legal on `RmsNorm`/`L2Norm`/`Softmax` (the multi-strip row protocol) or
+/// `FlashSoftmax` (the per-query-tile row-state clear: the flash ops
+/// themselves launch with `flags == 0`).
 fn check_vec_mode(i: usize, u: &MicroOp) -> Result<()> {
     if u.flags == 0 {
         return Ok(());
@@ -359,11 +372,11 @@ fn check_vec_mode(i: usize, u: &MicroOp) -> Result<()> {
     ensure!(valid, "uop {i}: invalid VEC_POST mode flag {:#x}", u.flags);
     let is_row_op = matches!(
         u.vec_kind()?,
-        VecKind::RmsNorm | VecKind::L2Norm | VecKind::Softmax
+        VecKind::RmsNorm | VecKind::L2Norm | VecKind::Softmax | VecKind::FlashSoftmax
     );
     ensure!(
         is_row_op,
-        "uop {i}: VEC_POST mode {:#x} is only legal on RmsNorm/L2Norm/Softmax",
+        "uop {i}: VEC_POST mode {:#x} is only legal on RmsNorm/L2Norm/Softmax/FlashSoftmax",
         u.flags
     );
     Ok(())
@@ -621,6 +634,15 @@ impl<'a> Ctx<'a> {
         self.a_free_ranges(bank)
             .into_iter()
             .find(|(_, len)| *len >= rows)
+            .map(|(off, _)| off)
+    }
+
+    /// [`Self::a_first_fit`] restricted to row bases >= `low` (the tenant
+    /// must clear the row-0 A-operand window `[0, low)`).
+    fn a_first_fit_from(&self, bank: u8, rows: u32, low: u32) -> Option<u32> {
+        self.a_free_ranges(bank)
+            .into_iter()
+            .find(|&(off, len)| off >= low && len >= rows)
             .map(|(off, _)| off)
     }
 
@@ -967,6 +989,41 @@ impl<'a> Ctx<'a> {
         Ok((b, off))
     }
 
+    /// Place an A tenant that must coexist with the row-0 A-operand window
+    /// `[0, m_t)` (m_t <= pe_rows) that every matmul A-loads its operand
+    /// into: the tenant goes at a first-fit row base >= `low`, evicting the
+    /// tenants overlapping the target region first (the previous head's
+    /// flash o8 — already A-stored, so the rows are reused, not stacked).
+    ///
+    /// The flash path's o8 tenant is exactly this case: the per-tile
+    /// `FlashNormalize` uops write the head's (m, d_h) o8 rows into it across
+    /// query tiles while the Q/S/O matmuls keep A-loading their operands at
+    /// bank rows [0, m_t) — an o8 placed at row 0 would have its first query
+    /// tile's rows overwritten by the next query tile's A-loads (and the
+    /// head-boundary A-store would then capture the clobbered rows). Returns
+    /// (bank, row base).
+    fn place_a_windowed(&mut self, i: usize, rows: u32, low: u32) -> Result<(u8, u32)> {
+        ensure!(
+            low + rows <= self.cfg.a_slice_depth(),
+            "no A bank can hold a {rows}-row tenant above the row-0 window \
+             [{low}, {}): the A slice depth is {}",
+            low,
+            self.cfg.a_slice_depth()
+        );
+        for b in [BANK_A0, BANK_A1] {
+            // Reuse the rows above the window: evict whatever sits there
+            // (the previous head's o8 — A-stored if still needed).
+            self.evict_a_range(b, i, low, rows)?;
+            if let Some(off) = self.a_first_fit_from(b, rows, low) {
+                return Ok((b, off));
+            }
+        }
+        bail!(
+            "no A bank can fit a {rows}-row tenant above the row-0 window [{low}, {})",
+            self.cfg.a_slice_depth()
+        )
+    }
+
     /// Replace (or insert) the tenant of tensor `t` in `bank` at
     /// (`row_off`, `rows`).
     fn upsert_a_tenant(&mut self, bank: u8, t: u32, full: bool, row_off: u32, rows: u32) {
@@ -1063,8 +1120,8 @@ impl<'a> Ctx<'a> {
             "op {i}: matmul C tensor must be C-domain"
         );
         ensure!(
-            mm.a_off == 0 && mm.c_off == 0,
-            "op {i}: the tile reads/writes bank address (0,0); nonzero a_off/c_off are not expressible"
+            mm.c_off == 0,
+            "op {i}: the tile writes bank address (0,0); nonzero c_off is not expressible"
         );
         let t = matmul_tiles(mm.m, mm.n, mm.k, self.cfg)?;
         // A live C intermediate with no off-chip region (narrow, bank-only)
@@ -1093,6 +1150,19 @@ impl<'a> Ctx<'a> {
             .plan
             .region(mm.a)
             .ok_or_else(|| anyhow!("op {i}: A tensor {} has no off-chip region", mm.a))?;
+        // `a_off` is the A region's ROW offset: the matmul reads region
+        // rows [a_off, a_off + m) (the flash path's per-tile Q/K/V
+        // projections read sub-row ranges of X; every other program
+        // carries 0).
+        ensure!(
+            mm.a_off + mm.m <= a_region.rows,
+            "op {i}: A region row range [{}, {}) of tensor {} exceeds the \
+             region's {} rows",
+            mm.a_off,
+            mm.a_off + mm.m,
+            mm.a,
+            a_region.rows
+        );
         // a_direct: the full A region is resident at bank (0,0) and there is a
         // single k-tile (the A bank holds all k rows); the A is then shared
         // across every n-tile with no reloads.
@@ -1110,7 +1180,10 @@ impl<'a> Ctx<'a> {
                 }
             )
         }) && mm.m <= t.m_t
-            && t.k_tiles == 1;
+            && t.k_tiles == 1
+            // a_direct reads the A bank at rows 0..m — the region window
+            // must start at row 0 (a row-windowed matmul must A-load).
+            && mm.a_off == 0;
         if !a_direct {
             // Evict only the row-0 A window the A-loads overwrite
             // ([0, m_t)); co-located tenants above it (e.g. a residual
@@ -1171,8 +1244,10 @@ impl<'a> Ctx<'a> {
                     let k_off = kt * t.k_t;
                     let k_rows = (mm.k - k_off).min(t.k_t);
                     if !a_direct {
-                        // A-load (m_rows x k_rows) at (m_off, k_off), strided.
-                        let addr = a_region.elem_off(self.cfg, m_off, k_off);
+                        // A-load (m_rows x k_rows) at (a_off + m_off, k_off),
+                        // strided: `a_off` shifts the region row window (the
+                        // flash per-tile projections; 0 elsewhere).
+                        let addr = a_region.elem_off(self.cfg, mm.a_off + m_off, k_off);
                         self.uops.push(MicroOp::dma_load_shape(
                             a_bank,
                             addr,
@@ -1240,10 +1315,14 @@ impl<'a> Ctx<'a> {
         // is unchanged (it was at row 0 by the a_direct check).
         if !a_direct {
             let m_rows_last = (mm.m - (t.m_tiles - 1) * t.m_t).min(t.m_t);
+            // `full` = the whole A region sits at bank row 0: single m/k
+            // tile, no row-window offset, and the matmul covers every
+            // region row (the flash per-tile projections read sub-row
+            // windows — never full).
             self.upsert_a_tenant(
                 a_bank,
                 mm.a,
-                t.m_tiles == 1 && t.k_tiles == 1,
+                t.m_tiles == 1 && t.k_tiles == 1 && mm.a_off == 0 && mm.m == a_region.rows,
                 0,
                 m_rows_last,
             );
@@ -2298,6 +2377,193 @@ impl<'a> Ctx<'a> {
             // `out == in1` (legal for every K: the C read latches the
             // row before the C write of the previous row).
             VecKind::Conv1D => self.vec_conv1d(i, v)?,
+            // Flash Attention: the query-tile region expands into
+            // per-row uops (one query row per uop; doc §2.2/§5.1).
+            VecKind::FlashSoftmax | VecKind::FlashNormalize => self.vec_flash(i, v)?,
+        }
+        Ok(())
+    }
+
+    /// The Flash Attention ops (doc §2.2/§4.3/§5.1): expand the
+    /// query-tile `FlashSoftmax`/`FlashNormalize` VecOp into per-row
+    /// uops (m = 1 — the pipe holds the row state (m_i, l_i) in
+    /// `v_mx`/`v_se` across them, cleared by the `VEC_FLAG_RESET` uop
+    /// the first `FlashSoftmax` of a query tile emits).
+    ///
+    /// `FlashSoftmax` (in1 = the B_r x B_c score tile, in2 = the query
+    /// tile's O_acc accumulator, out = the B_r x B_c P8 tile; `shift`
+    /// = smx_shift): the score tile lives in the C bank `X` (the S
+    /// matmul's C bank — stable across the KV tiles: q8 stays resident
+    /// and the occupancy pattern repeats). The O_acc accumulator lives
+    /// in the opposite C bank `xb = X ^ 1` (the dual-C-bank pattern:
+    /// each FS uop reads its score row from `X` and rescales the
+    /// accumulator row in place on `xb`), and the P8 tile A-stores to
+    /// `place_a`'s choice. The first FS op of a query tile emits the
+    /// RESET uop, evicts `xb` and registers the O_acc tenant at its row
+    /// 0; the later FS ops of the tile hold the row state and must see
+    /// the same `xb` (a moved S bank bails — the rescale would target
+    /// the wrong bank).
+    ///
+    /// `FlashNormalize` (in1 = O_acc, out = the head's single
+    /// (m, d_h) o8 A8 tensor; `shift` = o_shift, `pos` = the query
+    /// tile's row base): reads each O_acc row from its C bank, runs
+    /// the pipe's 33-step divider (q = recip32(2^32, l_i), the smx
+    /// configuration) and writes the normalized Int8 row to the o8 A
+    /// tenant at `row_off + pos + r`.
+    fn vec_flash(&mut self, i: usize, v: &VecOp) -> Result<()> {
+        match v.kind {
+            VecKind::FlashSoftmax => self.vec_flash_softmax(i, v),
+            _ => self.vec_flash_normalize(i, v),
+        }
+    }
+
+    fn vec_flash_softmax(&mut self, i: usize, v: &VecOp) -> Result<()> {
+        let in1_t = self.program.tensor(v.in1)?;
+        ensure!(
+            in1_t.domain == Domain::C,
+            "op {i}: FlashSoftmax score input must be C-domain"
+        );
+        ensure!(
+            v.in2 != crate::program::NO_TENSOR,
+            "op {i}: FlashSoftmax needs the O_acc accumulator (in2)"
+        );
+        let in2_t = self.program.tensor(v.in2)?;
+        ensure!(
+            in2_t.domain == Domain::C,
+            "op {i}: FlashSoftmax O_acc input must be C-domain"
+        );
+        ensure!(
+            self.program.tensor(v.out)?.domain == Domain::A8,
+            "op {i}: FlashSoftmax P8 output must be A8"
+        );
+        let d_h = in2_t.cols;
+        // d_h rides the uop's `ext_addr` slot (the pipe's `vec_pos`
+        // input), encoded in `w5[31:24]` (8 bits).
+        ensure!(
+            d_h < 256,
+            "op {i}: flash accumulator width d_h={d_h} exceeds the uop ext_addr slot (8 bits)"
+        );
+
+        // The score tile's C bank (the S matmul's output bank).
+        let x = self
+            .bank_of_c(v.in1)
+            .ok_or_else(|| anyhow!("op {i}: flash score tensor {} is not in a C bank", v.in1))?;
+        let xb = if x == BANK_C0 { BANK_C1 } else { BANK_C0 };
+
+        // The P8 tile's A tenant (the per-uop write row is its offset).
+        let (ab, p8_off) = match self.bank_of_a(v.out) {
+            Some((b, true, off)) => (b, off),
+            _ => self.place_a_tenant(v.out, i, true, v.m)?,
+        };
+
+        // The O_acc tenant pins the query tile's accumulator bank.
+        let acc_bank = [BANK_C0, BANK_C1]
+            .into_iter()
+            .find(|&b| matches!(self.tenant_in(b, v.in2), Some(Tenant::C { .. })));
+        match acc_bank {
+            // First FS op of the query tile: clear the opposite bank,
+            // register the O_acc tenant at its row 0 and emit the RESET
+            // uop (the pipe's row state starts at (i32::MIN, 0) — the
+            // golden's fresh state; the first tile's alpha = 0 zeroes
+            // the untouched accumulator bank on top of that).
+            None => {
+                self.evict_c(xb, i)?;
+                self.banks[xb as usize].push(Tenant::C {
+                    t: v.in2,
+                    row_off: 0,
+                    rows: v.m,
+                });
+                self.uops.push(MicroOp::vec_post_mode(
+                    ab,
+                    x,
+                    VecKind::FlashSoftmax,
+                    VEC_FLAG_RESET,
+                    0,
+                    1,
+                    0,
+                ));
+            }
+            // A later KV tile: the S bank must not have moved (the O_acc
+            // bank is its opposite — the rescale targets the opposite).
+            Some(b) => ensure!(
+                b == xb,
+                "op {i}: the flash score tile's C bank moved across KV \
+                 tiles (the O_acc tenant sits in {b}, the score tile in \
+                 {x}) — the FlashSoftmax O_acc rescale targets the score \
+                 bank's opposite"
+            ),
+        }
+
+        for r in 0..v.m {
+            let mut u = MicroOp::vec_post(ab, x, VecKind::FlashSoftmax, v.shift, 1, v.n as u16);
+            u.row_off_a = (p8_off + r) as u16;
+            u.row_off_c = r as u16;
+            // The accumulator width d_h rides the free `ext_addr`
+            // (the pipe's `vec_pos` input): the O_acc rescale write
+            // masks its slices < d_h (the score width is `n`).
+            u.ext_addr = d_h;
+            self.uops.push(u);
+        }
+        Ok(())
+    }
+
+    fn vec_flash_normalize(&mut self, i: usize, v: &VecOp) -> Result<()> {
+        let in1_t = self.program.tensor(v.in1)?;
+        ensure!(
+            in1_t.domain == Domain::C,
+            "op {i}: FlashNormalize O_acc input must be C-domain"
+        );
+        ensure!(
+            self.program.tensor(v.out)?.domain == Domain::A8,
+            "op {i}: FlashNormalize output must be A8"
+        );
+
+        // The O_acc row's C bank (the accumulator tenant's bank).
+        let src = self
+            .bank_of_c(v.in1)
+            .ok_or_else(|| anyhow!("op {i}: flash O_acc tensor {} is not in a C bank", v.in1))?;
+
+        // The head's o8 A tenant: one full (m, d_h) tenant the per-tile
+        // FN uops write their query rows into (row_off + pos + r). It must
+        // sit ABOVE the row-0 A-operand window ([0, m_t), m_t <= pe_rows):
+        // the Q/S/O matmuls keep A-loading their operands at bank rows
+        // [0, m_t) across the query tiles, which would overwrite an o8
+        // placed at row 0 (the head-boundary A-store would then capture the
+        // clobbered rows). `place_a_windowed` parks it above the window and
+        // reuses the previous head's (A-stored) o8 rows.
+        let (dst, o8_off) = match self.bank_of_a(v.out) {
+            Some((b, true, off)) => (b, off),
+            _ => {
+                let rows = self.program.tensor(v.out)?.rows;
+                let (b, off) = self.place_a_windowed(i, rows, self.cfg.pe_rows)?;
+                self.upsert_a_tenant(b, v.out, true, off, rows);
+                (b, off)
+            }
+        };
+
+        for r in 0..v.m {
+            let mut u =
+                MicroOp::vec_post(dst, src, VecKind::FlashNormalize, v.shift, 1, v.n as u16);
+            u.row_off_a = (o8_off + v.pos + r) as u16;
+            u.row_off_c = r as u16;
+            self.uops.push(u);
+        }
+
+        // Head-boundary staging: a mid-head eviction (a later query tile's
+        // projection A-load sharing this bank) A-stores a *partial* o8 and
+        // sets `ext_written`, so pass B's `ensure_a_staged` would skip the
+        // re-store and the Y matmul would A-load stale rows. A-store the
+        // full region here — unconditionally, at the head's last query
+        // tile (the next flash op of another o8, or none) — so the ext
+        // image is exact before pass B.
+        let next_flash = self.program.ops[i + 1..].iter().find_map(|op| match op {
+            PrimOp::Vec(w) if matches!(w.kind, VecKind::FlashSoftmax | VecKind::FlashNormalize) => {
+                Some(w.out)
+            }
+            _ => None,
+        });
+        if next_flash != Some(v.out) {
+            self.a_store(v.out, dst, o8_off)?;
         }
         Ok(())
     }
@@ -3311,6 +3577,17 @@ fn uop_busy(u: &MicroOp, cfg: &HwConfig) -> u64 {
                     VEC_FLAG_APPLY => chunks,
                     _ => m * (3 * chunks + smx_div),
                 },
+                // FlashAttention per-row uops (doc §5.2): FlashSoftmax =
+                // P1 (row max + the alpha latch) + P2 (the P8 A-write +
+                // the l_i update) + P3 (the O_acc rescale); the RESET uop
+                // is idle (0 cycles). FlashNormalize = the smx-configured
+                // 33-step divider (q = recip32(2^32, l_i)) + P3
+                // (normalize + A-write).
+                Ok(VecKind::FlashSoftmax) => match u.flags {
+                    VEC_FLAG_RESET => 0,
+                    _ => m * 3 * chunks,
+                },
+                Ok(VecKind::FlashNormalize) => smx_div + m * chunks,
                 Ok(VecKind::Transpose) => m * n,
                 Err(_) => 0,
             }
@@ -3453,7 +3730,7 @@ mod tests {
     }
 
     fn schedule_model(layers: Vec<LayerSpec>) -> Result<(Program, TensorPlan, Schedule)> {
-        let p = lower(&graph(layers))?;
+        let p = lower(&graph(layers), &e2e_cfg())?;
         let plan = build_plan(&p, &e2e_cfg())?;
         let s = schedule(&p, &plan, &e2e_cfg())?;
         Ok((p, plan, s))

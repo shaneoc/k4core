@@ -8,8 +8,11 @@
 #   direct k=512 reduction would be feasible (ss_shift = 22 <= 31); the
 #   staged form keeps the per-layer off-chip traffic modest for the
 #   4-16 mm² sweep.
-# - No FusedAttention: S is a live m x m = 256 x 256 C region, which
-#   cannot be n-tiled and exceeds pe_cols (grid max 64).
+# - No FusedAttention (design intent, not a fit limit): the Flash
+#   Attention tiling (doc §2.2) tiles the sequence, so m = 256 is no
+#   longer bounded by the m x m S region (it is never materialized); this
+#   workload keeps the staged matmul form to bound the per-layer
+#   off-chip traffic for the 4-16 mm² sweep.
 # - RmsNorm{256, 64}: when pe_cols >= 64 it is bank-wide and reads a C
 #   region of 256 rows, forcing c_slice_depth >= 256 (at pe_cols = 64:
 #   c_depth = acc_kb*4, so acc_sram_kb >= 64). When pe_cols < 64 it runs

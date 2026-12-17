@@ -11,7 +11,9 @@
 use anyhow::{Result, ensure};
 use sdac_ir::microcode::{VEC_DIV_STEPS, VEC_ISQ_STEPS, VEC_SMX_DIV_STEPS, VecKind};
 use sdac_ir::model::{LayerSpec, ModelGraph};
-use sdac_ir::tiling::{MatMulTiles, attention_fit, matmul_tiles, vec_fit};
+use sdac_ir::tiling::{
+    MatMulTiles, attention_fast_path, attention_fit, attention_tiles, matmul_tiles, vec_fit,
+};
 use sdac_ir::{HwConfig, Precision, TechSpec, packed_row_bytes};
 
 /// The model's array precision: the widest weight precision used
@@ -75,7 +77,13 @@ pub fn area(cfg: &HwConfig, tech: &TechSpec) -> AreaBreakdown {
         * tech.sram_bit_area_um2()
         * (1.0 + spare_rows as f64 / total_rows.max(1) as f64);
 
-    let vec = f64::from(cfg.vector_lanes) * tech.std_cell_area_um2 * 32.0;
+    // The vector pipe: the lane datapath (32 std cells per lane) plus the
+    // Flash Attention row-state register file (doc §2.2/§4.3): `pe_rows`
+    // entries x 64 bits (the per-query-row m_i/l_i state), one std cell
+    // per bit. The state file is unconditional — it lives in the pipe
+    // regardless of the model.
+    let vec = f64::from(cfg.vector_lanes) * tech.std_cell_area_um2 * 32.0
+        + f64::from(cfg.pe_rows) * 64.0 * tech.std_cell_area_um2;
 
     // One FIFO entry per stream: an A row (pe_rows bytes), a W row
     // (phys_cols weight elements at the array's weight width), a C row
@@ -291,44 +299,13 @@ pub fn layer_row(
             }
             let d_h = *d / heads;
             let kv_heads = kv_heads.unwrap_or(*heads);
-            // The four matmul families (QKV, S, O, Y) each 3D-tile their own
-            // shape (QKV k-tiles at k=d, O k-tiles at k=m).
-            let tq = matmul_tiles(*m, d_h, *d, cfg)?; // QKV
-            let ts = matmul_tiles(*m, *m, d_h, cfg)?; // S (k=d_h)
-            let to = matmul_tiles(*m, d_h, *m, cfg)?; // O (k=m)
-            let ty = matmul_tiles(*m, *d, d_h, cfg)?; // Y per head (k=d_h)
-            let per_head = 3 * sum_tiles(*m, *d, &tq, cfg) // QKV (k=d)
-                + 3 * u64::from(*m) * chunks(d_h, lanes) // SS q8/k8/v8
-                + u64::from(*m) * chunks(d_h, lanes) // Extend (m,d_h)
-                + u64::from(*m) * u64::from(d_h) // Transpose
-                + u64::from(d_h) * chunks(*m, lanes) // SS(0) (d_h,m)
-                + sum_tiles(*m, d_h, &ts, cfg) // S (k=d_h)
-                + u64::from(*m) * softmax_row_cycles(*m, cfg, lanes) // Softmax (m x m scores)
-                + sum_tiles(*m, *m, &to, cfg) // O (k=m)
-                + u64::from(*m) * chunks(d_h, lanes) // SS o8
-                + sum_tiles(*m, d_h, &ty, cfg); // Y (k=d_h)
-            // GQA: K/V are projected once per KV group (kv_heads of them),
-            // so the (heads - kv_heads) group followers skip the K/V
-            // matmuls, the K^T re-pack chain, and the K/V quantization.
-            // With kv_heads == heads the delta vanishes (the legacy form).
-            let kv_delta_compute = 2 * sum_tiles(*m, *d, &tq, cfg) // K + V (k=d)
-                + 3 * u64::from(*m) * chunks(d_h, lanes) // SS k8, SS v8, Extend
-                + u64::from(*m) * u64::from(d_h) // Transpose
-                + u64::from(d_h) * chunks(*m, lanes); // SS(0) (d_h,m)
-            // K+V unit cost in the nops model: the K/V sub-tile uops plus
-            // the re-pack/quant ops (SS k8, SS v8, Extend, Transpose,
-            // SS ktr, the ktr8/v8 A-stores + W-loads).
-            let kvu = 2 * (tq.m_tiles * tq.n_tiles * tq.k_tiles) + 8;
-            let mut compute = u64::from(*heads) * per_head
-                - u64::from(heads - kv_heads) * kv_delta_compute
-                + u64::from(*m) * chunks(*d, lanes); // final SS y8
-            // Inline RoPE: one (m, d_h) pipe pass per Q head and per K
-            // group (in place on the A bank: no off-chip traffic).
-            let mut nops_extra = 0u32;
-            if rope_dim.is_some() {
-                compute += u64::from(heads + kv_heads) * u64::from(*m) * chunks(d_h, lanes);
-                nops_extra = heads + kv_heads;
-            }
+            // Wq/Wo full (d x d each), Wk/Wv grouped (d x kv_d each), at the
+            // layer's packed weight width. (The S/O/Y matmuls consume A->W
+            // re-packs, counted in the A/Q/Y terms below.)
+            let w_bytes = 2
+                * u64::from(*d)
+                * (u64::from(packed_row_bytes(*d, *weight))
+                    + u64::from(packed_row_bytes(kv_heads * d_h, *weight)));
             // Wide Y (d > pe_cols) stages its (m,n) strips in a CSlot
             // region: head 0 C-stores them and each later head C-loads the
             // running sum before accumulating (one C DMA uop per strip each
@@ -340,36 +317,188 @@ pub fn layer_row(
             } else {
                 0
             };
-            let kv_d = u64::from(kv_heads * d_h);
-            // Wq/Wo full (d x d each), Wk/Wv grouped (d x kv_d each), at the
-            // layer's packed weight width. (The S/O/Y matmuls consume A->W
-            // re-packs, counted in the A/Q/Y terms below.)
-            let w_bytes = 2
-                * u64::from(*d)
-                * (u64::from(packed_row_bytes(*d, *weight))
-                    + u64::from(packed_row_bytes(kv_heads * d_h, *weight)));
-            let bytes = u64::from(*m) * u64::from(*d)
-                + w_bytes
-                + 2 * u64::from(*m) * (u64::from(*d) + kv_d) // Q/Y per head, K/V per group
-                + y_c_bytes;
-            // nops: the four matmul families (A/W/compute per sub-tile)
-            // plus the vector ops and A->W re-pack DMAs, per head.
-            let subs = tq.m_tiles * tq.n_tiles * tq.k_tiles
-                + ts.m_tiles * ts.n_tiles * ts.k_tiles
-                + to.m_tiles * to.n_tiles * to.k_tiles
-                + ty.m_tiles * ty.n_tiles * ty.k_tiles;
-            let y_c_nops = if wide_y {
-                (2 * *heads - 1) * ty.m_tiles * ty.n_tiles
+            if attention_fast_path(*m, cfg) {
+                // ---- single-block fast path (doc §5.1): the full m×m S/P
+                // regions fit the banks, so the schedule is bit-identical
+                // to the pre-flash lowering and the model is the legacy
+                // whole-block form. ----
+                // The four matmul families (QKV, S, O, Y) each 3D-tile their own
+                // shape (QKV k-tiles at k=d, O k-tiles at k=m).
+                let tq = matmul_tiles(*m, d_h, *d, cfg)?; // QKV
+                let ts = matmul_tiles(*m, *m, d_h, cfg)?; // S (k=d_h)
+                let to = matmul_tiles(*m, d_h, *m, cfg)?; // O (k=m)
+                let ty = matmul_tiles(*m, *d, d_h, cfg)?; // Y per head (k=d_h)
+                let per_head = 3 * sum_tiles(*m, *d, &tq, cfg) // QKV (k=d)
+                    + 3 * u64::from(*m) * chunks(d_h, lanes) // SS q8/k8/v8
+                    + u64::from(*m) * chunks(d_h, lanes) // Extend (m,d_h)
+                    + u64::from(*m) * u64::from(d_h) // Transpose
+                    + u64::from(d_h) * chunks(*m, lanes) // SS(0) (d_h,m)
+                    + sum_tiles(*m, d_h, &ts, cfg) // S (k=d_h)
+                    + u64::from(*m) * softmax_row_cycles(*m, cfg, lanes) // Softmax (m x m scores)
+                    + sum_tiles(*m, *m, &to, cfg) // O (k=m)
+                    + u64::from(*m) * chunks(d_h, lanes) // SS o8
+                    + sum_tiles(*m, d_h, &ty, cfg); // Y (k=d_h)
+                // GQA: K/V are projected once per KV group (kv_heads of them),
+                // so the (heads - kv_heads) group followers skip the K/V
+                // matmuls, the K^T re-pack chain, and the K/V quantization.
+                // With kv_heads == heads the delta vanishes (the legacy form).
+                let kv_delta_compute = 2 * sum_tiles(*m, *d, &tq, cfg) // K + V (k=d)
+                    + 3 * u64::from(*m) * chunks(d_h, lanes) // SS k8, SS v8, Extend
+                    + u64::from(*m) * u64::from(d_h) // Transpose
+                    + u64::from(d_h) * chunks(*m, lanes); // SS(0) (d_h,m)
+                // K+V unit cost in the nops model: the K/V sub-tile uops plus
+                // the re-pack/quant ops (SS k8, SS v8, Extend, Transpose,
+                // SS ktr, the ktr8/v8 A-stores + W-loads).
+                let kvu = 2 * (tq.m_tiles * tq.n_tiles * tq.k_tiles) + 8;
+                let mut compute = u64::from(*heads) * per_head
+                    - u64::from(heads - kv_heads) * kv_delta_compute
+                    + u64::from(*m) * chunks(*d, lanes); // final SS y8
+                // Inline RoPE: one (m, d_h) pipe pass per Q head and per K
+                // group (in place on the A bank: no off-chip traffic).
+                let mut nops_extra = 0u32;
+                if rope_dim.is_some() {
+                    compute += u64::from(heads + kv_heads) * u64::from(*m) * chunks(d_h, lanes);
+                    nops_extra = heads + kv_heads;
+                }
+                let kv_d = u64::from(kv_heads * d_h);
+                let bytes = u64::from(*m) * u64::from(*d)
+                    + w_bytes
+                    + 2 * u64::from(*m) * (u64::from(*d) + kv_d) // Q/Y per head, K/V per group
+                    + y_c_bytes;
+                // nops: the four matmul families (A/W/compute per sub-tile)
+                // plus the vector ops and A->W re-pack DMAs, per head.
+                let subs = tq.m_tiles * tq.n_tiles * tq.k_tiles
+                    + ts.m_tiles * ts.n_tiles * ts.k_tiles
+                    + to.m_tiles * to.n_tiles * to.k_tiles
+                    + ty.m_tiles * ty.n_tiles * ty.k_tiles;
+                let y_c_nops = if wide_y {
+                    (2 * *heads - 1) * ty.m_tiles * ty.n_tiles
+                } else {
+                    0
+                };
+                Ok(row(
+                    "FusedAttention",
+                    format!("m={} d={} h={} kv={}", m, d, heads, kv_heads),
+                    compute,
+                    bytes,
+                    *heads * (3 * subs + 11) + 3 + y_c_nops + nops_extra - (heads - kv_heads) * kvu,
+                ))
             } else {
-                0
-            };
-            Ok(row(
-                "FusedAttention",
-                format!("m={} d={} h={} kv={}", m, d, heads, kv_heads),
-                compute,
-                bytes,
-                *heads * (3 * subs + 11) + 3 + y_c_nops + nops_extra - (heads - kv_heads) * kvu,
-            ))
+                // ---- Flash Attention path (doc §2.2/§5.1): m >
+                // min(pe_rows, pe_cols) — the m×m S/P matrices are never
+                // materialized. Query tiles of B_r rows iterate KV tiles of
+                // B_c cols carrying the online-softmax row state (m_i, l_i)
+                // in the pipe's state file. The model tiles the matmul
+                // families at the tile geometry (the per-tile overhead is
+                // real — the streams sweep the full physical width per
+                // tile) and prices the FlashSoftmax (three single-chunk
+                // passes per query row per KV tile) and FlashNormalize (the
+                // 33-step division + the P3 write per query row) passes.
+                let (b_r, b_c) = attention_tiles(*m, cfg);
+                let n_q = m.div_ceil(b_r);
+                let n_kv = m.div_ceil(b_c);
+                let tq = matmul_tiles(b_r, d_h, *d, cfg)?; // Q projection (B_r, d_h, k=d)
+                let ts = matmul_tiles(b_r, b_c, d_h, cfg)?; // S tile (B_r, B_c, k=d_h)
+                let to = matmul_tiles(b_r, d_h, b_c, cfg)?; // O tile (B_r, d_h, k=B_c)
+                let tk = matmul_tiles(b_c, d_h, *d, cfg)?; // K/V projection (B_c, d_h, k=d)
+                let ty = matmul_tiles(*m, *d, d_h, cfg)?; // Y per head (m, d, k=d_h)
+                // Per query head: the query tiles (Q projection + SS q8,
+                // then per KV tile the S matmul, the FlashSoftmax pass and
+                // the accumulating O matmul), the FlashNormalize pass over
+                // the query tile's rows and the RESET uop at its start;
+                // then pass B's Y matmul.
+                let mut per_head = 0u64;
+                for r in 0..n_q {
+                    let br = (m - r * b_r).min(b_r);
+                    per_head += sum_tiles(br, *d, &tq, cfg);
+                    per_head += u64::from(br) * chunks(d_h, lanes); // SS q8
+                    for c in 0..n_kv {
+                        let bc = (m - c * b_c).min(b_c);
+                        per_head += sum_tiles(br, d_h, &ts, cfg); // S
+                        per_head += 3 * u64::from(br); // FlashSoftmax: 3 passes
+                        per_head += sum_tiles(br, bc, &to, cfg); // O
+                    }
+                    // FlashNormalize: the 33-step division + the P3 write.
+                    per_head += u64::from(br) * (u64::from(VEC_SMX_DIV_STEPS) + 1);
+                    per_head += 1; // the query tile's RESET uop
+                }
+                per_head += sum_tiles(*m, d_h, &ty, cfg); // Y (pass B, k=d_h)
+                // Per KV group: the KV tiles (the K projection + the re-pack
+                // chain + the V projection + quantization) — shared by the
+                // group's query heads (GQA).
+                let mut per_group = 0u64;
+                for c in 0..n_kv {
+                    let bc = (m - c * b_c).min(b_c);
+                    per_group += sum_tiles(bc, *d, &tk, cfg); // K projection
+                    per_group += u64::from(bc) * chunks(d_h, lanes); // SS k8
+                    per_group += u64::from(bc) * chunks(d_h, lanes); // Extend
+                    per_group += u64::from(d_h) * chunks(bc, lanes); // Transpose
+                    per_group += u64::from(d_h) * chunks(bc, lanes); // SS(0) ktr8
+                    per_group += sum_tiles(bc, *d, &tk, cfg); // V projection
+                    per_group += u64::from(bc) * chunks(d_h, lanes); // SS v8
+                }
+                let mut compute = u64::from(*heads) * per_head
+                    + u64::from(kv_heads) * per_group
+                    + u64::from(*m) * chunks(*d, lanes); // final SS y8
+                // Inline RoPE: Q per (head, query tile), K per (group, KV
+                // tile) (single-chunk rows on the flash path: d_h <= lanes).
+                let mut nops_rope = 0u64;
+                if rope_dim.is_some() {
+                    compute += (u64::from(*heads) + u64::from(kv_heads))
+                        * u64::from(*m)
+                        * chunks(d_h, lanes);
+                    nops_rope =
+                        u64::from(*heads) * u64::from(n_q) + u64::from(kv_heads) * u64::from(n_kv);
+                }
+                // nops: program-op level, as the fast path (the per-row
+                // FS/FN expansion is the scheduler's — its cost rides
+                // compute above): per head the Q projection sub-tiles +
+                // SS q8 + the KV-tile loop (S + FS + O) + FN + the RESET
+                // per query tile + pass B's Y; per group the KV-tile re-pack
+                // chain (K/V projections, quant, K^T re-pack, the re-pack
+                // DMAs).
+                let sub_q = u64::from(tq.m_tiles * tq.n_tiles * tq.k_tiles);
+                let sub_s = u64::from(ts.m_tiles * ts.n_tiles * ts.k_tiles);
+                let sub_o = u64::from(to.m_tiles * to.n_tiles * to.k_tiles);
+                let sub_k = u64::from(tk.m_tiles * tk.n_tiles * tk.k_tiles);
+                let sub_y = u64::from(ty.m_tiles * ty.n_tiles * ty.k_tiles);
+                let y_c_nops = if wide_y {
+                    (2 * *heads - 1) * ty.m_tiles * ty.n_tiles
+                } else {
+                    0
+                };
+                let nops = u64::from(*heads)
+                    * (3 * sub_q
+                        + 1
+                        + u64::from(n_kv) * (3 * sub_s + 1 + 3 * sub_o)
+                        + 1
+                        + u64::from(n_q)
+                        + 3 * sub_y)
+                    + u64::from(kv_heads) * (u64::from(n_kv) * (6 * sub_k + 7))
+                    + nops_rope
+                    + u64::from(y_c_nops)
+                    + 3;
+                // Off-chip traffic (program level, documented approximation):
+                // the X input (m·d), the weights, per head the o8 tile's
+                // store + reload for pass B (2·m·d_h — the flash head's
+                // output stream; the m×m S/P never cross the boundary), per
+                // group the K^T8/V8 tile stores + reloads (counted once per
+                // group although every query head of the group reloads
+                // them) and the wide-Y staging. The q8 tile traffic rides
+                // the in-chip re-pack approximation the other rows share.
+                let bytes = u64::from(*m) * u64::from(*d)
+                    + w_bytes
+                    + 2 * u64::from(*heads) * u64::from(*m) * u64::from(d_h)
+                    + 2 * u64::from(kv_heads) * u64::from(*m) * u64::from(d_h)
+                    + y_c_bytes;
+                Ok(row(
+                    "FusedAttention",
+                    format!("m={} d={} h={} kv={} (flash)", m, d, heads, kv_heads),
+                    compute,
+                    bytes,
+                    nops as u32,
+                ))
+            }
         }
         LayerSpec::GatedDeltaNet {
             m,
@@ -580,7 +709,9 @@ mod tests {
             ab.sram,
             want_sram
         );
-        assert!((ab.vec - 8.0 * 2.0 * 32.0).abs() < 1e-12);
+        // vec: lanes 8 x 2 x 32 = 512 + the flash row-state register file
+        // (pe_rows 8 x 64 bits x 2 = 1024) = 1536.
+        assert!((ab.vec - (8.0 * 2.0 * 32.0 + 8.0 * 64.0 * 2.0)).abs() < 1e-12);
         // fifo: 16 * (8*8 + 9*8 + 8*32) = 16 * (64+72+256) = 6272 bits
         assert!((ab.fifo - 6272.0 * (3000.0 / 8192.0)).abs() < 1e-9);
         assert!((ab.router - 8.0 * 8.0 * 2.0 * 2.0 * 8.0).abs() < 1e-9);
@@ -677,7 +808,8 @@ mod tests {
     #[test]
     fn attention_row_fits_and_rejects() {
         let t = tech();
-        // m=32 > pe_rows=8: the P8/K^T8 A-store needs m A slices.
+        // d_h = 64/4 = 16 > pe_cols=8: the QKV output width is a bank-wide
+        // C row (the flash tiling bounds m, not d_h).
         let bad = layer_row(
             0,
             &LayerSpec::FusedAttention {
@@ -778,6 +910,43 @@ mod tests {
         // dma = max(3200/64, ceil(3200/5)) = max(50, 640) = 640.
         assert_eq!(wide.dma_cycles, 640);
         assert_eq!(wide.cycles, 2 * 720 + 16 + 2 * 67);
+
+        // The flash path: m=32 > min(pe_rows=8, pe_cols=8) with d_h=8 (the
+        // e2e shape) — 4 query tiles x 4 KV tiles of 8 rows/cols.
+        let flash = layer_row(
+            0,
+            &LayerSpec::FusedAttention {
+                m: 32,
+                d: 64,
+                heads: 8,
+                weight: Precision::Int8,
+                act: Precision::Int8,
+                kv_heads: None,
+                rope_dim: None,
+            },
+            (32, 64),
+            &cfg(8, 8, 64, 64, 64, 512),
+            &t,
+        )
+        .expect("flash-tiled");
+        // Per query tile (br=8): Q projection 256 (8 k-tiles x 32) +
+        //   SS q8 8 + 4 KV tiles x (S 32 + FS 3·8 + O 32) + FN 8·34 +
+        //   RESET 1 = 889; x4 query tiles = 3556; + Y (pass B) 1024.
+        // per_head = 4580. Per KV group: K proj 256 + SS k8 8 + Extend 8 +
+        //   Transpose 8 + SS(0) 8 + V proj 256 + SS v8 8 = 552; x4 = 2208.
+        // compute = 8·4580 + 8·2208 + 32·8 [final SS y8] = 54560.
+        assert_eq!(flash.compute, 54560);
+        // bytes = X 2048 + W 2·64·(64+64) + o8 2·8·32·8 + K^T8/V8 2·8·32·8
+        //         + wide-Y strips (2·8−1)·4·32·64 = 2048 + 16384 + 4096
+        //         + 4096 + 122880.
+        assert_eq!(flash.dma_bytes, 149504);
+        // dma = max(149504/64, ceil(149504/5)) = max(2336, 29901) = 29901.
+        assert_eq!(flash.dma_cycles, 29901);
+        // nops: per head 3·8 [Q] + 1 + 4·(3+1+3) + 1 + 4 [RESET] + 3·32 [Y]
+        //       = 154; per group 4·(6·8+7) = 220; wide-Y (2·8−1)·4·8 = 480;
+        //       frame 3 -> 8·154 + 8·220 + 480 + 3 = 3475.
+        assert_eq!(flash.nops, 3475);
+        assert_eq!(flash.cycles, 54560 + 2 * 3475);
     }
 
     #[test]

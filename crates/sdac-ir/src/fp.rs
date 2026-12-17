@@ -435,6 +435,190 @@ pub fn shift_to_bits(k: u32, out_bits: u32) -> u32 {
     bits.saturating_sub(out_bits).min(31)
 }
 
+// ---- Flash Attention: the tiled online-softmax recurrence (doc §2.2/§5.1) ----
+//
+// The flash path computes the same attention as the fast path (full-row
+// `softmax_row` + the O matmul + `ScaleShift(o_shift)`) over KV tiles,
+// trading bit-identity for never materializing the m×m score/probability
+// matrices. Per query row it carries the running row max `m_i`, the running
+// denominator `l_i` and the running output accumulator `O_acc`; each KV tile
+// rescales both accumulators by `alpha` and adds the tile's contribution in
+// the *quantized* P8 domain:
+//
+// - `m_blk = max_c S_ij[c]`, `m_new = max(m_i, m_blk)`
+// - `alpha = EXP_LUT[clamp((m_new − m_i) >> smx_shift, 0, 255)]`
+// - `P8[c]  = min(EXP_LUT[clamp((m_new − S_ij[c]) >> smx_shift, 0, 255)] >> 4, 127)`
+//   (the Int8 array operand encoding of the block weights, `P >> 4` clamped
+//   at 127 — the row max always quantizes to P8 = 127)
+// - `l_i    = ((l_i · alpha) >> 11) + Σ_c P8[c]`   (`EXP_LUT[0] = 2048 = 2^11`)
+// - `O_acc  = ((O_acc · alpha) >> 11) + Σ_c P8[c] · V_j[c]`
+//
+// `l_i` accumulates the *same* P8 values the array matmul consumes, so the
+// 2^7 quantization scale cancels exactly in the normalization
+//
+// - `q = recip32(2^32, l_i)`
+// - `O[c] = clamp8(((O_acc[c] · q) >> 16 + 64) >> (7 + o_shift))`
+//
+// with `o_shift = shift_to_bits(m, 8)` — the fast path's O `ScaleShift`.
+// Both paths then land in the same fixed-point domain (`≈ E[V]·2^(9−o_shift)`
+// before the Int8 clamp), so the flash `o8` is directly comparable to (and
+// no more saturating than) the fast path's; the two differ only by the
+// quantization order (P8 vs full-precision P, per-tile vs one-shot).
+//
+// Widths: `l_i ≤ m·127` and `|O_acc| ≤ m·127²` (the rescale is
+// non-increasing in magnitude and each tile adds at most `B_c·127²`), so
+// both fit the Int32 C-word domain for every `m ≤ c_slice_depth`, and the
+// 64-bit products `O_acc·alpha ≤ 2^35`, `O_acc·q ≤ 2^56` never overflow the
+// pipe's widened lanes (the RTL mirrors the same 64-bit math).
+
+/// The Flash Attention block-weight quantization, shared by the tiled
+/// recurrence and its full-row reference so both clamp identically:
+/// `min(EXP_LUT[clamp((m_new − s) >> smx_shift, 0, 255)] >> 4, 127)`
+/// (∈ [0, 127]; the row max always yields 2048 >> 4 = 128 → clamped 127).
+pub fn flash_p8(s: i32, m_new: i32, smx_shift: u32) -> i64 {
+    let d = ((m_new as i64) - (s as i64)) >> smx_shift.min(31);
+    let idx = d.clamp(0, 255) as usize;
+    ((exp_lut()[idx] as i64) >> 4).min(127)
+}
+
+/// The Flash Attention rescale factor for a running-max update:
+/// `EXP_LUT[clamp((m_new − m_i) >> smx_shift, 0, 255)]` (64-bit delta —
+/// `m_i` starts at `i32::MIN`, so `m_new − m_i` overflows 32 bits; the
+/// first tile's factor is irrelevant since `l_i`/`O_acc` start at 0).
+pub fn flash_alpha(m_new: i32, m_i: i32, smx_shift: u32) -> i64 {
+    let d = ((m_new as i64) - (m_i as i64)) >> smx_shift.min(31);
+    let idx = d.clamp(0, 255) as usize;
+    exp_lut()[idx] as i64
+}
+
+/// One query row's Flash Attention state: the running row max `m_i`, the
+/// running denominator `l_i` (Σ of the quantized weights P8), and the running
+/// output accumulator `O_acc` (one Int32 C word per head dimension).
+#[derive(Debug, Clone)]
+pub struct FlashAttnState {
+    /// Running row max (Int32 domain; `i32::MIN` at init — the pipe's `v_mx`
+    /// reset value, so the first tile's `alpha` is the 2048·exp(−huge) = 0
+    /// that zeroes the untouched accumulators).
+    pub m_i: i32,
+    /// Running denominator `l_i` = Σ P8 (rescaled per tile).
+    pub l_i: i64,
+    /// Running output accumulator (Int32 C-word domain, 64-bit math).
+    pub o_acc: Vec<i64>,
+}
+
+impl FlashAttnState {
+    /// Fresh state for one query row of a `d_h`-wide head.
+    pub fn new(d_h: usize) -> Self {
+        Self {
+            m_i: i32::MIN,
+            l_i: 0,
+            o_acc: vec![0i64; d_h],
+        }
+    }
+
+    /// The `FlashSoftmax` op's state half for one KV tile: advance `(m_i,
+    /// l_i)` and return the block's P8 weights together with the tile's
+    /// rescale factor (the `O_acc` rescale and the `P8·V` accumulation are
+    /// the op's other halves — see [`flash_attn_block`] for the fused
+    /// reference).
+    pub fn softmax_tile(&mut self, s_row: &[i32], smx_shift: u32) -> (Vec<i64>, i64) {
+        let m_blk = s_row.iter().copied().max().unwrap_or(i32::MIN);
+        let m_new = self.m_i.max(m_blk);
+        let alpha = flash_alpha(m_new, self.m_i, smx_shift);
+        let p8: Vec<i64> = s_row
+            .iter()
+            .map(|&c| flash_p8(c, m_new, smx_shift))
+            .collect();
+        // l_i = ((l_i·alpha) >> 11) + Σ P8 (the 2^11 cancels EXP_LUT[0]).
+        self.l_i = ((self.l_i * alpha) >> 11) + p8.iter().sum::<i64>();
+        self.m_i = m_new;
+        (p8, alpha)
+    }
+
+    /// The `FlashSoftmax` op's `O_acc` rescale half: `O_acc = (O_acc·alpha) >> 11`
+    /// with the tile's `alpha` (the `P8·V` accumulation follows in the O
+    /// matmul; the golden's accumulating matmul adds on top).
+    pub fn rescale_o(&mut self, alpha: i64) {
+        for o in self.o_acc.iter_mut() {
+            *o = (*o * alpha) >> 11;
+        }
+    }
+
+    /// The `FlashNormalize` op: `q = recip32(2^32, l_i)` (l_i ≥ 127 always —
+    /// the row max contributes P8 = 127 to every tile's sum), then
+    /// `y[d] = clamp8(((O_acc[d]·q) >> 16 + 64) >> (7 + o_shift))` — the
+    /// fast path's `ScaleShift(o_shift)` domain (see the module note above).
+    pub fn normalize(&self, o_shift: u32) -> Vec<i32> {
+        let q = recip32(1i64 << 32, self.l_i);
+        let sh = 7 + o_shift.min(31);
+        self.o_acc
+            .iter()
+            .map(|&o| ((((o * q) >> 16) + 64) >> sh).clamp(-128, 127) as i32)
+            .collect()
+    }
+}
+
+/// The fused one-tile reference: [`FlashAttnState::softmax_tile`] + the
+/// `O_acc` rescale + the `Σ P8·V` accumulation, in one call. `s_row` is the
+/// tile's scores (Int32), `v` the tile's `B_c × d_h` Int8 values (row-major).
+pub fn flash_attn_block(
+    state: &mut FlashAttnState,
+    s_row: &[i32],
+    v: &[i32],
+    d_h: usize,
+    smx_shift: u32,
+) {
+    assert_eq!(
+        s_row.len(),
+        v.len() / d_h,
+        "flash_attn_block: score width {} != v rows {} (d_h = {d_h})",
+        s_row.len(),
+        v.len() / d_h
+    );
+    let m_blk = s_row.iter().copied().max().unwrap_or(i32::MIN);
+    let m_new = state.m_i.max(m_blk);
+    let alpha = flash_alpha(m_new, state.m_i, smx_shift);
+    let p8: Vec<i64> = s_row
+        .iter()
+        .map(|&c| flash_p8(c, m_new, smx_shift))
+        .collect();
+    state.l_i = ((state.l_i * alpha) >> 11) + p8.iter().sum::<i64>();
+    for d in 0..d_h {
+        let mut acc = (state.o_acc[d] * alpha) >> 11;
+        for (c, &p) in p8.iter().enumerate() {
+            acc += p * (clamp_to(v[c * d_h + d], 8) as i64);
+        }
+        state.o_acc[d] = acc;
+    }
+    state.m_i = m_new;
+}
+
+/// The full-row (single-tile) Flash Attention head reference: applies the
+/// exact same P8-domain recurrence over each query row's whole `m`-wide score
+/// row at once, then normalizes — `m × d_h` Int8 out, row-major. The
+/// scheduled per-tile run matches this bit-for-bit when the global row max
+/// falls in the first KV tile (every `alpha` is then the 2048 identity and
+/// the truncations coincide), and within a few LSBs in general.
+pub fn flash_attn_head(
+    s: &[i32],
+    v: &[i32],
+    m: usize,
+    d_h: usize,
+    smx_shift: u32,
+    o_shift: u32,
+) -> Vec<i32> {
+    assert_eq!(s.len(), m * m, "flash_attn_head: S is m×m ({m}×{m})");
+    assert_eq!(v.len(), m * d_h, "flash_attn_head: V is m×d_h");
+    let mut out = vec![0i32; m * d_h];
+    for r in 0..m {
+        let mut st = FlashAttnState::new(d_h);
+        flash_attn_block(&mut st, &s[r * m..(r + 1) * m], v, d_h, smx_shift);
+        let o = st.normalize(o_shift);
+        out[r * d_h..(r + 1) * d_h].copy_from_slice(&o);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -808,5 +992,244 @@ mod tests {
         assert_eq!(quantize_f(-1.5, 8), -2);
         assert_eq!(quantize_f(999.0, 8), 127);
         assert_eq!(quantize_f(-999.0, 8), -128);
+    }
+
+    // ---- Flash Attention online-softmax ------------------------------------
+
+    /// The op-level decomposition (what `FlashSoftmax` + the accumulating O
+    /// matmul compute): per tile, `softmax_tile` + `rescale_o` + the manual
+    /// `Σ P8·V` accumulation, then `normalize`.
+    fn flash_tiled_decomp(
+        s: &[i32],
+        v: &[i32],
+        m: usize,
+        d_h: usize,
+        b_c: usize,
+        smx_shift: u32,
+        o_shift: u32,
+    ) -> Vec<i32> {
+        let mut out = vec![0i32; m * d_h];
+        for r in 0..m {
+            let mut st = FlashAttnState::new(d_h);
+            for (j, tile) in s[r * m..(r + 1) * m].chunks(b_c).enumerate() {
+                let (p8, alpha) = st.softmax_tile(tile, smx_shift);
+                st.rescale_o(alpha);
+                for d in 0..d_h {
+                    let mut acc = st.o_acc[d];
+                    for (c, &p) in p8.iter().enumerate() {
+                        let vc = v[(j * b_c + c) * d_h + d];
+                        acc += p * (clamp_to(vc, 8) as i64);
+                    }
+                    st.o_acc[d] = acc;
+                }
+            }
+            let o = st.normalize(o_shift);
+            out[r * d_h..(r + 1) * d_h].copy_from_slice(&o);
+        }
+        out
+    }
+
+    fn flash_rng(seed: u64) -> crate::rng::XorShift64 {
+        crate::rng::XorShift64::new(seed)
+    }
+
+    /// Uniform draw in `[lo, hi)`.
+    fn rand_range(rng: &mut crate::rng::XorShift64, lo: i32, hi: i32) -> i32 {
+        lo + (rng.next_u64() % (hi - lo) as u64) as i32
+    }
+
+    fn rand_scores(rng: &mut crate::rng::XorShift64, n: usize, spread: i32) -> Vec<i32> {
+        (0..n).map(|_| rand_range(rng, -spread, spread)).collect()
+    }
+
+    #[test]
+    fn flash_p8_and_alpha_values() {
+        // shift = 0: the LUT index is the raw delta.
+        let s = [5i32, 3, -100, 7];
+        let m_new = 7;
+        let p8: Vec<i64> = s.iter().map(|&c| flash_p8(c, m_new, 0)).collect();
+        let expect: Vec<i64> = s
+            .iter()
+            .map(|&c| ((exp_lut()[(7 - c).clamp(0, 255) as usize] as i64) >> 4).min(127))
+            .collect();
+        assert_eq!(p8, expect);
+        // the row max always quantizes to 127 (2048 >> 4 = 128 clamps).
+        assert_eq!(flash_p8(7, 7, 0), 127);
+        assert_eq!(flash_p8(5, 7, 4), ((exp_lut()[0] as i64) >> 4).min(127));
+        // alpha: identity at delta 0, 2048 at the init max, 0 past the LUT.
+        assert_eq!(flash_alpha(7, 7, 0), 2048);
+        assert_eq!(flash_alpha(0, i32::MIN, 8), exp_lut()[255] as i64);
+        // the 64-bit delta does not overflow at the init max.
+        assert!(flash_alpha(i32::MAX, i32::MIN, 0) >= 0);
+    }
+
+    #[test]
+    fn flash_state_recurrence() {
+        // Hand-checked small case: m = 4, d_h = 1, tiles of 2 + 2, shift 0.
+        let s = [5i32, 3, -100, 7];
+        let v = [10i32, -20, 30, 40];
+        let e2 = exp_lut()[2] as i64; // EXP_LUT[(5-3) >> 0]
+        let p8_3 = e2 >> 4; // P8 of the score 3 against the tile-0 max 5
+        let mut st = FlashAttnState::new(1);
+        // Tile 0: m_new = 5 (init max is irrelevant: l/O start at 0), alpha 0.
+        let (p8, _alpha0) = st.softmax_tile(&s[..2], 0);
+        assert_eq!(p8, vec![127, p8_3]);
+        // l = Σ P8 (the alpha rescale of the zero init contributes nothing).
+        let l0 = 127 + p8_3;
+        assert_eq!(st.l_i, l0);
+        assert_eq!(st.m_i, 5);
+        // Tile 1: m_new = 7, alpha = EXP_LUT[(7-5)>>0] = EXP_LUT[2].
+        let (p8, alpha) = st.softmax_tile(&s[2..], 0);
+        assert_eq!(alpha, e2);
+        assert_eq!(p8, vec![0, 127]); // -100: delta 107 -> EXP_LUT 3 >> 4 = 0
+        assert_eq!(st.l_i, ((l0 * e2) >> 11) + 127);
+        assert_eq!(st.m_i, 7);
+        // The op-level decomposition (softmax_tile + rescale_o + the manual
+        // PV accumulation, as FlashSoftmax + the O matmul run it) must equal
+        // the fused flash_attn_block reference state for state, exactly.
+        let mut dec = FlashAttnState::new(1);
+        let (p8, alpha) = dec.softmax_tile(&s[..2], 0);
+        dec.rescale_o(alpha);
+        dec.o_acc[0] += p8[0] * v[0] as i64 + p8[1] * v[1] as i64;
+        let (p8, alpha) = dec.softmax_tile(&s[2..], 0);
+        dec.rescale_o(alpha);
+        dec.o_acc[0] += p8[0] * v[2] as i64 + p8[1] * v[3] as i64;
+        let mut fused = FlashAttnState::new(1);
+        flash_attn_block(&mut fused, &s[..2], &v[..2], 1, 0);
+        flash_attn_block(&mut fused, &s[2..], &v[2..], 1, 0);
+        assert_eq!(dec.m_i, fused.m_i);
+        assert_eq!(dec.l_i, fused.l_i);
+        assert_eq!(dec.o_acc, fused.o_acc);
+        // The hand-checked O: tile-0's PV is 127·v0 + p8_3·v1, rescaled by
+        // EXP_LUT[2] and added to tile-1's PV (0·v2 + 127·v3).
+        assert_eq!(st.m_i, 7);
+        assert_eq!(st.l_i, ((l0 * e2) >> 11) + 127);
+        let pv0 = 127 * v[0] as i64 + p8_3 * v[1] as i64;
+        assert_eq!(dec.o_acc[0], ((pv0 * e2) >> 11) + 127 * v[3] as i64);
+        // normalize matches the formula verbatim.
+        let q = recip32(1i64 << 32, dec.l_i);
+        let y = dec.normalize(3);
+        assert_eq!(
+            y[0],
+            clamp_to(((((dec.o_acc[0] * q) >> 16) + 64) >> 10) as i32, 8)
+        );
+    }
+
+    #[test]
+    fn flash_tiled_matches_full_row_when_max_in_tile0() {
+        // Exact match: every row's global max in KV tile 0 (all later alphas
+        // are the 2048 identity, the truncations coincide).
+        let (m, d_h, b_c, shift) = (16usize, 4usize, 8usize, 6u32);
+        let o_shift = shift_to_bits(m as u32, 8);
+        let mut rng = flash_rng(0xF1A5);
+        let mut s = Vec::new();
+        for r in 0..m {
+            let mut row = rand_scores(&mut rng, m, 4000);
+            // force the row max into tile 0 (column r % b_c).
+            let hi = *row.iter().max().unwrap_or(&0) + 5000;
+            row[r % b_c] = hi;
+            s.extend_from_slice(&row);
+        }
+        let v: Vec<i32> = (0..m * d_h)
+            .map(|_| rand_range(&mut rng, -127, 128))
+            .collect();
+        let tiled = flash_tiled_decomp(&s, &v, m, d_h, b_c, shift, o_shift);
+        let full = flash_attn_head(&s, &v, m, d_h, shift, o_shift);
+        assert_eq!(tiled, full, "tile-0-max rows must match bit-exactly");
+    }
+
+    #[test]
+    fn flash_tiled_within_2lsb_of_full_row() {
+        // General case: the global max lands anywhere; the per-tile rescale
+        // truncations drift by at most a couple of LSBs.
+        for seed in [1u64, 7, 33, 101, 977] {
+            let (m, d_h, b_c, shift) = (16usize, 3usize, 8usize, 8u32);
+            let o_shift = shift_to_bits(m as u32, 8);
+            let mut rng = flash_rng(seed);
+            let s: Vec<i32> = (0..m * m)
+                .map(|_| rand_range(&mut rng, -20000, 20000))
+                .collect();
+            let v: Vec<i32> = (0..m * d_h)
+                .map(|_| rand_range(&mut rng, -127, 128))
+                .collect();
+            let tiled = flash_tiled_decomp(&s, &v, m, d_h, b_c, shift, o_shift);
+            let full = flash_attn_head(&s, &v, m, d_h, shift, o_shift);
+            for (i, (&t, &f)) in tiled.iter().zip(&full).enumerate() {
+                assert!(
+                    (t - f).unsigned_abs() <= 2,
+                    "seed {seed} elem {i}: tiled {t} vs full-row {f}"
+                );
+            }
+            // Also across tile widths (1/3 columns -> more rescales).
+            for &bc in &[1usize, 3] {
+                let tiled = flash_tiled_decomp(&s, &v, m, d_h, bc, shift, o_shift);
+                for (i, (&t, &f)) in tiled.iter().zip(&full).enumerate() {
+                    assert!(
+                        (t - f).unsigned_abs() <= 2,
+                        "seed {seed} bc {bc} elem {i}: tiled {t} vs full-row {f}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The fast-path domain reference: full-precision `softmax_row` weights
+    /// quantized to Int8, the O matmul, and the `ScaleShift(o_shift)` — the
+    /// sequence the fast (non-flash) lowering emits for one head.
+    fn fast_path_ref(
+        s: &[i32],
+        v: &[i32],
+        m: usize,
+        d_h: usize,
+        smx_shift: u32,
+        o_shift: u32,
+    ) -> Vec<i32> {
+        let mut out = vec![0i32; m * d_h];
+        for r in 0..m {
+            let y = softmax_row(&s[r * m..(r + 1) * m], smx_shift);
+            for d in 0..d_h {
+                let mut acc = 0i64;
+                for c in 0..m {
+                    acc += y[c] as i64 * (clamp_to(v[c * d_h + d], 8) as i64);
+                }
+                out[r * d_h + d] = clamp_to((acc >> o_shift) as i32, 8);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn flash_matches_fast_path_scale_domain() {
+        // The flash o8 must land in the fast path's fixed-point domain
+        // (≈ E[V]·2^(9−o_shift)), NOT a 2^9-larger saturating one: this pins
+        // FlashNormalize's shift to the full o_shift = shift_to_bits(m, 8).
+        let (m, d_h, shift) = (8usize, 2usize, shift_to_bits(2, 8));
+        let o_shift = shift_to_bits(m as u32, 8);
+        // Uniform-ish scores, moderate V: neither path saturates.
+        let mut rng = flash_rng(0xBEEF);
+        let s: Vec<i32> = (0..m * m)
+            .map(|_| rand_range(&mut rng, -1000, 1000))
+            .collect();
+        let v: Vec<i32> = (0..m * d_h)
+            .map(|_| rand_range(&mut rng, -20, 21))
+            .collect();
+        let flash = flash_attn_head(&s, &v, m, d_h, shift, o_shift);
+        let fast = fast_path_ref(&s, &v, m, d_h, shift, o_shift);
+        for (i, (&f, &g)) in flash.iter().zip(&fast).enumerate() {
+            assert!(
+                (f - g).unsigned_abs() <= 4,
+                "elem {i}: flash {f} vs fast-path {g} (domain mismatch)"
+            );
+        }
+        // The saturation guard: uniform scores with V = 30 land at E[V]/2 for
+        // m = 8 (o_shift = 10) on BOTH paths — the verbatim (unshifted)
+        // formula would clamp to 127, and a shift_to_bits−9 variant would
+        // reach 2^8·30 and saturate too.
+        let s_uni = vec![100i32; m * m];
+        let v_uni = vec![30i32; m * d_h];
+        let flash_u = flash_attn_head(&s_uni, &v_uni, m, d_h, 8, o_shift);
+        let fast_u = fast_path_ref(&s_uni, &v_uni, m, d_h, 8, o_shift);
+        assert_eq!(flash_u, vec![15; m * d_h], "uniform flash o8: {flash_u:?}");
+        assert_eq!(fast_u, vec![15; m * d_h], "uniform fast o8: {fast_u:?}");
     }
 }

@@ -39,9 +39,11 @@ pub use scheduler::{Schedule, est_cycles, schedule};
 pub struct Compiler;
 
 impl Compiler {
-    /// Lower a model graph to a `Program` (doc §5.1).
-    pub fn lower(graph: &ModelGraph) -> Result<Program> {
-        lowering::lower(graph)
+    /// Lower a model graph to a `Program` for the target geometry `cfg`
+    /// (doc §5.1; only `FusedAttention` is cfg-dependent — fast path vs
+    /// flash tiling).
+    pub fn lower(graph: &ModelGraph, cfg: &HwConfig) -> Result<Program> {
+        lowering::lower(graph, cfg)
     }
 
     /// Plan + schedule a program on a concrete configuration (doc §5.2).

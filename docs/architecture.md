@@ -82,6 +82,8 @@ pub enum LayerSpec {
     // `kv_heads` groups, head h attends group h / (heads / kv_heads).
     // `rope_dim` (default `d_head`) applies RoPE to Q and K per head right
     // before QK^T (even, <= d_head; partial RoPE leaves trailing dims).
+    // m beyond min(pe_rows, pe_cols) rides the Flash Attention tiling
+    // (doc §2.2/§5.1): the m x m S/P matrices are never materialized.
     FusedAttention {
         m: u32, d: u32, heads: u32, weight: Precision, act: Precision,
         kv_heads: Option<u32>, rope_dim: Option<u32>,
@@ -255,6 +257,38 @@ Rust and the vector pipe implements the same algorithms in RTL):
   `q   = (2^32 + se/2) / se`                          (integer reciprocal, rounded)
   `p16_i = (e_i * q) >> 16`
   `y_i = clamp8((p16_i + 64) >> 7)`
+- **FlashSoftmax / FlashNormalize** (the Flash Attention online-softmax
+  recurrence, `ir::fp::flash_*` is the shared spec; lowering doc §5.1): the
+  m×m score/probability matrices are never materialized — each query row
+  carries the running state `(m_i, l_i)` (`i32::MIN`/0 at init) across the
+  KV tiles, in a `pe_rows`-entry register file in the vector pipe (doc
+  §4.3). Per KV tile of scores `s` (Int32) with the running max update
+  `m_new = max(m_i, max s)`:
+
+  `alpha = EXP_LUT[ clamp((m_new − m_i) >> smx_shift, 0, 255) ]`
+  `P8[c] = min(EXP_LUT[ clamp((m_new − s[c]) >> smx_shift, 0, 255)] >> 4, 127)`
+  `l_i   = ((l_i · alpha) >> 11) + Σ_c P8[c]`   (`EXP_LUT[0] = 2^11`)
+  `O_acc = ((O_acc · alpha) >> 11) + Σ_c P8[c] · V[c]`   (the O matmul accumulates on top)
+
+  The first tile's `m_i − max s` wraps 32 bits and clamps to
+  `EXP_LUT[255] = 0` exactly like the golden's 64-bit delta — `alpha = 0`
+  zeroes the untouched accumulators. `P8` is the Int8 array-operand
+  encoding of the block weights (the row max always quantizes to 127), and
+  `l_i` accumulates the *same* values the matmul consumes, so the 2^7
+  quantization scale cancels in the normalization
+  (`FlashNormalize`, one query row):
+
+  `q = recip32(2^32, l_i)`
+  `y = clamp8(((O_acc · q) >> 16 + 64) >> (7 + o_shift))`
+
+  with `o_shift = shift_to_bits(m, 8)` — the fast path's O `ScaleShift`
+  over the **full** sequence length `m` (the P8 domain is `O_acc ≈
+  l_i·E[V]·2^7/2^11`, so the normalization lands in the same fixed-point
+  domain as the fast path; a `m`-tile-sized shift would mis-scale it —
+  `flash_matches_fast_path_scale_domain` pins this). Widths:
+  `l_i ≤ m·127`, `|O_acc| ≤ m·127²`, the 64-bit products
+  `O_acc·alpha ≤ 2^35` and `O_acc·q ≤ 2^56` never overflow (the RTL
+  mirrors the same 64-bit math on the widened lanes).
 - **SwiGLU** (in1: Int16 silued gate, in2: Int8 up, out: Int8):
   `y = clamp8((in1 * in2 + (1<<14)) >> 15)`
 - **Extend** (in: Int8, out: Int32): `y = sext(x)` — sign-extension only,
@@ -329,7 +363,7 @@ w2: lo16 | n_off(16)  (lo16 aliased per op kind, below)
 w3: m_t(8) | n_t(8) | vec_op(4) | shift(5) | rsvd(7)
 w4: len(32)
 w5: ext_addr(32)  (VEC non-RoPE: lo16 = C row offset, [23:16] = Scale `u`,
-                   [31:24] reserved 0)
+                   [31:24] = d_h for FlashSoftmax, 0 otherwise)
 ```
 
 `w1`/`w2[0:16]`/`w5` slots by op kind:
@@ -338,7 +372,7 @@ w5: ext_addr(32)  (VEC non-RoPE: lo16 = C row offset, [23:16] = Scale `u`,
 |----------------|----------------------------|--------------------|------------------|-----------------------------|
 | `DMA_LOAD/STORE` | bank-family row offset   | off-chip `stride`  | `m_off` (rows)   | `ext_addr`                  |
 | `COMPUTE_TILE` | `k_t`                     | `k_off`            | C drain row offset | `ext_addr`                |
-| `VEC_POST` non-RoPE | A dst row offset      | A src row offset   | `m_off` (m)      | lo16 = C row offset, [23:16] = Scale `u` (0 for every other op), [31:24] = 0 |
+| `VEC_POST` non-RoPE | A dst row offset      | A src row offset   | `m_off` (m)      | lo16 = C row offset, [23:16] = Scale `u` (0 for every other op), [31:24] = d_h for FlashSoftmax (0 otherwise) |
 | `VEC_POST` RoPE  | `k_t` (FREQ class)        | `rope_dim`         | `m_off` (m)      | `pos_offset`                |
 | others         | 0                          | 0                  | 0                | 0                           |
 
@@ -383,8 +417,11 @@ Bank ids are in the **microcode space and unified across every unit** (DMA,
 4=C0, 5=C1 (double-buffered pairs).
 `vec_op` (4 bits): 0=ScaleShift(out8), 1=SiLU, 2=RmsNorm, 3=Softmax,
 4=Transpose, 5=SwiGLU, 6=Extend, 7=Relu2, 8=RoPE, 9=Add, 10=L2Norm,
-11=Sub, 12=Scale, 13=Conv1D; `shift` (5 bits, 0..=31) parameterizes
-ScaleShift/Softmax/Relu2 and carries the Conv1D tap count `K` (1..=4); the
+11=Sub, 12=Scale, 13=Conv1D, 14=FlashSoftmax, 15=FlashNormalize; `shift`
+(5 bits, 0..=31) parameterizes
+ScaleShift/Softmax/Relu2 and carries the Conv1D tap count `K` (1..=4);
+the flash ops carry their quantization shifts (`smx_shift`/`o_shift`,
+§2.2); the
 Scale factor `u` rides `w5[23:16]` (`scale_u`).
 For `VEC_POST`, `m_off`/`n_off` carry the region shape (m, n).
 SwiGLU reads the `src` C bank (silued gate, Int16-in-C domain) and the
@@ -447,12 +484,16 @@ row scale `r`/`q`), and
 `APPLY` (16, scale and store the strip using the held scalar). The per-row
 order is `RESET → [C-load + ACCUM]×strips → COMPUTE →
 [C-load + (ACCUM_SE)]* → [C-load + APPLY + store]×strips` (§4.3).
+`RESET` doubles as the Flash Attention state-file clear: a `VEC_FLAG_RESET`
+`FlashSoftmax` launch (the query tile's first, §4.3) clears every
+row-state entry to `(i32::MIN, 0)`.
 
 The vector pipe's restoring divider runs a fixed `VEC_DIV_STEPS = 54` steps
 (RmsNorm dividend `n·2^40`, which needs all 54 bits for `n < 2^14`; the
 L2Norm dividend `2^40` fits with room to spare), the integer square root a
-fixed `VEC_ISQ_STEPS = 32`, and the Softmax-only divider a fixed
-`VEC_SMX_DIV_STEPS = 33` (`q = ⌊(2^32 + se/2)/se⌋ ≤ 2^32`).
+fixed `VEC_ISQ_STEPS = 32`, and the Softmax/FlashNormalize divider a fixed
+`VEC_SMX_DIV_STEPS = 33` (`q = ⌊(2^32 + se/2)/se⌋ ≤ 2^32`; FlashNormalize's
+dividend is the state's `l_i`, `q = recip32(2^32, l_i)`).
 
 The compiler emits uops; `sdac-arch`'s uop sequencer consumes the same words.
 
@@ -784,7 +825,8 @@ in:  dma_rdata[dma_bus_bits-1:0]      # 1-cycle read latency
 `vector_lanes` lanes of 32-bit data, fed from C-bank slice reads (one region
 row = `n` values per cycle, chunked by `lanes`). Ops per `ir::fp` semantics,
 one op per uop (`ScaleShift`/`SiLU`/`RmsNorm`/`L2Norm`/`Softmax`/
-`Transpose`/`SwiGLU`/`Extend`/`Relu2`/`RoPE`/`Add`/`Sub`/`Scale`/`Conv1D`):
+`Transpose`/`SwiGLU`/`Extend`/`Relu2`/`RoPE`/`Add`/`Sub`/`Scale`/`Conv1D`/
+`FlashSoftmax`/`FlashNormalize`):
 
 - **LUTs**: a 12-bit **EXP ROM** (natural-exponential table for `Softmax`,
   indexed by the reduced exponent/mantissa), a 16-bit **SILU ROM**, a
@@ -858,6 +900,41 @@ one op per uop (`ScaleShift`/`SiLU`/`RmsNorm`/`L2Norm`/`Softmax`/
   class / `rope_dim` / `pos`), so an in-bank RoPE requires a row-0
   tenant.
 
+**Flash Attention row state (`FlashSoftmax`/`FlashNormalize`, doc §2.2).**
+The pipe carries a **row-state register file**: `pe_rows` entries of 64 bits
+each (`m_i`: i32 low word, `l_i`: u32 high word), indexed by the uop's
+`row_off_c` — one entry per query row of the current tile. A
+`VEC_FLAG_RESET` launch (emitted by the scheduler at each query tile's
+start) clears every entry to `(i32::MIN, 0)`; the flash uops never touch
+the legacy `v_mx`/`v_se` row scalars. The scheduler expands each
+query-tile `FlashSoftmax`/`FlashNormalize` region into **per-row uops**
+(`m = 1`), so the state entries are the only thing that carries a row
+across KV tiles:
+
+- `FlashSoftmax` (one query row): launch → `P1` (the tile's row max,
+  `alpha`, the 64-bit `l_i` update) → `P2` (the `P8` weights out to the
+  dst A tenant at `row_off_a + v_row`, the state-entry rewrite) → `P3`
+  (the `O_acc` rescale — it **skips the divider**). The score row is read
+  from the S tile's C bank (`src`); the `O_acc` accumulator row lives in
+  the **opposite** C bank and is latched through the inverted bank mux
+  (the same capture enable/address as the `vrowc` row latch), rescaled
+  word-by-word for `d_h < lanes` (the `d_h` head-width rides the uop's
+  `ext_addr` slot into `v_pos[31:24]`, not `v_pos[15:0]` which is the
+  row offset). The first tile's `alpha = 0` is the zeroing mechanism for
+  the untouched accumulators (the golden starts its row state at
+  `(i32::MIN, 0)` the same way).
+- `FlashNormalize` (one query row): launch → `DIV` (the 33-step
+  reciprocal `q = recip32(2^32, l_i)` from the state entry, the smx
+  dividend configuration) → `P3` (the normalized Int8 row written to the
+  head's o8 A tenant at `row_off_a + pos + r`, `pos` the query tile's row
+  base — the o8 A-tenant write row is `row_off_a`, the C read row is
+  `row_off_c`).
+
+The FS uop also claims the opposite C bank (`xb = !src`) in the
+sequencer's vec `need` mask and the core's `vec_mask` (the Conv1D
+third-bank pattern): the O_acc rescale write targets that bank at
+`v_row + row_off_c`, words `< d_h`.
+
 **Wide multi-strip row reduction (doc §2.3 flags).** When `n > pe_cols` a row
 does not fit one C-bank row, so the pipe processes it per row (`m = 1` uops),
 C-loading each `n_s`-wide strip (strip width `pe_cols` for `RmsNorm`/`L2Norm`,
@@ -903,7 +980,13 @@ no region to strip-load, and the A write has no column offset). `Transpose`
 reads/writes whole bank rows and keeps the bank-width bounds. `n <= lanes`
 chunks the elementwise ops. `RoPE` is single-shot (no strips): the whole
 (m, d_h) region is one pass, so `n = d_h <= pe_rows` (the A row width) and
-`m <= a_depth`; a head sub-view never exceeds a bank row.
+`m <= a_depth`; a head sub-view never exceeds a bank row. `FlashSoftmax`/
+`FlashNormalize` fit the **query-tile** regions: the single-chunk row width
+`n <= min(pe_cols, pe_rows, lanes)` (v1 — the row-state scalars and the
+opposite-bank `O_acc` latch are per-row, so a multi-chunk row would need
+chunk plumbing the single-chunk gate keeps out of the pipe) and the tile
+rows within both slice depths (the score/`O_acc` rows are C-bank rows, the
+P8/o8 rows A-bank rows).
 
 **Cycle counts (DSE + sim agree):** `ScaleShift/SiLU/SwiGLU/Extend/Relu2/
 Add/Sub/Scale: ceil(n/lanes) * m`; `RoPE: ceil(n/lanes) * m` (one pass, the
@@ -913,7 +996,10 @@ chunk passes); `RmsNorm`/`L2Norm: 2*ceil(n/lanes)*m + m*(54+32)` (two chunk
 passes + the 54-step division + the 32-step `isqrt`; a wide region uses
 `ceil(n/pe_cols)` strips per pass); `Softmax: 3*ceil(n/lanes)*m + m*33`
 (three chunk passes + the 33-step division; a wide region uses
-`ceil(n/min(pe_cols,pe_rows))` strips per pass); `Transpose: m*n`.
+`ceil(n/min(pe_cols,pe_rows))` strips per pass); `Transpose: m*n`;
+`FlashSoftmax: 3*m` per KV tile (three single-chunk passes — no divider)
+plus one `RESET` uop per query tile; `FlashNormalize: m*(33+1)` (the
+33-step division + the P3 write).
 
 ### 4.4 Uop sequencer
 
@@ -1119,6 +1205,32 @@ evictions). In-place ops use `out == in1`. Lowerings:
   a narrow Y accumulates in its C bank with zero C traffic. A final
   `ScaleShift(shift_to_bits(d,8))` quantizes `Y` to the Int8 `y8` output
   (strip-scheduled for wide d).
+  **Flash Attention** (`m > min(pe_rows, pe_cols)`,
+  `ir::tiling::attention_fast_path` false): the same per-head expansion
+  with the S/P middle **tiled** — the m×m `S_h`/`P8_h` matrices are never
+  materialized. Query tiles `B_r = min(m, pe_rows, a_depth, c_depth)` rows
+  and KV tiles `B_c = min(m, pe_cols, pe_rows, lanes, a_depth, c_depth)`
+  cols (`attention_tiles`). Per KV group (GQA as above): the per-tile K
+  projection at the tile's row window (`a_off = c·B_c`), the K^T re-pack
+  chain and the V projection per KV tile. Per query tile `r`: the Q
+  projection at `a_off = r·B_r` + quantization (+ RoPE at the tile's
+  position base), then per KV tile `c` the `S_ij = q8·ktr8` tile
+  (B_r×B_c×d_h), a `FlashSoftmax` VecOp (the online-softmax recurrence of
+  doc §2.2 — the scheduler expands it into per-row uops carrying the
+  `(m_i, l_i)` row state, doc §4.3), and the accumulating `O_acc +=
+  p8·v8` matmul (B_r×d_h×B_c, the C-bank accumulator across the KV
+  tiles; the first `FlashSoftmax`'s `alpha = 0` zeroes the untouched
+  accumulator). After the KV tiles, one `FlashNormalize` VecOp (per-row
+  uops: `q = recip32(2^32, l_i)`, the o8 rows at the tile's row base)
+  writes the head's single `(m, d_h)` o8 tensor — placed **above** the
+  row-0 A-operand window every matmul A-loads into (doc §5.2). Pass B
+  (the Y matmuls + the final quantization) is unchanged. The flash `o8`
+  lands in the fast path's fixed-point domain (`o_shift =
+  shift_to_bits(m, 8)` over the **full** sequence length, doc §2.2); the
+  two differ only by the quantization order (P8 vs full-precision P,
+  per-tile vs one-shot). The flash path requires a **wide** Y
+  (`d > pe_cols`): a narrow Y is bank-only and its m-tiles cannot be
+  staged — narrow Y rides the fast path.
 - `GatedDeltaNet{m,d,heads,weight,act}` (d_h = d/heads) -> a **two-pass,
   per-head** expansion around one hardware `Loop`. **Pass A** (per head
   `h`, single-shot, before the loop): `Q_h = X·Wq[:, h·d_h..]`,
@@ -1254,7 +1366,16 @@ a wide Y stages its strips in the CSlot region — and the quantized
 A-stored regions (q8/k8/v8/o8, p8, ktr8) need `m ≤ pe_rows` and
 `d_h ≤ min(pe_rows, a_depth, c_depth)`. The QKV reduction (`k=d`), the O
 projection (`k=m`), and the Y projections (`k=d_h`) k-tile like any other
-matmul.
+matmul. These m bounds bind the **fast path** only (`m ≤ min(pe_rows,
+pe_cols)`, `attention_fast_path`): beyond it the **Flash Attention**
+tiling (`attention_tiles`: query tiles `B_r`, KV tiles `B_c`, doc §5.1)
+keeps the S_ij/P8 tiles, the per-tile q8/o8 A-stores and the
+bank-resident O_acc within the banks — the m×m S/P matrices are never
+materialized and `m` is bounded only by the off-chip regions, plus
+`d_h ≤ vector_lanes` (the single-chunk flash rows, doc §4.3),
+`m ≤ a_depth` (the head's (m, d_h) o8 tenant) and a **wide** Y
+(`d > pe_cols` — a narrow Y is bank-only and its m-tiles cannot be
+staged).
 
 **Scheduling** (`scheduler::schedule`): a sequential uop program — no
 DMA/compute overlap is emitted (the hardware's bank-conflict masks still
@@ -1377,6 +1498,26 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
   rewrites the *whole* dst row at region width (Add, Sub, SwiGLU) marks
   the region dirty (`ext_written = false`) so the next eviction or the
   finalize re-stores it.
+  **Flash ops** (`FlashSoftmax`/`FlashNormalize`, doc §5.1's tiled
+  expansion) are expanded into **per-row uops** (`m = 1`, one query row
+  each — the `(m_i, l_i)` row state rides the pipe's state file across
+  them, doc §4.3). `FlashSoftmax`: the first uop of a query tile emits a
+  `VEC_FLAG_RESET` launch (clears the state file), registers the O_acc
+  tenant in the score tile's **opposite** C bank, and the per-row uops
+  read their score row from the S bank (which must not move across the
+  KV tiles — a moved S bank bails, the rescale would target the wrong
+  bank) and rescale the O_acc row on the opposite bank (the uop claims
+  both C banks in the sequencer's `need` mask and the core's `vec_mask`,
+  the Conv1D third-bank pattern); the P8 tile A-stores to a `place_a`
+  tenant. `FlashNormalize` writes the head's single (m, d_h) o8 A
+  tenant at `row_off + pos + r` (one tenant the per-tile uops write
+  their query rows into) — **placed above the row-0 A-operand window**
+  `[0, m_t)` that every matmul A-loads into (the *A operand* rule
+  below evicts only tenants overlapping that window surgically, so a
+  tenant at row 0 would have its first query tile's rows physically
+  overwritten by the next query tile's A-loads; `place_a_windowed`
+  first-fits at a row base >= `pe_rows`, evicting the previous head's
+  (A-stored) o8 to reuse the rows across heads).
 - *3D tile loop & zero-acc* — for each `(m-tile, n-tile)` the k-tiles run
   as `A-load, W-load, COMPUTE_TILE` triples accumulating in the C bank
   (the A sub-tile is re-loaded per n-tile, the W sub-tile per m-tile —
@@ -1579,6 +1720,9 @@ sram     = total_sram_bits * sram_bit_area
            * (1 + spare_sram_rows / total_rows)
            # total_rows = pe_rows*a_depth + phys_cols*w_depth + pe_cols*c_depth
 vec      = lanes * std_cell_area_um2 * 32
+           + pe_rows * 64 * std_cell_area_um2
+           # the Flash Attention row-state register file (§4.3): pe_rows
+           # entries x 64 bits (m_i/l_i per query row), unconditional
 fifo     = fifo_depth * (pe_rows*8 + phys_cols*wbits + pe_cols*32) * sram_bit_area
 router   = rows*cols*2 * std_cell_area_um2 * 8
 die      = (pe + sram + vec + fifo + router) / routing_utilization
@@ -1591,6 +1735,12 @@ without running the scheduler, which the DSE must not depend on):
 tiles: the §5.2 3D tiling (m_t/m_tiles, n_t/n_tiles, k_t/k_tiles)
 compute  = Σ over (m,n,k) sub-tiles (k_j + 2·m_j + pcols − 1)   # §4.1
            + the vec counts from §4.3
+           # FusedAttention flash path: the matmul families tile at the
+           # B_r/B_c query/KV-tile geometry (exact last tiles — the
+           # per-tile overhead is real: the streams sweep the full
+           # physical width per tile); the vec counts are the §4.3
+           # flash rows (FS 3 per query row per KV tile, FN 34 per query
+           # row) + one RESET uop per query tile
 dma_bytes: MatMul n_tiles·m·k + m_tiles·k·packed_row_bytes(n, weight) + 4·m·n
            # A re-loaded per n-tile, W re-loaded per m-tile (the 3D
            # lowering, §5.2; the W rows are bit-packed at the layer's
@@ -1598,7 +1748,8 @@ dma_bytes: MatMul n_tiles·m·k + m_tiles·k·packed_row_bytes(n, weight) + 4·m
            # unconditionally (it is stored only for the model output —
            # approximation);
            SwiGLU 2·n·m + 2·(2n)·packed_row_bytes(n, weight) + m·n;
-           FusedAttention m·d + 2·d·(packed_row_bytes(d, weight)
+           FusedAttention (fast path, m <= min(pe_rows, pe_cols))
+               m·d + 2·d·(packed_row_bytes(d, weight)
                + packed_row_bytes(kv_d, weight)) + 2·m·(d + kv_d)
                + (2·heads−1)·4·m·d if d > pe_cols
                # Wq/Wo full width, Wk/Wv at the GQA projection width
@@ -1606,6 +1757,15 @@ dma_bytes: MatMul n_tiles·m·k + m_tiles·k·packed_row_bytes(n, weight) + 4·m
                # head, K/V per KV group; wide-Y CSlot strip traffic
                # (head 0 C-stores, later heads C-load the running sum;
                # §5.1 pass B);
+           FusedAttention (flash path)
+               m·d + the same weight terms + 2·heads·m·d_h
+               + 2·kv_heads·m·d_h + (2·heads−1)·4·m·d if d > pe_cols
+               # per head the o8 tile's store + reload for pass B (the
+               # flash head's output stream — the m×m S/P never cross
+               # the boundary); per group the K^T8/V8 tile stores +
+               # reloads (counted once per group although every query
+               # head of the group reloads them); the q8 tile traffic
+               # rides the in-chip re-pack approximation;
            GatedDeltaNet 3·heads·m·d
                + 4·heads·d·packed_row_bytes(d_h, weight) + 5·m·d + m·d
                # A input (q/k/v per head), Wq/Wk/Wv/Wo (d×d_h each per
@@ -1622,13 +1782,24 @@ layer    = max(compute, dma) + 2·nops
 
 with `sub = m_tiles·n_tiles·k_tiles` and `nops` = the standard 3D
 lowering's uop count (MatMul: `3·sub + (1 if output) + 3`; SwiGLU:
-`6·sub + 3`; RmsNorm/L2Norm/Softmax: `2`; FusedAttention: `heads·(3·Σsub + 11)
+`6·sub + 3`; RmsNorm/L2Norm/Softmax: `2`; FusedAttention (fast path):
+`heads·(3·Σsub + 11)
 + 3`, plus `(2·heads−1)·ty_subtiles` for a wide Y (d > pe_cols: one C
 DMA uop per (m,n) strip, per head — C-store, and C-load of the running
 sum for heads after the first), plus inline RoPE `heads + kv_heads`
 (one in-bank uop per Q head and per K group), minus the GQA
 `kvn = 2·sub_tq + 8` uops each of the `heads − kv_heads` group followers
-skips (the K/V matmul uops + the re-pack/quant chain); Relu2FFN:
+skips (the K/V matmul uops + the re-pack/quant chain);
+FusedAttention (flash path, `B_r`/`B_c` = the `attention_tiles`
+geometry, `n_q`/`n_kv` the tile counts):
+`heads·(3·sub_q + 1 + n_kv·(3·sub_s + 1 + 3·sub_o) + 1 + n_q + 3·sub_y)`
++ `kv_heads·n_kv·(6·sub_k + 7)` + `3` (per head: the Q projection
+sub-tiles + SS q8, the per-KV-tile loop S+FS+O, FlashNormalize, the
+RESET per query tile, pass B's Y; per group: the KV-tile re-pack chain —
+K/V projections, quant, K^T re-pack, the re-pack DMAs; program-op level
+as the fast path — the per-row FS/FN expansion is the scheduler's and
+its cost rides the compute term: `3` per query row per KV tile for
+FlashSoftmax, `34` per query row for FlashNormalize); Relu2FFN:
 `3·sub_u + 3·sub_d + 5` (the two matmuls + the Relu2/SS chain);
 GatedDeltaNet: `heads·(9·psub + 6 + 4 + 16·m + 2 + 3·wsub) + y_c_nops + 1`
 (the three projection matmuls at `3·psub` each — `9·psub`, the six
@@ -1771,11 +1942,16 @@ weights it carries.
    naive nested loops). Full-NPU e2e (`tests/e2e.rs`, doc §9.3): the
    compiler's uop schedule executed on the cycle-accurate harness must
    stage the same off-chip output regions as the golden — bit for bit —
-   covering GQA attention, Ternary Relu2FFN, standalone full + partial
+   covering GQA attention, **Flash Attention** (m = 32 on an 8x8 array —
+   the tiled online-softmax path, incl. a GQA + partial-RoPE variant),
+   Ternary Relu2FFN, standalone full + partial
    RoPE, residual add, a full pre-norm block (RmsNorm + GQA/RoPE +
    residual, RmsNorm + SwiGLU + projection + residual), native packed
    Int4/Ternary MatMuls (incl. ragged rows), and a mixed-precision
-   Int8+Int4+Ternary graph on an Int8 array.
+   Int8+Int4+Ternary graph on an Int8 array. The `sdac-arch` core tests
+   additionally verify the flash datapaths themselves (single-row,
+   two-tile and 8-row `FlashSoftmax`/`FlashNormalize` sequences bit-exact
+   vs `ir::fp::FlashAttnState`).
 5. **Full-`npu_top` co-simulation** (`sdac-compiler/tests/cosim_npu.rs`):
    the emitted RTL is compiled to C++ (`verilator --cc --exe --build -O2`,
    with `OPT_FAST=-O1` via `MAKEFLAGS` — verilated.mk's default `-Os` makes

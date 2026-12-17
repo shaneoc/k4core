@@ -115,7 +115,7 @@ impl Bundle {
     /// The one-call path (the CLI `compile` flow): lower -> plan ->
     /// schedule -> bundle.
     pub fn compile(cfg: &HwConfig, graph: &ModelGraph) -> Result<Bundle> {
-        let program = crate::lowering::lower(graph)?;
+        let program = crate::lowering::lower(graph, cfg)?;
         let (plan, sched) = crate::Compiler::schedule(&program, cfg)?;
         Bundle::build(cfg, graph, &program, &plan, &sched.uops)
     }
@@ -282,7 +282,7 @@ impl Bundle {
 
         // Recompute the Program from the graph (the lowering is a pure
         // function) and verify the stored plan against it.
-        let program = crate::lowering::lower(&graph)?;
+        let program = crate::lowering::lower(&graph, &cfg)?;
         let derived = build_plan(&program, &cfg)?;
         ensure!(
             derived == plan,

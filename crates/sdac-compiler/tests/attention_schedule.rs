@@ -76,7 +76,7 @@ fn block_model() -> ModelGraph {
 fn block_model_schedules_single_tile() {
     let cfg = single_tile_cfg();
     let g = block_model();
-    let p = lower(&g).expect("lowers");
+    let p = lower(&g, &cfg).expect("lowers");
     let plan = build_plan(&p, &cfg).expect("plans");
     let s = schedule(&p, &plan, &cfg).expect("schedules (single-tile, evict_a regression)");
 

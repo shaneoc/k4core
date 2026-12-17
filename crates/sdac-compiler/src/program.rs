@@ -51,10 +51,16 @@ impl Tensor {
     }
 }
 
-/// `C = A·B` over the sub-views `A[m×k] @ (0, a_off)`, `B[k×n] @ (0, b_off)`
-/// into `C[m×n] @ (0, c_off)`. Exact integer matmul (i64 accumulation,
-/// i32 result) — no rounding in the op itself; the quantization happens in
-/// the following `Vec ScaleShift` (doc §5.1).
+/// `C = A·B` over the sub-views `A[m×k]` at region ROW `a_off`,
+/// `B[k×n] @ (0, b_off)` into `C[m×n] @ (0, c_off)`. Exact integer
+/// matmul (i64 accumulation, i32 result) — no rounding in the op itself;
+/// the quantization happens in the following `Vec ScaleShift` (doc §5.1).
+///
+/// `a_off` is the A operand's off-chip region ROW offset: the matmul reads
+/// region rows `[a_off, a_off + m)` (the flash path's per-tile Q/K/V
+/// projections read sub-row windows of X; every other program carries 0 —
+/// the A-load window starts at bank row 0 either way). `b_off` selects the
+/// weight tensor's head block; `c_off` must be 0.
 ///
 /// `b` is always a *weight* tensor: the golden and the offchip plan draw
 /// its values from `XorShift64::new(weight_seed(seed, op_index))`.
@@ -66,6 +72,7 @@ pub struct MatMul {
     pub m: u32,
     pub n: u32,
     pub k: u32,
+    /// The A region's row offset (0 for every non-flash program).
     pub a_off: u32,
     pub b_off: u32,
     pub c_off: u32,
@@ -99,7 +106,9 @@ pub struct VecOp {
     pub in1_bits: u32,
     pub in2_bits: u32,
     pub out_bits: u32,
-    /// RoPE position offset (0 for every other op kind).
+    /// RoPE position offset (0 for every other op kind). `FlashNormalize`
+    /// reuses it as the query tile's row base (doc §5.1): the scheduler
+    /// writes the tile's rows to the head's o8 tenant at `row_off + pos`.
     pub pos: u32,
 }
 

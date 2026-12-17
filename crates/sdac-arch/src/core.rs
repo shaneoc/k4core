@@ -362,6 +362,13 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     const OP_SUB: u32 = 11;
     const OP_SCALE: u32 = 12;
     const OP_CONV: u32 = 13;
+    // Flash Attention (doc §2.2/§5.1): one KV tile of the online-softmax
+    // recurrence per uop (one query row). The per-row state (m_i, l_i) lives
+    // in the `v_st*` register file below (indexed by the uop's row_off_c);
+    // VEC_FLAG_RESET on a FlashSoftmax launch clears every entry to
+    // (i32::MIN, 0) at the start of a query tile.
+    const OP_FSMX: u32 = 14;
+    const OP_FN: u32 = 15;
 
     let log2l = u64::from(fp::floor_log2(u64::from(lanes)));
     let ab_rows = addr_bits(rows);
@@ -442,11 +449,43 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let v_mx = h_vmx.out();
     let v_se = h_vse.out();
 
+    // Flash Attention row-state register file (doc §2.2/§5.1): one 64-bit
+    // entry per query row — bits [31:0] = the running row max `m_i`, bits
+    // [63:32] = the running denominator `l_i` — indexed by the uop's
+    // `row_off_c` (the latched `v_roc`, 0..B_r-1). A FlashSoftmax
+    // `VEC_FLAG_RESET` launch clears every entry to (i32::MIN, 0) at the
+    // start of a query tile; FlashSoftmax rewrites entry [v_roc] at its P2;
+    // FlashNormalize reads entry [v_roc]'s `l_i` for the normalize divider.
+    // The tile-major uop order (all B_r rows of one KV tile back to back)
+    // is what makes the per-row index necessary: a single (m_i, l_i) pair
+    // would mix rows.
+    let state_reset = Word::from_u64(0x8000_0000, 64);
+    let mut h_vstf: Vec<RegHandle> = Vec::with_capacity(rows as usize);
+    for s in 0..rows {
+        let h = b.reg_new(&format!("v_srf{s}"), state_reset.clone(), None)?;
+        h_vstf.push(h);
+    }
+    // The tile's rescale factor alpha (EXP_LUT[0] = 2^11 fits 12 bits),
+    // latched at FlashSoftmax P1's final chunk: the state file is rewritten
+    // at P2, so P3's O_acc rescale must use the value latched here (it was
+    // computed from the *previous* m_i and the new m_new).
+    let h_valpha = b.reg_new("v_alpha", Word::from_u64(0, 12), None)?;
+    let v_alpha = h_valpha.out();
+
     // Row latches (reg_finish'd after the bank loops)
     let mut h_vrowc: Vec<RegHandle> = Vec::with_capacity(cols as usize);
     for s in 0..cols {
         let t260 = b.reg_new(&format!("v_rc{s}"), Word::from_u64(0, 32), None)?;
         h_vrowc.push(t260);
+    }
+    // The opposite C bank's row (FlashSoftmax's O_acc accumulator lives on
+    // the score bank's opposite; the P3 rescale reads it). Same enable and
+    // address as `v_rc*` (one C read port, two banks — the comb read of the
+    // unselected bank), inverted bank mux.
+    let mut h_vrowo: Vec<RegHandle> = Vec::with_capacity(cols as usize);
+    for s in 0..cols {
+        let t260o = b.reg_new(&format!("v_occ{s}"), Word::from_u64(0, 32), None)?;
+        h_vrowo.push(t260o);
     }
     let mut h_vrowa: Vec<RegHandle> = Vec::with_capacity(rows as usize);
     for s in 0..rows {
@@ -493,6 +532,8 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
         h_vd.push(drow);
     }
     let vrowc_words: Vec<Src> = h_vrowc.iter().map(|h| h.out()).collect();
+    let vrowo_words: Vec<Src> = h_vrowo.iter().map(|h| h.out()).collect();
+    let stf_outs: Vec<Src> = h_vstf.iter().map(|h| h.out()).collect();
     let vrowa_bytes: Vec<Src> = h_vrowa.iter().map(|h| h.out()).collect();
     let vrowa2_bytes: Vec<Src> = h_vrowa2.iter().map(|h| h.out()).collect();
     let vout_words: Vec<Src> = h_vout.iter().map(|h| h.out()).collect();
@@ -566,12 +607,16 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let op_sub_now = onehot(&mut b, "vosubn", &op_now, OP_SUB)?;
     let op_scale_now = onehot(&mut b, "voscn", &op_now, OP_SCALE)?;
     let op_conv_now = onehot(&mut b, "vocvn", &op_now, OP_CONV)?;
+    let op_fsmx_now = onehot(&mut b, "vofsn", &op_now, OP_FSMX)?;
+    let op_fn_now = onehot(&mut b, "vofnn", &op_now, OP_FN)?;
     let op_relu2_q = onehot(&mut b, "vor2q", &v_op, OP_RELU2)?;
     let op_rope_q = onehot(&mut b, "vorpq", &v_op, OP_ROPE)?;
     let op_add_q = onehot(&mut b, "voaddq", &v_op, OP_ADD)?;
     let op_sub_q = onehot(&mut b, "vosubq", &v_op, OP_SUB)?;
     let op_scale_q = onehot(&mut b, "voscq", &v_op, OP_SCALE)?;
     let op_conv_q = onehot(&mut b, "vocvq", &v_op, OP_CONV)?;
+    let op_fsmx_q = onehot(&mut b, "vofsq", &v_op, OP_FSMX)?;
+    let op_fn_q = onehot(&mut b, "vofnq", &v_op, OP_FN)?;
 
     // Wide-strip mode flags (one-hot; 0 = legacy single-shot). `*_now` use
     // the input at the launch edge, the latched value otherwise (the
@@ -672,6 +717,32 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let t240 = b.mux("v_te_n2", &te_last, &z16c, &t239)?;
     let v_te_n = b.mux("v_te_n", &st_te, &t240, &v_te)?;
 
+    // Flash Attention row-state read (doc §2.2/§5.1): the `v_srf*` register
+    // file entry at the latched row index `v_roc` — m_i (low word), l_i (high
+    // word). The FlashNormalize divisor is built from `state_l` in the
+    // divider section below; FlashSoftmax's P1/P2 datapath (after the lane
+    // loops) uses both.
+    let mut entry_lows: Vec<Src> = Vec::with_capacity(rows as usize);
+    let mut entry_highs: Vec<Src> = Vec::with_capacity(rows as usize);
+    for s in 0..rows {
+        entry_lows.push(slc(
+            &mut b,
+            &format!("v_stlo{s}"),
+            &stf_outs[s as usize],
+            0,
+            32,
+        )?);
+        entry_highs.push(slc(
+            &mut b,
+            &format!("v_sthi{s}"),
+            &stf_outs[s as usize],
+            32,
+            64,
+        )?);
+    }
+    let state_m = sel_mux(&mut b, "v_fsm_rd", &entry_lows, &vroc_q)?; // m_i
+    let state_l = sel_mux(&mut b, "v_fsl_rd", &entry_highs, &vroc_q)?; // l_i
+
     // ---- shared divider (W_q steps; dividend pre-shifted by 54 - W_q) ----
     let c40_8 = b.const_("v_c40", Word::from_u64(40, 8))?;
     let c21_8 = b.const_("v_c21", Word::from_u64(21, 8))?;
@@ -685,8 +756,17 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let n33 = b.add_u("v_n33", &c32768_33, &se1e)?; // 2^32 + se/2
     let t236 = b.zero_ext("v_n33e", &n33, 54)?;
     let n54_smx = b.shl("v_n54s", &t236, &c21_8)?;
+    // FlashNormalize dividend: (2^32 + l_i/2) << 21 with the state file's
+    // l_i — the same recip32(2^32, l) form as the softmax sum, so the 33-step
+    // quotient q33 = div_q[53:21] is exactly the golden's q.
+    let t237f = slc(&mut b, "v_fn1", &state_l, 1, 32)?;
+    let fn1e = b.zero_ext("v_fn1e", &t237f, 33)?;
+    let n33f = b.add_u("v_fn33", &c32768_33, &fn1e)?; // 2^32 + l/2
+    let t236f = b.zero_ext("v_fn33e", &n33f, 54)?;
+    let n54_fn = b.shl("v_fn54s", &t236f, &c21_8)?;
     let t235n = b.mux("v_divn1", &op_rms_q, &n54_rms, &n54_smx)?;
-    let div_n_c = b.mux("v_divnc", &op_l2n_q, &n54_l2n, &t235n)?;
+    let t235nf = b.mux("v_divn1f", &op_fn_q, &n54_fn, &t235n)?;
+    let div_n_c = b.mux("v_divnc", &op_l2n_q, &n54_l2n, &t235nf)?;
     // Rms/L2 divisor: the golden's max(ss, floor) clamp, floor = n (RmsNorm)
     // or 1 (L2Norm — a zero row keeps r = 2^20). Legacy mode clamps in the
     // accumulator at row end (v_ss >= floor already); the wide COMPUTE clamp
@@ -700,7 +780,12 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let t234 = b.zero_ext("v_see54", &v_se, 54)?;
     let t235 = b.zero_ext("v_sse54", &d_rms_c, 54)?;
     let t233d = b.mux("v_divdc1", &op_rms_q, &t235, &t234)?;
-    let div_d_c = b.mux("v_divdc", &op_l2n_q, &t235, &t233d)?;
+    // FlashNormalize divisor: the state file's l_i (always > 0 at FN time:
+    // the global row max's tile contributes P8 = 127 to l_i, and every
+    // later tile has m_new == m_i so alpha = 2048 leaves l_i unchanged).
+    let t234f = b.zero_ext("v_fnsee54", &state_l, 54)?;
+    let t233df = b.mux("v_divdc1f", &op_fn_q, &t234f, &t233d)?;
+    let div_d_c = b.mux("v_divdc", &op_l2n_q, &t235, &t233df)?;
     let c54_6 = b.const_("v_c54", Word::from_u64(54, 6))?;
     let c33_6 = b.const_("v_c33", Word::from_u64(33, 6))?;
     let wq_c = b.mux("v_wqc", &op_rmsl_q, &c54_6, &c33_6)?;
@@ -752,8 +837,11 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let t_de3 = b.and_("v_de3", &st_p2, &ch_last)?;
     let t_de4 = b.and_("v_de4", &t_de3, &op_smx_q)?;
     let t_de5 = b.and_("v_de5", &vec_launch, &m_comp_now)?;
+    // FlashNormalize launches straight into the divider (clear its state).
+    let t_de7 = b.and_("v_de7", &vec_launch, &op_fn_now)?;
     let t_de6 = b.or_("v_deo1", &t_de2, &t_de4)?;
-    let div_enter = b.or_("v_de", &t_de6, &t_de5)?;
+    let t_de8 = b.or_("v_deo2", &t_de6, &t_de5)?;
+    let div_enter = b.or_("v_de", &t_de8, &t_de7)?;
     let zero55 = b.const_("v_zero55", Word::from_u64(0, 55))?;
     let t222a = b.mux("v_divrmla", &st_div, &rem_n, &div_rem)?;
     let t222 = b.mux("v_divrml", &div_enter, &zero55, &t222a)?;
@@ -837,6 +925,12 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let c256_11 = b.const_("v_c256_11", Word::from_u64(256, 11))?;
     // RoPE position: (row + pos_offset) mod 2^16 (the golden's mask).
     let v_pos16 = slc(&mut b, "v_pos16", &v_pos, 0, 16)?;
+    // FlashSoftmax's accumulator width d_h: the uop packs `row_off_c` in
+    // `w5[15:0]`, the Scale factor in `w5[23:16]` and `ext_addr` (= d_h) in
+    // `w5[31:24]`, and the sequencer emits the whole `w5` as `vec_pos` — so
+    // d_h lives in `v_pos[31:24]` (the O_acc rescale masks its slices < d_h).
+    let v_dh8 = slc(&mut b, "v_dh8", &v_pos, 24, 32)?;
+    let v_dh16 = b.zero_ext("v_dh16", &v_dh8, 16)?;
     // Relu2 round constant: 1 << (shift-1), or 0 at shift 0 — (1<<s)>>1.
     let v_twosh = b.shl("v_twosh", &one32, &v_sh)?;
     let v_round = b.shr("v_round", &v_twosh, &c1_8)?;
@@ -860,6 +954,11 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let mut y_rms = Vec::with_capacity(lanes as usize);
     let mut e_l = Vec::with_capacity(lanes as usize);
     let mut y_p3 = Vec::with_capacity(lanes as usize);
+    // Flash Attention lanes (second pass below, after the tile max): the P8
+    // block weights (zero-extended Int32 for the vout/A write and the sum
+    // tree) and the FlashNormalize output (the normalized Int8, as Int32).
+    let mut p8_32 = Vec::with_capacity(lanes as usize);
+    let mut y_fn = Vec::with_capacity(lanes as usize);
     for l in 0..lanes {
         let lc = b.const_(&format!("v_lc{l}"), Word::from_u64(u64::from(l), 16))?;
         let t205 = b.shl(&format!("v_jsh{l}"), &v_ch, &c_log2l)?;
@@ -1114,6 +1213,130 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let t183r = b.mux("v_se_nr", &v_vreset, &z32, &t187)?;
     b.reg_finish(h_vse, &t183r)?;
 
+    // ---- Flash Attention (doc §2.2/§5.1) ----
+    //
+    // The per-row state (m_i, l_i) lives in the `v_srf*` register file,
+    // indexed by the latched row offset `v_roc`. The tile-major uop order
+    // (all B_r rows of one KV tile back to back, then the next tile) is why
+    // the index is per-row: a single (m_i, l_i) pair would mix rows.
+    //
+    // FlashSoftmax (one query row, one KV tile): P1 computes the tile max
+    // and latches alpha = EXP_LUT[clamp((m_new − m_i) >> shift)] (the state
+    // file is rewritten at P2, so P3's rescale uses the latched value); P2
+    // writes the P8 weights to the dst A bank, updates l_i and rewrites the
+    // state entry; P3 rescales the O_acc row on the opposite C bank.
+    // FlashNormalize reads the state's l_i through the shared divider
+    // (q33 = recip32(2^32, l_i)) and writes the normalized row to the o8 A
+    // tenant at P3. The state-file read (state_m / state_l) lives above the
+    // divider section (the FN divisor is built there).
+
+    // The tile's new running max and rescale factor (shared across lanes).
+    let fm_lt = b.lt("v_fm_lt", &state_m, &mx_chunk)?;
+    let fm_new = b.mux("v_fm_new", &fm_lt, &mx_chunk, &state_m)?; // max(m_i, max_c S)
+    // The 32-bit delta wraps for the first tile's i32::MIN m_i; the golden's
+    // i64 delta clamps to EXP_LUT[255] = 0 the same way (fp::flash_alpha),
+    // so the unsigned `< 256` clamp below is bit-identical in both cases.
+    let fm_delta = b.sub("v_fm_dlt", &fm_new, &state_m)?;
+    let fm_dsh = b.ashr("v_fm_dsh", &fm_delta, &v_sh)?;
+    let fm_lt256 = b.lt_u("v_fm_lt2", &fm_dsh, &c256)?;
+    let fm_dsh8 = slc(&mut b, "v_fm_d8", &fm_dsh, 0, 8)?;
+    let fm_idx8 = b.mux("v_fm_ix8", &fm_lt256, &fm_dsh8, &c255_8)?;
+    let fm_alpha = b.rom("v_fm_alp", 12, &exp_data, &fm_idx8)?; // alpha
+
+    let c4_8 = b.const_("v_c4_8", Word::from_u64(4, 8))?;
+    let c127_8 = b.const_("v_c127_8", Word::from_u64(127, 8))?;
+    let c16_8 = b.const_("v_c16_8", Word::from_u64(16, 8))?;
+    let c7_8 = b.const_("v_c7_8", Word::from_u64(7, 8))?;
+    let c11_8 = b.const_("v_c11_8", Word::from_u64(11, 8))?;
+    let c32_64 = b.const_("v_c32_64", Word::from_u64(32, 64))?;
+    let c64_64 = b.const_("v_c64_64", Word::from_u64(64, 64))?;
+    let v_sh8 = b.zero_ext("v_sh8z", &v_sh, 8)?;
+    // Latch alpha at P1's final chunk (FS's single chunk): P2's l_i update
+    // and P3's O_acc rescale both read the latched value.
+    let alpha_en = b.and_("v_alen1", &st_p1, &op_fsmx_q)?;
+    let alpha_en2 = b.and_("v_alen2", &alpha_en, &ch_last)?;
+    let alpha_n = b.mux("v_al_n", &alpha_en2, &fm_alpha, &v_alpha)?;
+    b.reg_finish(h_valpha, &alpha_n)?;
+
+    // Second lane pass (after the tile max): the P8 block weights and the
+    // FlashNormalize output. Both read the latched C row (`v_rc*`): the S
+    // row during FlashSoftmax, the O_acc row during FlashNormalize.
+    for l in 0..lanes {
+        let lc = b.const_(&format!("v_2lc{l}"), Word::from_u64(u64::from(l), 16))?;
+        let t205f = b.shl(&format!("v_2jsh{l}"), &v_ch, &c_log2l)?;
+        let jf = b.or_(&format!("v_2j{l}"), &t205f, &lc)?;
+        let js_cf = slc(&mut b, &format!("v_2jsc{l}"), &jf, 0, ab_cols)?;
+        let xw = sel_mux(&mut b, &format!("v_2xw{l}"), &vrowc_words, &js_cf)?;
+        let in_nf = b.lt_u(&format!("v_2inn{l}"), &jf, &v_n)?;
+
+        // FlashSoftmax P2: P8 = min(EXP_LUT[clamp((m_new − S) >> shift, 0,
+        // 255)] >> 4, 127); masked lanes contribute 0 to the row sum.
+        let f_dx = b.sub(&format!("v_2fdx{l}"), &fm_new, &xw)?;
+        let f_dsh = b.ashr(&format!("v_2fdsh{l}"), &f_dx, &v_sh)?;
+        let f_lt = b.lt_u(&format!("v_2flt{l}"), &f_dsh, &c256)?;
+        let f_dsh8 = slc(&mut b, &format!("v_2fd8{l}"), &f_dsh, 0, 8)?;
+        let f_idx = b.mux(&format!("v_2fix{l}"), &f_lt, &f_dsh8, &c255_8)?;
+        let f_e = b.rom(&format!("v_2fexp{l}"), 12, &exp_data, &f_idx)?;
+        let f_e4 = b.shr(&format!("v_2fe4{l}"), &f_e, &c4_8)?; // 0..=128
+        let f_e48 = slc(&mut b, &format!("v_2fe48{l}"), &f_e4, 0, 8)?;
+        let f_gt = b.lt_u(&format!("v_2fgt{l}"), &c127_8, &f_e48)?; // == 128
+        let f_p8 = b.mux(&format!("v_2fp8{l}"), &f_gt, &c127_8, &f_e48)?; // min(·,127)
+        let f_p8z = b.zero_ext(&format!("v_2fp8z{l}"), &f_p8, 32)?;
+        p8_32.push(b.mux(&format!("v_2fp8m{l}"), &in_nf, &f_p8z, &z32)?);
+
+        // FlashNormalize P3: y8 = clamp8(((sext64(O)·zext64(q33)) >> 16 +
+        // 64) >> (7 + o_shift)) — the fast path's ScaleShift(o_shift) domain.
+        let o64 = b.sign_ext(&format!("v_2fo64{l}"), &xw, 64)?;
+        let q64 = b.zero_ext(&format!("v_2fq64{l}"), &q33, 64)?;
+        let fprod = b.mul(&format!("v_2fp{l}"), &o64, &q64)?; // 64-bit signed
+        let fsh16 = b.ashr(&format!("v_2fsh16{l}"), &fprod, &c16_8)?;
+        let fad = b.add(&format!("v_2fad{l}"), &fsh16, &c64_64)?;
+        let fn_sh = b.add_u(&format!("v_2fnsh{l}"), &v_sh8, &c7_8)?; // 7 + o_shift
+        let frs = b.ashr(&format!("v_2frs{l}"), &fad, &fn_sh)?;
+        y_fn.push(clamp_signed(&mut b, &format!("v_2fyc{l}"), &frs, 8)?);
+    }
+    let p8_sum = sum_tree(&mut b, "v_2psc", &p8_32)?; // Σ P8 (32-bit)
+
+    // l_i' = ((l_i·alpha) >> 11) + Σ P8 (the 2^11 cancels EXP_LUT[0] = 2^11;
+    // l_i < 2^18 and alpha <= 2^11, so the product fits 64 bits).
+    let l64 = b.zero_ext("v_f_l64", &state_l, 64)?;
+    let a64 = b.zero_ext("v_f_a64", &v_alpha, 64)?;
+    let lprod = b.mul_u("v_f_lprod", &l64, &a64)?;
+    let lsh = b.shr("v_f_lsh", &lprod, &c11_8)?;
+    let p8_64 = b.zero_ext("v_f_p864", &p8_sum, 64)?;
+    let lnew = b.add("v_f_lnew", &lsh, &p8_64)?;
+    let lnew32 = slc(&mut b, "v_f_ln32", &lnew, 0, 32)?; // l_i'
+
+    // The state entry write: FlashSoftmax P2's final chunk rewrites entry
+    // [v_roc] with (m_new, l_i'); a FlashSoftmax RESET launch clears every
+    // entry to (i32::MIN, 0).
+    let fs_wr = b.and_("v_f_sw1", &st_p2, &op_fsmx_q)?;
+    let fs_wr2 = b.and_("v_f_sw2", &fs_wr, &ch_last)?;
+    let reset_fire = b.and_("v_f_rf1", &vec_launch, &m_rst_now)?;
+    let reset_fire2 = b.and_("v_f_rf2", &reset_fire, &op_fsmx_now)?;
+    let state_reset_src = b.const_("v_f_sreset", state_reset)?;
+    let lhi = b.zero_ext("v_f_lhi", &lnew32, 64)?;
+    let lhi_sh = b.shl("v_f_lhish", &lhi, &c32_64)?; // l_i' into bits [63:32]
+    let mlo = b.zero_ext("v_f_mlo", &fm_new, 64)?; // m_i into bits [31:0]
+    let write64 = b.or_("v_f_w64", &lhi_sh, &mlo)?;
+    for s in 0..rows {
+        let sel_r = onehot(&mut b, &format!("v_f_sel{s}"), &vroc_q, s)?;
+        let wr_r = b.and_(&format!("v_f_wrr{s}"), &fs_wr2, &sel_r)?;
+        let nxt = b.mux(
+            &format!("v_f_nx{s}"),
+            &wr_r,
+            &write64,
+            &stf_outs[s as usize],
+        )?;
+        let nxt2 = b.mux(
+            &format!("v_f_nx2s{s}"),
+            &reset_fire2,
+            &state_reset_src,
+            &nxt,
+        )?;
+        b.reg_finish(h_vstf[s as usize], &nxt2)?;
+    }
+
     // ---- FSM next-state ----
     let c_idle = b.const_("v_ci", Word::from_u64(u64::from(V_IDLE), 4))?;
     let c_chunk = b.const_("v_cc", Word::from_u64(u64::from(V_CHUNK), 4))?;
@@ -1147,7 +1370,10 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let e2 = b.mux("v_nx1f", &m_apply_now, &apply_entry, &e1)?;
     let e3 = b.mux("v_nx1g", &m_accse_now, &c_p2, &e2)?;
     let e4 = b.mux("v_nx1h", &m_acc_now, &c_p1, &e3)?;
-    let entry = b.mux("v_nx1i", &m_comp_now, &c_div, &e4)?;
+    // FlashNormalize launches straight into the divider (the state's l_i is
+    // the divisor); FlashSoftmax takes the default P1 entry below.
+    let comp_or_fn = b.or_("v_nx1i2", &m_comp_now, &op_fn_now)?;
+    let entry = b.mux("v_nx1i", &comp_or_fn, &c_div, &e4)?;
     // Conv1D launches into the V_WL weight-load preamble (K cycles), not
     // directly into CHUNK.
     let entry_c = b.mux("v_nx1j", &op_conv_now, &c_wl, &entry)?;
@@ -1163,14 +1389,19 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     // wide APPLY (Rms scale) / ACCUM_SE (Smax exp-sum) is done at the
     // final chunk.
     let t181 = b.mux("v_nx4b", &row_last, &c_idle, &c_p1)?;
-    let t181x = b.mux("v_nx4c", &op_rmsl_q, &t181, &c_div)?;
+    // FlashSoftmax skips the divider: P2 (P8 + state) runs straight into P3
+    // (the O_acc rescale on the opposite C bank).
+    let t181x2 = b.mux("v_nx4c2", &op_fsmx_q, &c_p3, &c_div)?;
+    let t181x = b.mux("v_nx4c", &op_rmsl_q, &t181, &t181x2)?;
     let p2_done = b.mux("v_nx4d", &m0_q, &t181x, &c_idle)?;
     let nxt_p2 = b.mux("v_nx5", &ch_last, &p2_done, &c_p2)?;
     // DIV: RmsNorm/L2Norm then isqrt. Softmax: legacy straight to P3
     // (normalize + store — the dead isqrt pass is gone); the wide COMPUTE
-    // mode is done here (its APPLY uop runs P3 separately).
+    // mode is done here (its APPLY uop runs P3 separately). FlashNormalize
+    // also runs straight to P3 (the normalize write).
     let smx_div_next = b.mux("v_nx7c", &m0_q, &c_p3, &c_idle)?;
-    let t180d = b.mux("v_nx7b", &op_smx_q, &smx_div_next, &c_isq)?;
+    let t180d2 = b.mux("v_nx7b2", &op_fn_q, &c_p3, &c_isq)?;
+    let t180d = b.mux("v_nx7b", &op_smx_q, &smx_div_next, &t180d2)?;
     let nxt_div = b.mux("v_nx7", &div_done, &t180d, &c_div)?;
     // After ISQ the legacy RmsNorm/L2Norm row applies (P2) — only
     // RmsNorm/L2Norm reach ISQ; the wide COMPUTE mode is done here (its
@@ -1274,8 +1505,14 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let t161s = b.or_("v_aw1c4", &t161r, &op_sub_q)?;
     let t161x = b.or_("v_aw1c3", &t161, &t161s)?;
     let t162 = b.and_("v_aw1b", &st_chunk, &t161x)?;
+    // FlashSoftmax writes its P8 row at P2; FlashNormalize writes the
+    // normalized row at P3 (both into their A dst tenant).
+    let t160f2 = b.and_("v_aw2f2", &st_p2, &op_fsmx_q)?;
+    let t160f3 = b.and_("v_aw2f3", &st_p3, &op_fn_q)?;
+    let t160fo = b.or_("v_aw2fo", &t160f2, &t160f3)?;
     let t163 = b.or_("v_aw1", &t162, &t160)?;
-    let v_awrite = b.and_("v_awrite", &t163, &t159)?;
+    let t163b = b.or_("v_aw1b2", &t163, &t160fo)?;
+    let v_awrite = b.and_("v_awrite", &t163b, &t159)?;
     let t155 = b.and_("v_cw3", &ch_last, &dst_is_c)?;
     let t156 = b.and_("v_cw2", &st_p2, &op_rmsl_q)?;
     let t157 = b.and_("v_cw1b", &st_chunk, &op_silu_q)?;
@@ -1317,12 +1554,15 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
         // Scale and Conv1D complete in CHUNK, like Relu2/Add/RoPE.
         let y1_sc = b.mux(&format!("v_o1sc{s}"), &op_scale_q, &y_scale[lane_s], &y1_rp)?;
         let y1_cv = b.mux(&format!("v_o1cv{s}"), &op_conv_q, &y_conv[lane_s], &y1_sc)?;
-        let y2_s = b.mux(
-            &format!("v_o2{s}"),
-            &op_rmsl_q,
-            &y_rms[lane_s],
+        // FlashSoftmax P2: the P8 block weights are the P2 output (the A dst
+        // write takes their low byte).
+        let y2_p8 = b.mux(
+            &format!("v_o2p8{s}"),
+            &op_fsmx_q,
+            &p8_32[lane_s],
             &e_l[lane_s],
         )?;
+        let y2_s = b.mux(&format!("v_o2{s}"), &op_rmsl_q, &y_rms[lane_s], &y2_p8)?;
         let t153 = b.mux(
             &format!("v_o1s{s}"),
             &sel_s,
@@ -1338,10 +1578,15 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
         let t152 = b.mux(&format!("v_o2s{s}"), &sel_s, &y2_s, &vout_words[s as usize])?;
         let n2 = b.mux(&format!("v_on2{s}"), &st_p2, &t152, &n1)?;
         let t151z = b.zero_ext(&format!("v_p3z{s}"), &y_p3[lane_s], 32)?;
+        // FlashNormalize P3: the normalized row (y_fn, a 64-bit clamped
+        // Int8) is the P3 output — the low 32 bits carry the sign-extended
+        // value (|y| <= 127) and the o8 A dst write takes its low byte.
+        let y_fn32 = slc(&mut b, &format!("v_fnz{s}"), &y_fn[lane_s], 0, 32)?;
+        let t151y = b.mux(&format!("v_p3y{s}"), &op_fn_q, &y_fn32, &t151z)?;
         let t151 = b.mux(
             &format!("v_o3s{s}"),
             &sel_s,
-            &t151z,
+            &t151y,
             &vout_words[s as usize],
         )?;
         let n3 = b.mux(&format!("v_on3{s}"), &st_p3, &t151, &n2)?;
@@ -1387,6 +1632,10 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let t_sbk1 = onehot(&mut b, "v_mksb1", &src_bit, 1)?;
     let cv_a0 = b.and_("v_mkcva0", &op_conv_q, &t_sbk0)?;
     let cv_a1 = b.and_("v_mkcva1", &op_conv_q, &t_sbk1)?;
+    // FlashSoftmax occupies the score bank's OPPOSITE C bank too: the P3
+    // O_acc rescale writes it (xb = !src: src C1 -> xb C0, src C0 -> xb C1).
+    let fs_xb0 = b.and_("v_mkfsx0", &op_fsmx_q, &t_sbk1)?;
+    let fs_xb1 = b.and_("v_mkfsx1", &op_fsmx_q, &t_sbk0)?;
     let mut mask_bits: Vec<Src> = Vec::with_capacity(6);
     for i in 0..6u32 {
         let md = onehot(&mut b, &format!("v_mkd{i}"), &dst_now, i)?;
@@ -1395,6 +1644,8 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
         let t149c = match i {
             2 => b.or_(&format!("v_mkc{i}"), &t149, &cv_a0)?,
             3 => b.or_(&format!("v_mkc{i}"), &t149, &cv_a1)?,
+            4 => b.or_(&format!("v_mkc{i}"), &t149, &fs_xb0)?,
+            5 => b.or_(&format!("v_mkc{i}"), &t149, &fs_xb1)?,
             _ => t149,
         };
         mask_bits.push(t149c);
@@ -1407,6 +1658,8 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let t_sbk1i = onehot(&mut b, "v_mksbi1", &src_bit_in, 1)?;
     let cv_a0_in = b.and_("v_mkcvai0", &op_conv_now, &t_sbk0i)?;
     let cv_a1_in = b.and_("v_mkcvai1", &op_conv_now, &t_sbk1i)?;
+    let fs_xb0_in = b.and_("v_mkfsxi0", &op_fsmx_now, &t_sbk1i)?;
+    let fs_xb1_in = b.and_("v_mkfsxi1", &op_fsmx_now, &t_sbk0i)?;
     let mut mask_in_bits: Vec<Src> = Vec::with_capacity(6);
     for i in 0..6u32 {
         let md = onehot(&mut b, &format!("v_mkdi{i}"), &vec_dst, i)?;
@@ -1415,6 +1668,8 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
         let t148c = match i {
             2 => b.or_(&format!("v_mkci{i}"), &t148, &cv_a0_in)?,
             3 => b.or_(&format!("v_mkci{i}"), &t148, &cv_a1_in)?,
+            4 => b.or_(&format!("v_mkci{i}"), &t148, &fs_xb0_in)?,
+            5 => b.or_(&format!("v_mkci{i}"), &t148, &fs_xb1_in)?,
             _ => t148,
         };
         mask_in_bits.push(t148c);
@@ -2374,6 +2629,12 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     // (`v_row`) and the transpose write (`v_te`) both ride `v_roc`.
     let vcwrow16 = b.add_u("vc_wrow16", &v_row, &roc_now)?;
     let vterow16 = b.add_u("vte_wrow16", &v_te, &roc_now)?;
+    // FlashSoftmax P3: the O_acc rescale write — a direct overwrite of the
+    // score bank's *opposite* (the O_acc tenant's) bank, row `v_row + v_roc`,
+    // words < d_h. Single chunk (m = 1), so the final chunk is the write
+    // cycle; the data is (sext64(O_acc)·zext64(alpha)) >> 11 per word.
+    let fw_p3 = b.and_("fw_p3e", &st_p3, &op_fsmx_q)?;
+    let fw_write = b.and_("fw_wre", &fw_p3, &ch_last)?;
     for bb in 0..2u32 {
         let mut bank_s = Vec::with_capacity(cols as usize);
         let mut bank_wen = Vec::with_capacity(cols as usize);
@@ -2388,6 +2649,14 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
         let crd_on = b.and_(&format!("crrd{bb}"), &c_rd_en, &t37)?;
         let bank_match_c = onehot(&mut b, &format!("cwk{bb}"), &bank_q, bb)?;
         let vec_match_c = onehot(&mut b, &format!("vcma{bb}"), &v_cbb, bb)?;
+        // FlashSoftmax's O_acc rescale targets the score bank's OPPOSITE
+        // (xb = !src): the O_acc tenant sits there, so this bank takes the
+        // write when the src bank bit is its inverse.
+        let fw_bank_match = if bb == 0 {
+            onehot(&mut b, &format!("fwmb{bb}"), &v_cbb_src, 1)?
+        } else {
+            onehot(&mut b, &format!("fwmb{bb}"), &v_cbb_src, 0)?
+        };
         for s in 0..cols {
             let t32 = b.const_(&format!("crz{bb}_{s}"), Word::from_u64(0, ab_c))?;
             let t33 = addr_w(&mut b, &format!("crdrain{bb}_{s}"), &a_d_off, ab_c)?;
@@ -2442,11 +2711,27 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
             let t_clc = onehot(&mut b, &format!("cldck{bb}_{s}"), &cl_dcolw, s)?;
             let t_clcb = b.and_(&format!("cldcb{bb}_{s}"), &c_word_en, &t_clc)?;
             let c_dma_wen = b.and_(&format!("cldwen{bb}_{s}"), &t_clcb, &t38)?;
+            // FlashSoftmax P3: the O_acc rescale — a direct overwrite of
+            // word s (< d_h, the `vec_pos` slot) of the opposite bank's row
+            // `vcwrow16` (= v_row + v_roc; v_row = 0 for the m=1 uop), data
+            // = (sext64(O_acc)·zext64(alpha)) >> 11 truncated to 32 bits
+            // (the golden's i64 rescale). Mutually exclusive with the other
+            // C writes per the FSM state / op onehots.
+            let fw_lt = b.lt_u(&format!("fwlt{bb}_{s}"), &s16, &v_dh16)?;
+            let fw_cwen2 = b.and_(&format!("fwcwen1{bb}_{s}"), &fw_write, &fw_bank_match)?;
+            let fw_cwen3 = b.and_(&format!("fwcwen2_{bb}_{s}"), &fw_cwen2, &fw_lt)?;
+            let o64fw = b.sign_ext(&format!("fwo64{bb}_{s}"), &vrowo_words[s as usize], 64)?;
+            let a64fw = b.zero_ext(&format!("fwa64{bb}_{s}"), &v_alpha, 64)?;
+            let fprodfw = b.mul(&format!("fwprod{bb}_{s}"), &o64fw, &a64fw)?;
+            let fshfw = b.ashr(&format!("fwsh{bb}_{s}"), &fprodfw, &c11_8)?;
+            let fwres = slc(&mut b, &format!("fwresw{bb}_{s}"), &fshfw, 0, 32)?;
             let t141 = b.or_(&format!("cwenvx{bb}_{s}"), &v_cwen, &te_wen)?;
-            let wen3 = b.or_(&format!("cwenx{bb}_{s}"), &wen_drain, &t141)?;
+            let t141f = b.or_(&format!("cwenvxf{bb}_{s}"), &t141, &fw_cwen3)?;
+            let wen3 = b.or_(&format!("cwenx{bb}_{s}"), &wen_drain, &t141f)?;
             let wen = b.or_(&format!("cweny{bb}_{s}"), &wen3, &c_dma_wen)?;
             let t140 = b.or_(&format!("crsv{bb}_{s}"), &v_cwen, &te_wen)?;
-            let rmw_sel3 = b.or_(&format!("crs{bb}_{s}"), &zero_q, &t140)?;
+            let t140f = b.or_(&format!("crsvf{bb}_{s}"), &t140, &fw_cwen3)?;
+            let rmw_sel3 = b.or_(&format!("crs{bb}_{s}"), &zero_q, &t140f)?;
             let rmw_sel = b.or_(&format!("crsc{bb}_{s}"), &rmw_sel3, &c_dma_wen)?;
             let t103 = b.mux(
                 &format!("crav{bb}_{s}"),
@@ -2454,14 +2739,17 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
                 &vout_n[s as usize],
                 &fifo_w,
             )?;
-            let rmw_add3 = b.mux(&format!("cra{bb}_{s}"), &te_wen, &te_data, &t103)?;
+            let t103f = b.mux(&format!("cravf{bb}_{s}"), &fw_cwen3, &fwres, &t103)?;
+            let rmw_add3 = b.mux(&format!("cra{bb}_{s}"), &te_wen, &te_data, &t103f)?;
             let rmw_add = b.mux(&format!("cracl{bb}_{s}"), &c_dma_wen, &cl_cwm, &rmw_add3)?;
             // Vec C write at the C tenant's row offset (`vcwrow16 = v_row +
             // v_roc`); the transpose write rides `vterow16 = v_te + v_roc`.
+            // The flash rescale reuses `waddr_v` (the same row: v_row + v_roc).
             let waddr_v = addr_w(&mut b, &format!("vcwad{bb}_{s}"), &vcwrow16, ab_c)?;
             let waddr_te = addr_w(&mut b, &format!("vtead{bb}_{s}"), &vterow16, ab_c)?;
             let t101 = b.mux(&format!("cwadv{bb}_{s}"), &v_cwen, &waddr_v, &dr_wrow_c)?;
-            let waddr3 = b.mux(&format!("cwadx{bb}_{s}"), &te_wen, &waddr_te, &t101)?;
+            let t101f = b.mux(&format!("cwadmf{bb}_{s}"), &fw_cwen3, &waddr_v, &t101)?;
+            let waddr3 = b.mux(&format!("cwadx{bb}_{s}"), &te_wen, &waddr_te, &t101f)?;
             // C-load write at the bank-side row (`d_brow`).
             let waddr_cl = addr_w(&mut b, &format!("cldwad{bb}_{s}"), &d_brow, ab_c)?;
             let waddr = b.mux(&format!("cwadc{bb}_{s}"), &c_dma_wen, &waddr_cl, &waddr3)?;
@@ -2512,6 +2800,22 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
             &h_vrowc[s as usize].out(),
         )?;
         b.reg_finish(h_vrowc[s as usize], &t100)?;
+        // The opposite C bank's row (FlashSoftmax's O_acc accumulator): the
+        // inverted bank mux of the vrowc capture — the same enable and
+        // address (the comb read of the unselected bank at the same raddr).
+        let osel = b.mux(
+            &format!("v_occsel{s}"),
+            &v_cbb_src,
+            &c_sram[0][s as usize].rdata_comb(),
+            &c_sram[1][s as usize].rdata_comb(),
+        )?;
+        let t100o = b.mux(
+            &format!("v_occnxt{s}"),
+            &vrowc_en,
+            &osel,
+            &h_vrowo[s as usize].out(),
+        )?;
+        b.reg_finish(h_vrowo[s as usize], &t100o)?;
     }
     for s in 0..rows {
         let asel = b.mux(
@@ -3506,6 +3810,398 @@ mod tests {
         sim.set_input_u64("vec_flags", 0).expect("vec_flags");
         ext.run_until(sim, bus, |s| s.output("vec_busy").expect("b").as_u64() == 1);
         ext.run_until(sim, bus, |s| s.output("vec_busy").expect("b").as_u64() == 0);
+    }
+
+    /// Launch one Flash Attention vector uop (the full input set: the row
+    /// state index `row_off_c`, the A-dst row offset `row_off_a` and the
+    /// `vec_pos` slot that carries d_h) and wait for IDLE.
+    #[allow(clippy::too_many_arguments)]
+    fn v_run_vec_flash(
+        sim: &mut CycleSim,
+        ext: &mut Ext,
+        bus: u32,
+        op: u64,
+        flags: u64,
+        shift: u64,
+        m: u64,
+        n: u64,
+        dst: u64,
+        src: u64,
+        rowoff_a: u64,
+        rowoff_c: u64,
+        pos: u64,
+    ) {
+        sim.set_input_u64("vec_go", 1).expect("vec_go");
+        sim.set_input_u64("vec_op", op).expect("vec_op");
+        sim.set_input_u64("vec_flags", flags).expect("vec_flags");
+        sim.set_input_u64("vec_shift", shift).expect("vec_shift");
+        sim.set_input_u64("vec_m", m).expect("vec_m");
+        sim.set_input_u64("vec_n", n).expect("vec_n");
+        sim.set_input_u64("vec_dst", dst).expect("vec_dst");
+        sim.set_input_u64("vec_src", src).expect("vec_src");
+        sim.set_input_u64("vec_rowoff_a", rowoff_a)
+            .expect("vec_rowoff_a");
+        sim.set_input_u64("vec_rowoff_asrc", 0)
+            .expect("vec_rowoff_asrc");
+        sim.set_input_u64("vec_rowoff_c", rowoff_c)
+            .expect("vec_rowoff_c");
+        sim.set_input_u64("vec_pos", pos).expect("vec_pos");
+        ext.step(sim, bus); // launch edge
+        sim.set_input_u64("vec_go", 0).expect("vec_go");
+        sim.set_input_u64("vec_flags", 0).expect("vec_flags");
+        ext.run_until(sim, bus, |s| s.output("vec_busy").expect("b").as_u64() == 1);
+        ext.run_until(sim, bus, |s| s.output("vec_busy").expect("b").as_u64() == 0);
+    }
+
+    /// Flash Attention single-row datapath (doc §2.2/§5.1): RESET + one
+    /// `FlashSoftmax` + one `FlashNormalize`, bit-exact vs the fp spec. The
+    /// first KV tile's alpha = 0 must zero the O_acc row on the opposite C
+    /// bank (the `vec_pos` d_h mask), and the normalize must divide by the
+    /// state file's l_i = Σ P8.
+    #[test]
+    fn core_vec_flash_softmax_normalize() {
+        let cfg = test_cfg();
+        let bus = cfg.dma_bus_bits;
+        let mut ctx = Context::new();
+        build_core(&mut ctx, &cfg).expect("build");
+        ctx.check().expect("check");
+        let mut sim = CycleSim::new(&ctx, CORE).expect("sim");
+        let mut ext = Ext::new(384);
+        v_reset(&mut sim, &mut ext, bus);
+
+        let smx_shift: u32 = 10;
+        let o_shift: u32 = 12;
+        let d_h: u64 = 8;
+        // One query row's score tile (small Int32 scores, as attention
+        // produces): the tile max drives m_new, every P8 quantizes to 127.
+        let s_row: [i32; 8] = [5, 3, -2, 0, 7, -5, 2, 1];
+        v_c_write_row(&mut sim, &mut ext, bus, 0, 0, &s_row); // S -> C0
+        // A non-zero O_acc sentinel: the first tile's alpha = 0 rescale must
+        // zero it (this is what catches a wrong d_h mask width).
+        let o_init: [i32; 8] = [11, 22, 33, 44, 55, 66, 77, 88];
+        v_c_write_row(&mut sim, &mut ext, bus, 1, 0, &o_init); // O_acc -> C1
+
+        // RESET (the FS kind with VEC_FLAG_RESET): clears the row state to
+        // (i32::MIN, 0). dst/src are don't-care (it goes straight to idle).
+        v_run_vec_flash(
+            &mut sim,
+            &mut ext,
+            bus,
+            14,
+            u64::from(VEC_FLAG_RESET),
+            0,
+            1,
+            8,
+            2,
+            4,
+            0,
+            0,
+            0,
+        );
+
+        // FlashSoftmax row 0: src = C0 (the S tile), dst = A0 (the P8 tile),
+        // d_h rides vec_pos[31:24]. The rescale targets the opposite bank C1.
+        let pos_fs = d_h << 24;
+        v_run_vec_flash(
+            &mut sim,
+            &mut ext,
+            bus,
+            14,
+            0,
+            u64::from(smx_shift),
+            1,
+            8,
+            2,
+            4,
+            0,
+            0,
+            pos_fs,
+        );
+
+        // The first tile's alpha = 0 must zero the whole O_acc row (d_h
+        // words) on C1.
+        let o_after = v_c_row(&mut sim, &mut ext, bus, 1, 0);
+        for (j, &v) in o_after.iter().enumerate().take(8) {
+            assert_eq!(v, 0, "flash rescale O_acc[{j}] (alpha = 0)");
+        }
+
+        // Stand in for the accumulating O matmul: a known O_acc row on C1.
+        let o_acc: [i32; 8] = [100, -200, 300, -400, 500, -600, 700, -800];
+        v_c_write_row(&mut sim, &mut ext, bus, 1, 0, &o_acc);
+
+        // FlashNormalize row 0: src = C1 (the O_acc), dst = A0 (the o8 row),
+        // shift = o_shift.
+        v_run_vec_flash(
+            &mut sim,
+            &mut ext,
+            bus,
+            15,
+            0,
+            u64::from(o_shift),
+            1,
+            8,
+            2,
+            5,
+            0,
+            0,
+            0,
+        );
+
+        // Expected: l_i = Σ P8 over the tile (the first tile, alpha = 0),
+        // q = recip32(2^32, l_i), y = clamp8(((O_acc·q)>>16 + 64) >> (7 + o_shift)).
+        let m_new = s_row.iter().max().copied().expect("max");
+        let p8_sum: i64 = s_row
+            .iter()
+            .map(|&s| fp::flash_p8(s, m_new, smx_shift))
+            .sum();
+        let q = fp::recip32(1i64 << 32, p8_sum);
+        let o8_row = v_a_row(&mut sim, &mut ext, bus, 0, 0);
+        for j in 0..8usize {
+            let want =
+                ((((i64::from(o_acc[j]) * q) >> 16) + 64) >> (7 + o_shift)).clamp(-128, 127) as i8;
+            assert_eq!(o8_row[j], want, "flash o8[{j}] (l_i = {p8_sum})");
+        }
+    }
+
+    /// Flash Attention across two KV tiles (doc §2.2/§5.1): the row state
+    /// (m_i, l_i) must accumulate across the per-row `FlashSoftmax` uops —
+    /// tile 1's `l_i = ((l_i·alpha) >> 11) + Σ P8` with the alpha from the
+    /// running max. Bit-exact vs `fp::FlashAttnState`.
+    #[test]
+    fn core_vec_flash_two_tiles() {
+        let cfg = test_cfg();
+        let bus = cfg.dma_bus_bits;
+        let mut ctx = Context::new();
+        build_core(&mut ctx, &cfg).expect("build");
+        ctx.check().expect("check");
+        let mut sim = CycleSim::new(&ctx, CORE).expect("sim");
+        let mut ext = Ext::new(384);
+        v_reset(&mut sim, &mut ext, bus);
+
+        let smx_shift: u32 = 10;
+        let o_shift: u32 = 12;
+        let d_h: u64 = 8;
+        // Two score tiles for one query row. Tile 1's max is below tile 0's,
+        // so the running max (and alpha) exercise the rescale path.
+        let s0: [i32; 8] = [5, 3, -2, 0, 7, -5, 2, 1];
+        let s1: [i32; 8] = [1, 2, 3, 4, 6, -1, 0, -3];
+
+        // RESET (clears the row state to (i32::MIN, 0)).
+        v_run_vec_flash(
+            &mut sim,
+            &mut ext,
+            bus,
+            14,
+            u64::from(VEC_FLAG_RESET),
+            0,
+            1,
+            8,
+            2,
+            4,
+            0,
+            0,
+            0,
+        );
+        let pos_fs = d_h << 24;
+
+        // KV tile 0: S_0 -> C0, FlashSoftmax row 0.
+        v_c_write_row(&mut sim, &mut ext, bus, 0, 0, &s0);
+        v_run_vec_flash(
+            &mut sim,
+            &mut ext,
+            bus,
+            14,
+            0,
+            u64::from(smx_shift),
+            1,
+            8,
+            2,
+            4,
+            0,
+            0,
+            pos_fs,
+        );
+
+        // KV tile 1: S_1 -> C0, FlashSoftmax row 0 (state accumulates).
+        v_c_write_row(&mut sim, &mut ext, bus, 0, 0, &s1);
+        v_run_vec_flash(
+            &mut sim,
+            &mut ext,
+            bus,
+            14,
+            0,
+            u64::from(smx_shift),
+            1,
+            8,
+            2,
+            4,
+            0,
+            0,
+            pos_fs,
+        );
+
+        // Stand in for the accumulating O matmul: a known O_acc row on C1.
+        let o_acc: [i32; 8] = [100, -200, 300, -400, 500, -600, 700, -800];
+        v_c_write_row(&mut sim, &mut ext, bus, 1, 0, &o_acc);
+
+        // FlashNormalize row 0.
+        v_run_vec_flash(
+            &mut sim,
+            &mut ext,
+            bus,
+            15,
+            0,
+            u64::from(o_shift),
+            1,
+            8,
+            2,
+            5,
+            0,
+            0,
+            0,
+        );
+
+        // Expected state after the two tiles, from the fp reference.
+        let mut st = fp::FlashAttnState::new(d_h as usize);
+        st.softmax_tile(&s0, smx_shift);
+        st.softmax_tile(&s1, smx_shift);
+        for (j, &v) in o_acc.iter().enumerate().take(d_h as usize) {
+            st.o_acc[j] = i64::from(v);
+        }
+        let want = st.normalize(o_shift);
+        let o8_row = v_a_row(&mut sim, &mut ext, bus, 0, 0);
+        for j in 0..8usize {
+            assert_eq!(
+                o8_row[j], want[j] as i8,
+                "flash 2-tile o8[{j}] (l_i = {})",
+                st.l_i
+            );
+        }
+    }
+
+    /// Flash Attention across all 8 query rows of one tile (doc §2.2/§5.1):
+    /// the row state is a per-row register file indexed by `row_off_c`, so
+    /// eight `FlashSoftmax` uops (rows 0..8) must keep eight independent
+    /// `(m_i, l_i)` entries, and `FlashNormalize` must read back the matching
+    /// entry. Bit-exact vs `fp::FlashAttnState` per row.
+    #[test]
+    fn core_vec_flash_eight_rows() {
+        let cfg = test_cfg();
+        let bus = cfg.dma_bus_bits;
+        let mut ctx = Context::new();
+        build_core(&mut ctx, &cfg).expect("build");
+        ctx.check().expect("check");
+        let mut sim = CycleSim::new(&ctx, CORE).expect("sim");
+        let mut ext = Ext::new(384);
+        v_reset(&mut sim, &mut ext, bus);
+
+        let smx_shift: u32 = 10;
+        let o_shift: u32 = 12;
+        let d_h: u64 = 8;
+        // Eight distinct score rows (different maxima exercise the per-row
+        // state independently).
+        let rows: [[i32; 8]; 8] = [
+            [5, 3, -2, 0, 7, -5, 2, 1],
+            [1, 2, 3, 4, 6, -1, 0, -3],
+            [-4, -2, 0, 1, 2, 3, 4, 5],
+            [8, -8, 6, -6, 4, -4, 2, -2],
+            [0, 0, 0, 0, 0, 0, 0, 0],
+            [3, 3, 3, 3, 3, 3, 3, 3],
+            [-7, 5, -3, 1, 0, 2, -1, 4],
+            [2, -5, 7, -1, 3, 0, -4, 6],
+        ];
+        // Stand-in O matmul outputs (one row per query row).
+        let o_accs: [[i32; 8]; 8] = [
+            [100, -200, 300, -400, 500, -600, 700, -800],
+            [-50, 60, -70, 80, -90, 100, -110, 120],
+            [200, 200, -200, -200, 100, 100, -100, -100],
+            [1, -1, 2, -2, 3, -3, 4, -4],
+            [1234, -1234, 56, 78, 90, -90, 80, -70],
+            [0, 0, 127, -128, 5000, -5000, 1, -1],
+            [-300, 200, -100, 50, 0, 0, 7, -7],
+            [42, -42, 42, -42, 42, -42, 42, -42],
+        ];
+
+        // RESET.
+        v_run_vec_flash(
+            &mut sim,
+            &mut ext,
+            bus,
+            14,
+            u64::from(VEC_FLAG_RESET),
+            0,
+            1,
+            8,
+            2,
+            4,
+            0,
+            0,
+            0,
+        );
+        let pos_fs = d_h << 24;
+
+        // Eight FlashSoftmax uops (rows 0..8): S row r -> C0 row r, state
+        // entry r (`row_off_c`), P8 tile out to A0 row r (`row_off_a`),
+        // O_acc rescale on C1 row r (alpha = 0 zeroes it).
+        for r in 0..8u64 {
+            v_c_write_row(&mut sim, &mut ext, bus, 0, r, &rows[r as usize]);
+            v_run_vec_flash(
+                &mut sim,
+                &mut ext,
+                bus,
+                14,
+                0,
+                u64::from(smx_shift),
+                1,
+                8,
+                2,
+                4,
+                r,
+                r,
+                pos_fs,
+            );
+        }
+        // Eight O_acc rows (the stand-in O matmul outputs) on C1.
+        for r in 0..8u64 {
+            v_c_write_row(&mut sim, &mut ext, bus, 1, r, &o_accs[r as usize]);
+        }
+        // Eight FlashNormalize uops (rows 0..8): O_acc from C1 row r
+        // (`row_off_c`), o8 to A0 row r (`row_off_a` — the A-write row).
+        for r in 0..8u64 {
+            v_run_vec_flash(
+                &mut sim,
+                &mut ext,
+                bus,
+                15,
+                0,
+                u64::from(o_shift),
+                1,
+                8,
+                2,
+                5,
+                r,
+                r,
+                0,
+            );
+        }
+
+        // Expected per row from the fp reference.
+        for r in 0..8usize {
+            let mut st = fp::FlashAttnState::new(d_h as usize);
+            st.softmax_tile(&rows[r], smx_shift);
+            for j in 0..d_h as usize {
+                st.o_acc[j] = i64::from(o_accs[r][j]);
+            }
+            let want = st.normalize(o_shift);
+            let o8_row = v_a_row(&mut sim, &mut ext, bus, 0, r as u64);
+            for j in 0..8usize {
+                assert_eq!(
+                    o8_row[j], want[j] as i8,
+                    "flash 8-row o8[{r}][{j}] (l_i = {})",
+                    st.l_i
+                );
+            }
+        }
     }
 
     /// Wide-strip RmsNorm (n = 16 on the 8-lane pipe, 2 strips), driven by

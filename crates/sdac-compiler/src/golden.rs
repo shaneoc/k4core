@@ -34,6 +34,14 @@ use sdac_ir::rng::XorShift64;
 use crate::plan::TensorPlan;
 use crate::program::{Domain, PrimOp, Program, VecOp, flatten_ops};
 
+/// The Flash Attention per-query-tile row state (doc §2.2/§5.1), keyed by
+/// the query tile's O_acc tensor id: one `(m_i, l_i)` pair per query row.
+/// The pipe holds the same state in `v_mx`/`v_se` across the per-row
+/// uops (cleared by the `VEC_FLAG_RESET` uop); a key absent at a
+/// `FlashSoftmax` starts the tile's state at `(i32::MIN, 0)` — the
+/// RESET-equivalent — and `FlashNormalize` consumes it (removing the key).
+type FlashState = std::collections::HashMap<u32, Vec<(i32, i64)>>;
+
 /// Run the program against the staged off-chip image and return the output
 /// tensor's values (row-major i32). `ext` holds the input draws and the
 /// packed weight blocks at the plan's region addresses (what the hardware
@@ -53,6 +61,9 @@ pub fn run(program: &Program, plan: &TensorPlan, ext: &[u8]) -> Result<Vec<i32>>
 /// tensor's final data.
 pub fn run_all(program: &Program, plan: &TensorPlan, ext: &[u8]) -> Result<Vec<Option<Vec<i32>>>> {
     let mut data: Vec<Option<Vec<i32>>> = vec![None; program.tensors.len()];
+    // The Flash Attention row state (doc §2.2/§5.1): the per-query-tile
+    // (m_i, l_i) carried across the FlashSoftmax uops.
+    let mut flash: FlashState = Default::default();
 
     // Model input: the staged input region (the seeded Int8 draws for a
     // `fill_ext` image, the bundle embeddings otherwise).
@@ -81,8 +92,11 @@ pub fn run_all(program: &Program, plan: &TensorPlan, ext: &[u8]) -> Result<Vec<O
                     for j in 0..mm.n {
                         let mut acc: i64 = 0;
                         for t in 0..mm.k {
-                            let av =
-                                a[r as usize * a_t.cols as usize + mm.a_off as usize + t as usize];
+                            // `a_off` is the A region's ROW offset (the
+                            // flash path's per-tile Q/K/V projections read
+                            // sub-row ranges of X; every other program
+                            // carries 0).
+                            let av = a[(r + mm.a_off) as usize * a_t.cols as usize + t as usize];
                             let bv = b[t as usize * mm.n as usize + j as usize];
                             acc += i64::from(av) * i64::from(bv);
                         }
@@ -96,13 +110,29 @@ pub fn run_all(program: &Program, plan: &TensorPlan, ext: &[u8]) -> Result<Vec<O
                 data[mm.c as usize] = Some(c);
             }
             PrimOp::Vec(v) => {
-                let in1 = data[v.in1 as usize].as_ref().ok_or_else(|| {
-                    anyhow::anyhow!("op {i}: vec in1 tensor {} not produced", v.in1)
-                })?;
+                // The operands are cloned out of `data` so a flash op can
+                // write its rescaled O_acc back through `&mut data`.
+                let in1 = data[v.in1 as usize]
+                    .as_ref()
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("op {i}: vec in1 tensor {} not produced", v.in1)
+                    })?
+                    .clone();
                 let in2 = (v.in2 != crate::program::NO_TENSOR)
                     .then(|| data[v.in2 as usize].as_ref())
-                    .flatten();
-                let o = vec_compute(program, plan, ext, i, v, in1, in2.map(Vec::as_slice))?;
+                    .flatten()
+                    .cloned();
+                let o = vec_compute(
+                    program,
+                    plan,
+                    ext,
+                    i,
+                    v,
+                    &in1,
+                    in2.as_deref(),
+                    &mut data,
+                    &mut flash,
+                )?;
                 // In-place RoPE over a sub-view of a wider tensor: write
                 // the region back into a copy of the full tensor's data
                 // (every other op's output is exactly the region).
@@ -112,6 +142,38 @@ pub fn run_all(program: &Program, plan: &TensorPlan, ext: &[u8]) -> Result<Vec<O
                     for r in 0..v.m {
                         for j in 0..v.n {
                             full[r as usize * cols + v.off1 as usize + j as usize] =
+                                o[r as usize * v.n as usize + j as usize];
+                        }
+                    }
+                    data[v.out as usize] = Some(full);
+                } else if v.kind == VecKind::FlashNormalize {
+                    // The head's o8 (m × d_h) A8 tensor is shared across
+                    // the query tiles: merge the tile's `v.m` rows into the
+                    // running tensor at the tile's row base (`pos`) — the
+                    // FN uops write their rows at `row_off + pos + r` in
+                    // the A bank (doc §5.1) — instead of replacing it.
+                    let out_t = program.tensor(v.out)?;
+                    ensure!(
+                        out_t.cols == v.n,
+                        "op {i}: FlashNormalize output width {} != the o8 tensor's \
+                         {} columns",
+                        v.n,
+                        out_t.cols
+                    );
+                    let mut full = data[v.out as usize]
+                        .take()
+                        .unwrap_or_else(|| vec![0i32; (out_t.rows * out_t.cols) as usize]);
+                    ensure!(
+                        full.len() == (out_t.rows * out_t.cols) as usize,
+                        "op {i}: FlashNormalize o8 tensor data width {} != the \
+                         {}x{} region",
+                        full.len(),
+                        out_t.rows,
+                        out_t.cols
+                    );
+                    for r in 0..v.m {
+                        for j in 0..v.n {
+                            full[(r + v.pos) as usize * v.n as usize + j as usize] =
                                 o[r as usize * v.n as usize + j as usize];
                         }
                     }
@@ -143,7 +205,9 @@ pub fn run_all(program: &Program, plan: &TensorPlan, ext: &[u8]) -> Result<Vec<O
                         data[*c as usize] = Some(vec![0i32; *size]);
                     }
                     for (j, bop) in body.iter().enumerate() {
-                        run_body_op(program, plan, ext, &mut data, i, j, bop, streams, t)?;
+                        run_body_op(
+                            program, plan, ext, &mut data, i, j, bop, streams, t, &mut flash,
+                        )?;
                     }
                 }
             }
@@ -257,10 +321,13 @@ fn vec_weight_from_ext(
     Ok(vals)
 }
 
-/// The `m x n` values of one loop-body vec op (doc §5.1): the exact
-/// element-wise formulas of the top-level `Vec` arm, over already-resolved
-/// operand views (a body op resolves them itself — streams at the
-/// iteration's row, unproduced reads as zero).
+/// The `m x n` values of one vec op (doc §5.1): the exact element-wise
+/// formulas of the hardware's pipe (the loop-body ops resolve their operand
+/// views themselves — streams at the iteration's row, unproduced reads as
+/// zero). `data` is the run state (a `FlashSoftmax` writes its rescaled
+/// O_acc back through it) and `flash` the Flash Attention row state (doc
+/// §2.2/§5.1).
+#[allow(clippy::too_many_arguments)]
 fn vec_compute(
     program: &Program,
     plan: &TensorPlan,
@@ -269,6 +336,8 @@ fn vec_compute(
     v: &VecOp,
     in1: &[i32],
     in2: Option<&[i32]>,
+    data: &mut [Option<Vec<i32>>],
+    flash: &mut FlashState,
 ) -> Result<Vec<i32>> {
     let mut o = vec![0i32; (v.m * v.n) as usize];
     if v.kind == VecKind::Conv1D {
@@ -400,6 +469,107 @@ fn vec_compute(
                             fp::scale8(in1[r as usize * v.n as usize + j as usize], v.shift);
                     }
                 }
+                // Flash Attention online-softmax (doc §2.2/§5.1): one query
+                // row per iteration; the row state (m_i, l_i) lives in
+                // `flash`, keyed by the query tile's O_acc tensor (the pipe
+                // holds it in v_mx/v_se across the per-row uops). The op
+                // writes the tile's P8 weights and rescales the O_acc row
+                // in place (the pipe's opposite-C-bank RMW); the
+                // accumulating O matmul adds the P8·V on top. `shift`
+                // carries the softmax temperature smx_shift.
+                VecKind::FlashSoftmax => {
+                    let smx_shift = u32::from(v.shift);
+                    let st = flash
+                        .entry(v.in2)
+                        .or_insert_with(|| vec![(i32::MIN, 0i64); v.m as usize]);
+                    ensure!(
+                        st.len() == v.m as usize,
+                        "op {i}: FlashSoftmax state width {} != region rows {}",
+                        st.len(),
+                        v.m
+                    );
+                    let (m_i, l_i) = st[r as usize];
+                    let m_blk = (0..v.n)
+                        .map(|j| in1[r as usize * v.n as usize + j as usize])
+                        .max()
+                        .unwrap_or(i32::MIN);
+                    let m_new = m_i.max(m_blk);
+                    let alpha = fp::flash_alpha(m_new, m_i, smx_shift);
+                    let mut p8_sum = 0i64;
+                    for j in 0..v.n {
+                        let p8 = fp::flash_p8(
+                            in1[r as usize * v.n as usize + j as usize],
+                            m_new,
+                            smx_shift,
+                        );
+                        o[r as usize * v.n as usize + j as usize] = p8 as i32;
+                        p8_sum += p8;
+                    }
+                    st[r as usize] = (m_new, ((l_i * alpha) >> 11) + p8_sum);
+                    // The O_acc rescale, in place on data[in2] (the pipe
+                    // rescales the opposite C bank's row). An unproduced
+                    // O_acc (the first KV tile) is zero: the rescale is a
+                    // no-op and the O matmul zero-accumulates on top.
+                    if let Some(acc) = in2 {
+                        let d_h = acc.len() / v.m as usize;
+                        ensure!(
+                            d_h * v.m as usize == acc.len(),
+                            "op {i}: FlashSoftmax O_acc width {} is not a whole \
+                             multiple of the {u_m} region rows",
+                            acc.len(),
+                            u_m = v.m
+                        );
+                        let slot =
+                            data[v.in2 as usize].get_or_insert_with(|| vec![0i32; acc.len()]);
+                        for j in 0..d_h {
+                            let idx = r as usize * d_h + j;
+                            slot[idx] = ((i64::from(acc[idx]) * alpha) >> 11) as i32;
+                        }
+                    }
+                }
+                // Flash Attention normalization (doc §2.2/§5.1): the held
+                // row state's l_i drives q = recip32(2^32, l_i) (the pipe's
+                // 33-step divider), and
+                // y = clamp8(((O_acc·q) >> 16 + 64) >> (7 + o_shift)) —
+                // the fast path's O ScaleShift domain (`shift` carries
+                // o_shift = shift_to_bits(m, 8)).
+                VecKind::FlashNormalize => {
+                    let l_i = {
+                        let st = flash.get(&v.in1).ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "op {i}: FlashNormalize without a FlashSoftmax \
+                                 state (O_acc tensor {})",
+                                v.in1
+                            )
+                        })?;
+                        ensure!(
+                            st.len() == v.m as usize,
+                            "op {i}: FlashNormalize state width {} != region rows {}",
+                            st.len(),
+                            v.m
+                        );
+                        st[r as usize].1
+                    };
+                    let o_shift = u32::from(v.shift);
+                    // One query row (the pipe's per-row uop): q =
+                    // recip32(2^32, l_i) and the normalize at P3.
+                    let mut fst = fp::FlashAttnState::new(v.n as usize);
+                    fst.l_i = l_i;
+                    for j in 0..v.n {
+                        fst.o_acc[j as usize] =
+                            i64::from(in1[r as usize * v.n as usize + j as usize]);
+                    }
+                    let y = fst.normalize(o_shift);
+                    for j in 0..v.n {
+                        o[r as usize * v.n as usize + j as usize] = y[j as usize];
+                    }
+                    // The query tile is done after its last row: drop its
+                    // row state (the pipe's v_mx/v_se are reset by the next
+                    // query tile's RESET uop).
+                    if r == v.m - 1 {
+                        flash.remove(&v.in1);
+                    }
+                }
                 // Conv1D is handled above the row loop (its
                 // per-column delay state spans rows).
                 VecKind::Conv1D => {}
@@ -465,6 +635,7 @@ fn run_body_op(
     op: &PrimOp,
     streams: &[u32],
     t: u32,
+    flash: &mut FlashState,
 ) -> Result<()> {
     match op {
         PrimOp::MatMul(mm) => {
@@ -507,7 +678,7 @@ fn run_body_op(
             let in2 = (v.in2 != crate::program::NO_TENSOR)
                 .then(|| body_view(program, data, streams, t, v.in2, v.m, v.n, "vec in2"))
                 .transpose()?;
-            let o = vec_compute(program, plan, ext, i, v, &in1, in2.as_deref())?;
+            let o = vec_compute(program, plan, ext, i, v, &in1, in2.as_deref(), data, flash)?;
             if streams.iter().any(|&s| s == v.out) {
                 // Stream write-back: the row-`t` slice of the region (the
                 // region starts zero — the off-chip A/CSlot fill — and the
@@ -731,7 +902,7 @@ mod tests {
 
     #[test]
     fn single_matmul_matches_naive() {
-        let p = lower(&graph(vec![mm(8, 8, 8)])).expect("lowers");
+        let p = lower(&graph(vec![mm(8, 8, 8)]), &cfg()).expect("lowers");
         let got = run_seeded(&p, &cfg()).expect("runs");
         let x = input_draws(&p, 8, 8);
         let w = weight_draw(&p, 0, 8, 8, Precision::Int8);
@@ -740,7 +911,7 @@ mod tests {
 
     #[test]
     fn two_matmul_matches_naive() {
-        let p = lower(&graph(vec![mm(8, 8, 8), mm(8, 8, 8)])).expect("lowers");
+        let p = lower(&graph(vec![mm(8, 8, 8), mm(8, 8, 8)]), &cfg()).expect("lowers");
         let got = run_seeded(&p, &cfg()).expect("runs");
         let x = input_draws(&p, 8, 8);
         let c1 = naive_mm(&x, 8, &weight_draw(&p, 0, 8, 8, Precision::Int8), 8, 8, 8);
@@ -751,10 +922,89 @@ mod tests {
         assert_eq!(got, want);
     }
 
+    /// Flash Attention golden-only smoke test (doc §2.2/§5.1): m beyond
+    /// the array geometry (`m > min(pe_rows, pe_cols)`) lowers to the
+    /// flash tiling (query/KV tiles — the m×m S/P matrices are never
+    /// materialized), plans, schedules, and the golden runs it end to
+    /// end. The flash math itself (the online-softmax bit-exactness vs
+    /// the full-row formula) is pinned by the fp.rs `flash_attn_head` /
+    /// `flash_matches_fast_path_scale_domain` tests; the harness e2e
+    /// (`e2e_flash_attention_bit_exact`) pins the RTL at m=32.
+    #[test]
+    fn flash_attention_golden_only() {
+        // The head's o8 (m × d_h) is one full A tenant: a_depth >= m
+        // (the 1 KiB test SRAMs give a_depth = 128 — too small for the
+        // deep m; the DSE-default 32/32/16 KiB give 4096/512).
+        let mut c = cfg();
+        c.weight_sram_kb = 32;
+        c.act_sram_kb = 32;
+        c.acc_sram_kb = 16;
+        struct Case {
+            m: u32,
+            d: u32,
+            heads: u32,
+            kv_heads: Option<u32>,
+            rope_dim: Option<u32>,
+        }
+        let cases = [
+            Case {
+                m: 128,
+                d: 64,
+                heads: 8,
+                kv_heads: None,
+                rope_dim: None,
+            },
+            Case {
+                m: 256,
+                d: 64,
+                heads: 8,
+                kv_heads: None,
+                rope_dim: None,
+            },
+            Case {
+                m: 512,
+                d: 64,
+                heads: 8,
+                kv_heads: None,
+                rope_dim: None,
+            },
+            // GQA (2 KV heads per 8 query heads) + partial RoPE.
+            Case {
+                m: 128,
+                d: 64,
+                heads: 8,
+                kv_heads: Some(2),
+                rope_dim: Some(4),
+            },
+        ];
+        for case in cases {
+            let (m, d, heads, kv_heads, rope_dim) =
+                (case.m, case.d, case.heads, case.kv_heads, case.rope_dim);
+            let g = graph(vec![LayerSpec::FusedAttention {
+                m,
+                d,
+                heads,
+                weight: Precision::Int8,
+                act: Precision::Int8,
+                kv_heads,
+                rope_dim,
+            }]);
+            let p = lower(&g, &c).expect("lowers");
+            let plan = crate::plan::build_plan(&p, &c).expect("plans");
+            let sched = crate::scheduler::schedule(&p, &plan, &c).expect("schedules");
+            assert!(!sched.uops.is_empty(), "m={m}: no uops");
+            let out = run_seeded(&p, &c).expect("golden runs");
+            assert_eq!(out.len(), (m * d) as usize, "m={m}");
+        }
+    }
+
     #[test]
     fn matmul_rmsnorm_matches_naive() {
-        let p =
-            lower(&graph(vec![mm(8, 8, 8), LayerSpec::RmsNorm { m: 8, n: 8 }])).expect("lowers");
+        let p = lower(
+            &graph(vec![mm(8, 8, 8), LayerSpec::RmsNorm { m: 8, n: 8 }]),
+            &cfg(),
+        )
+        .expect("lowers");
         let got = run_seeded(&p, &cfg()).expect("runs");
         let x = input_draws(&p, 8, 8);
         let c1 = naive_mm(&x, 8, &weight_draw(&p, 0, 8, 8, Precision::Int8), 8, 8, 8);
@@ -772,7 +1022,11 @@ mod tests {
 
     #[test]
     fn matmul_l2norm_matches_naive() {
-        let p = lower(&graph(vec![mm(8, 8, 8), LayerSpec::L2Norm { m: 8, n: 8 }])).expect("lowers");
+        let p = lower(
+            &graph(vec![mm(8, 8, 8), LayerSpec::L2Norm { m: 8, n: 8 }]),
+            &cfg(),
+        )
+        .expect("lowers");
         let got = run_seeded(&p, &cfg()).expect("runs");
         let x = input_draws(&p, 8, 8);
         let c1 = naive_mm(&x, 8, &weight_draw(&p, 0, 8, 8, Precision::Int8), 8, 8, 8);
@@ -790,12 +1044,15 @@ mod tests {
 
     #[test]
     fn swiglu_matches_naive() {
-        let p = lower(&graph(vec![LayerSpec::SwiGLU {
-            m: 8,
-            n: 4,
-            weight: Precision::Int8,
-            act: Precision::Int8,
-        }]))
+        let p = lower(
+            &graph(vec![LayerSpec::SwiGLU {
+                m: 8,
+                n: 4,
+                weight: Precision::Int8,
+                act: Precision::Int8,
+            }]),
+            &cfg(),
+        )
         .expect("lowers");
         let got = run_seeded(&p, &cfg()).expect("runs");
         // Input is 8x8 (the gate/up matmuls reduce over k=2n=8); the gate
@@ -1060,13 +1317,16 @@ mod tests {
     #[test]
     fn gdn_matches_naive() {
         let (m, d, heads) = (8u32, 8u32, 2u32);
-        let p = lower(&graph(vec![LayerSpec::GatedDeltaNet {
-            m,
-            d,
-            heads,
-            weight: Precision::Int8,
-            act: Precision::Int8,
-        }]))
+        let p = lower(
+            &graph(vec![LayerSpec::GatedDeltaNet {
+                m,
+                d,
+                heads,
+                weight: Precision::Int8,
+                act: Precision::Int8,
+            }]),
+            &cfg(),
+        )
         .expect("lowers");
         let got = run_seeded(&p, &cfg()).expect("runs");
         let d_h = d / heads;

@@ -69,7 +69,7 @@ fn dse_scale(precision: Precision, model: &str) -> HwConfig {
 /// given config, with the model output staged off-chip.
 fn schedule_on(graph: &sdac_ir::ModelGraph, cfg: &HwConfig, label: &str) {
     let file = format!("model `{}`", graph.name);
-    let p = lower(graph).unwrap_or_else(|e| panic!("{file} does not lower: {e}"));
+    let p = lower(graph, cfg).unwrap_or_else(|e| panic!("{file} does not lower: {e}"));
     let plan =
         build_plan(&p, cfg).unwrap_or_else(|e| panic!("{file} on {label}: plan failed: {e}"));
     let sched = schedule(&p, &plan, cfg)

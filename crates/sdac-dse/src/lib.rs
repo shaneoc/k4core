@@ -555,16 +555,17 @@ mod tests {
 
     #[test]
     fn no_feasible_candidate_errors_with_reason() {
-        // m=65 exceeds pe_rows (<= 64 in the grid) for every candidate
-        // (the P8/K^T8 A-store needs m A slices): all 38,880 rejected on
-        // tile fit, and the error carries a reason. (k no longer bounds
-        // feasibility — k-tiles in the C bank.)
+        // d_h=128 exceeds pe_cols (<= 64 in the grid) for every candidate
+        // (the QKV output width is a bank-wide C row): all 38,880 rejected
+        // on tile fit, and the error carries a reason. (m no longer bounds
+        // feasibility — the flash tiling tiles the sequence; k no longer
+        // bounds it either — k-tiles in the C bank.)
         let m = sdac_ir::model::ModelGraph {
             name: "g".into(),
             seed: 1,
             layers: vec![sdac_ir::model::LayerSpec::FusedAttention {
                 m: 65,
-                d: 64,
+                d: 512,
                 heads: 4,
                 weight: Precision::Int8,
                 act: Precision::Int8,
@@ -710,14 +711,16 @@ mod tests {
 
     #[test]
     fn infeasible_with_pins_lists_the_pins() {
-        // m=65 exceeds every grid pe_rows (tile fit fails everywhere), so
-        // the sweep is infeasible for any pin — the error must name them.
+        // d_h=128 exceeds every grid pe_cols (tile fit fails everywhere),
+        // so the sweep is infeasible for any pin — the error must name
+        // them. (m is no longer the infeasibility driver: the flash
+        // tiling tiles the sequence.)
         let m = sdac_ir::model::ModelGraph {
             name: "g".into(),
             seed: 1,
             layers: vec![sdac_ir::model::LayerSpec::FusedAttention {
                 m: 65,
-                d: 64,
+                d: 512,
                 heads: 4,
                 weight: Precision::Int8,
                 act: Precision::Int8,

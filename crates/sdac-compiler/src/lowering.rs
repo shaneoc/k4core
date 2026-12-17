@@ -42,7 +42,8 @@ use sdac_ir::fp;
 use sdac_ir::microcode::VecKind;
 use sdac_ir::model::LayerSpec;
 use sdac_ir::rng::XorShift64;
-use sdac_ir::{ModelGraph, Precision};
+use sdac_ir::tiling::{attention_fast_path, attention_tiles};
+use sdac_ir::{HwConfig, ModelGraph, Precision};
 
 use crate::program::{Domain, MatMul, NO_TENSOR, PrimOp, Program, Tensor, VecOp};
 
@@ -62,8 +63,14 @@ impl Tensor {
     }
 }
 
-/// Lower one model graph to a `Program`.
-pub fn lower(graph: &ModelGraph) -> Result<Program> {
+/// Lower one model graph to a `Program` for the target geometry `cfg`.
+///
+/// The lowering is cfg-dependent only for `FusedAttention`: the sequence
+/// length `m` rides the single-block fast path when it fits the array
+/// (`m <= min(pe_rows, pe_cols)`) and the Flash Attention tiling
+/// (query/KV tiles, doc §2.2/§5.1) otherwise. Every other layer lowers
+/// identically for any cfg.
+pub fn lower(graph: &ModelGraph, cfg: &HwConfig) -> Result<Program> {
     let (m_in, k_in) = graph.input_shape();
     if m_in == 0 || k_in == 0 {
         bail!("model `{}` has an empty input shape", graph.name);
@@ -248,6 +255,7 @@ pub fn lower(graph: &ModelGraph) -> Result<Program> {
                 li,
                 cur,
                 cur_k,
+                cfg,
                 AttnLayer {
                     m: *m,
                     d: *d,
@@ -503,8 +511,10 @@ fn scale_shift_op(in1: u32, out: u32, m: u32, n: u32, shift: u32) -> VecOp {
 }
 
 /// In-place RoPE over one head's (m, d_h) A8 region at column `off` of
-/// its tensor: `off2` carries `rope_dim`, `pos` the position offset.
-fn rope_op(t: u32, m: u32, d_h: u32, rope_dim: u32, off: u32) -> VecOp {
+/// its tensor: `off2` carries `rope_dim`, `pos` the position offset (the
+/// flash path's per-tile Q/K projections carry the tile's row/position
+/// base; the fast path carries 0).
+fn rope_op(t: u32, m: u32, d_h: u32, rope_dim: u32, off: u32, pos: u32) -> VecOp {
     VecOp {
         kind: VecKind::RoPE,
         in1: t,
@@ -519,7 +529,7 @@ fn rope_op(t: u32, m: u32, d_h: u32, rope_dim: u32, off: u32) -> VecOp {
         in1_bits: 8,
         in2_bits: 8,
         out_bits: 8,
-        pos: 0,
+        pos,
     }
 }
 
@@ -687,6 +697,7 @@ fn lower_attention(
     li: usize,
     x: u32,
     cur_k: Option<u32>,
+    cfg: &HwConfig,
     attn: AttnLayer,
 ) -> Result<(u32, Option<u32>)> {
     let AttnLayer {
@@ -714,170 +725,397 @@ fn lower_attention(
     let smx_shift = fp::shift_to_bits(d_h, 8);
     let o_shift = fp::shift_to_bits(m, 8);
 
-    // Per-head tensor table (ids captured for pass B) and per-KV-group
-    // K/V ids (created at the group's first head).
+    // Per-head tensor table (ids captured for pass B).
     let mut o8_by_head: Vec<u32> = Vec::new();
-    let mut ktr8_by_group: Vec<u32> = Vec::new();
-    let mut v8_by_group: Vec<u32> = Vec::new();
-    for h in 0..heads {
-        let tag = format!("{li}_{h}");
-        let q32 = Tensor::intern(tensors, &format!("q32{tag}"), m, d_h, 32, Domain::C);
-        let q8 = Tensor::intern(tensors, &format!("q8{tag}"), m, d_h, 8, Domain::A8);
-        let kv_h = h / g;
-        let s = Tensor::intern(tensors, &format!("s{tag}"), m, m, 32, Domain::C);
-        let p8 = Tensor::intern(tensors, &format!("p8{tag}"), m, m, 8, Domain::A8);
-        let o32 = Tensor::intern(tensors, &format!("o32{tag}"), m, d_h, 32, Domain::C);
-        let o8 = Tensor::intern(tensors, &format!("o8{tag}"), m, d_h, 8, Domain::A8);
+    if attention_fast_path(m, cfg) {
+        // Single-block fast path: the whole m×m attention in one pass per
+        // head (bit-identical to the pre-flash schedule). Per-KV-group K/V
+        // ids (created at the group's first head).
+        let mut ktr8_by_group: Vec<u32> = Vec::new();
+        let mut v8_by_group: Vec<u32> = Vec::new();
+        for h in 0..heads {
+            let tag = format!("{li}_{h}");
+            let q32 = Tensor::intern(tensors, &format!("q32{tag}"), m, d_h, 32, Domain::C);
+            let q8 = Tensor::intern(tensors, &format!("q8{tag}"), m, d_h, 8, Domain::A8);
+            let kv_h = h / g;
+            let s = Tensor::intern(tensors, &format!("s{tag}"), m, m, 32, Domain::C);
+            let p8 = Tensor::intern(tensors, &format!("p8{tag}"), m, m, 8, Domain::A8);
+            let o32 = Tensor::intern(tensors, &format!("o32{tag}"), m, d_h, 32, Domain::C);
+            let o8 = Tensor::intern(tensors, &format!("o8{tag}"), m, d_h, 8, Domain::A8);
 
-        // Q_h = X·Wq[:,h]  (m, d_h, k=d; b is head h's Wq block)
-        ops.push(PrimOp::MatMul(MatMul {
-            a: x,
-            b: wq,
-            c: q32,
-            m,
-            n: d_h,
-            k: d,
-            a_off: 0,
-            b_off: h * d_h,
-            c_off: 0,
-            weight,
-        }));
-        ops.push(PrimOp::Vec(scale_shift_op(q32, q8, m, d_h, qkv_shift)));
-        if let Some(rd) = rope_dim {
-            ops.push(PrimOp::Vec(rope_op(q8, m, d_h, rd, 0)));
-        }
-
-        // K/V for this head's KV group: projected once per group (at the
-        // group's first head) and shared by the group's `g` query heads.
-        // KV tensors are tagged by group index; with kv_heads == heads
-        // this is the legacy per-head layout (kv_h == h).
-        let (ktr8, v8) = if h % g == 0 {
-            let gtag = format!("{li}_{kv_h}");
-            let k32 = Tensor::intern(tensors, &format!("k32{gtag}"), m, d_h, 32, Domain::C);
-            let k8 = Tensor::intern(tensors, &format!("k8{gtag}"), m, d_h, 8, Domain::A8);
-            let k8c = Tensor::intern(tensors, &format!("k8c{gtag}"), m, d_h, 8, Domain::C);
-            let ktr = Tensor::intern(tensors, &format!("ktr{gtag}"), d_h, m, 8, Domain::C);
-            let ktr8 = Tensor::intern(tensors, &format!("ktr8{gtag}"), d_h, m, 8, Domain::A8);
-            let v32 = Tensor::intern(tensors, &format!("v32{gtag}"), m, d_h, 32, Domain::C);
-            let v8 = Tensor::intern(tensors, &format!("v8{gtag}"), m, d_h, 8, Domain::A8);
-            // K_{kv_h} = X·Wk[:,kv_h], then the K^T re-pack chain on the
-            // *quantized* K8 (transpose the Int8 values, not the Int32
-            // K32): Extend (A->C), Transpose (C->C), ScaleShift(0)
-            // (C->A). The scheduler A-stores ktr8 and W-loads it as S's
-            // B operand.
+            // Q_h = X·Wq[:,h]  (m, d_h, k=d; b is head h's Wq block)
             ops.push(PrimOp::MatMul(MatMul {
                 a: x,
-                b: wk,
-                c: k32,
+                b: wq,
+                c: q32,
                 m,
                 n: d_h,
                 k: d,
                 a_off: 0,
-                b_off: kv_h * d_h,
+                b_off: h * d_h,
                 c_off: 0,
                 weight,
             }));
-            ops.push(PrimOp::Vec(scale_shift_op(k32, k8, m, d_h, qkv_shift)));
+            ops.push(PrimOp::Vec(scale_shift_op(q32, q8, m, d_h, qkv_shift)));
             if let Some(rd) = rope_dim {
-                ops.push(PrimOp::Vec(rope_op(k8, m, d_h, rd, 0)));
+                ops.push(PrimOp::Vec(rope_op(q8, m, d_h, rd, 0, 0)));
             }
-            ops.push(PrimOp::Vec(vec_op(VecOpSpec {
-                kind: VecKind::Extend,
-                in1: k8,
-                out: k8c,
-                m,
-                n: d_h,
-                shift: 0,
-                in1_bits: 8,
-                out_bits: 8,
-            })));
-            ops.push(PrimOp::Vec(vec_op(VecOpSpec {
-                kind: VecKind::Transpose,
-                in1: k8c,
-                out: ktr,
-                m,
-                n: d_h,
-                shift: 0,
-                in1_bits: 8,
-                out_bits: 8,
-            })));
-            ops.push(PrimOp::Vec(vec_op(VecOpSpec {
-                kind: VecKind::ScaleShift,
-                in1: ktr,
-                out: ktr8,
-                m: d_h,
-                n: m,
-                shift: 0,
-                in1_bits: 8,
-                out_bits: 8,
-            })));
-            // V_{kv_h} = X·Wv[:,kv_h]
+
+            // K/V for this head's KV group: projected once per group (at the
+            // group's first head) and shared by the group's `g` query heads.
+            // KV tensors are tagged by group index; with kv_heads == heads
+            // this is the legacy per-head layout (kv_h == h).
+            let (ktr8, v8) = if h % g == 0 {
+                let gtag = format!("{li}_{kv_h}");
+                let k32 = Tensor::intern(tensors, &format!("k32{gtag}"), m, d_h, 32, Domain::C);
+                let k8 = Tensor::intern(tensors, &format!("k8{gtag}"), m, d_h, 8, Domain::A8);
+                let k8c = Tensor::intern(tensors, &format!("k8c{gtag}"), m, d_h, 8, Domain::C);
+                let ktr = Tensor::intern(tensors, &format!("ktr{gtag}"), d_h, m, 8, Domain::C);
+                let ktr8 = Tensor::intern(tensors, &format!("ktr8{gtag}"), d_h, m, 8, Domain::A8);
+                let v32 = Tensor::intern(tensors, &format!("v32{gtag}"), m, d_h, 32, Domain::C);
+                let v8 = Tensor::intern(tensors, &format!("v8{gtag}"), m, d_h, 8, Domain::A8);
+                // K_{kv_h} = X·Wk[:,kv_h], then the K^T re-pack chain on the
+                // *quantized* K8 (transpose the Int8 values, not the Int32
+                // K32): Extend (A->C), Transpose (C->C), ScaleShift(0)
+                // (C->A). The scheduler A-stores ktr8 and W-loads it as S's
+                // B operand.
+                ops.push(PrimOp::MatMul(MatMul {
+                    a: x,
+                    b: wk,
+                    c: k32,
+                    m,
+                    n: d_h,
+                    k: d,
+                    a_off: 0,
+                    b_off: kv_h * d_h,
+                    c_off: 0,
+                    weight,
+                }));
+                ops.push(PrimOp::Vec(scale_shift_op(k32, k8, m, d_h, qkv_shift)));
+                if let Some(rd) = rope_dim {
+                    ops.push(PrimOp::Vec(rope_op(k8, m, d_h, rd, 0, 0)));
+                }
+                ops.push(PrimOp::Vec(vec_op(VecOpSpec {
+                    kind: VecKind::Extend,
+                    in1: k8,
+                    out: k8c,
+                    m,
+                    n: d_h,
+                    shift: 0,
+                    in1_bits: 8,
+                    out_bits: 8,
+                })));
+                ops.push(PrimOp::Vec(vec_op(VecOpSpec {
+                    kind: VecKind::Transpose,
+                    in1: k8c,
+                    out: ktr,
+                    m,
+                    n: d_h,
+                    shift: 0,
+                    in1_bits: 8,
+                    out_bits: 8,
+                })));
+                ops.push(PrimOp::Vec(vec_op(VecOpSpec {
+                    kind: VecKind::ScaleShift,
+                    in1: ktr,
+                    out: ktr8,
+                    m: d_h,
+                    n: m,
+                    shift: 0,
+                    in1_bits: 8,
+                    out_bits: 8,
+                })));
+                // V_{kv_h} = X·Wv[:,kv_h]
+                ops.push(PrimOp::MatMul(MatMul {
+                    a: x,
+                    b: wv,
+                    c: v32,
+                    m,
+                    n: d_h,
+                    k: d,
+                    a_off: 0,
+                    b_off: kv_h * d_h,
+                    c_off: 0,
+                    weight,
+                }));
+                ops.push(PrimOp::Vec(scale_shift_op(v32, v8, m, d_h, qkv_shift)));
+                (ktr8, v8)
+            } else {
+                let ktr8 = ktr8_by_group[kv_h as usize];
+                let v8 = v8_by_group[kv_h as usize];
+                (ktr8, v8)
+            };
+
+            // S_h = Q8_h·K8_{kv_h}^T  (m, m, k=d_h; B is the A->W re-pack of
+            // the group's ktr8)
             ops.push(PrimOp::MatMul(MatMul {
-                a: x,
-                b: wv,
-                c: v32,
+                a: q8,
+                b: ktr8,
+                c: s,
                 m,
-                n: d_h,
-                k: d,
+                n: m,
+                k: d_h,
                 a_off: 0,
-                b_off: kv_h * d_h,
+                b_off: 0,
                 c_off: 0,
                 weight,
             }));
-            ops.push(PrimOp::Vec(scale_shift_op(v32, v8, m, d_h, qkv_shift)));
-            (ktr8, v8)
-        } else {
-            let ktr8 = ktr8_by_group[kv_h as usize];
-            let v8 = v8_by_group[kv_h as usize];
-            (ktr8, v8)
-        };
+            // Softmax reads the Int32 S row directly (shift-invariant) and
+            // writes Int8 bytes to the A bank: P8 feeds O as the A operand.
+            ops.push(PrimOp::Vec(vec_op(VecOpSpec {
+                kind: VecKind::Softmax,
+                in1: s,
+                out: p8,
+                m,
+                n: m,
+                shift: smx_shift,
+                in1_bits: 32,
+                out_bits: 8,
+            })));
 
-        // S_h = Q8_h·K8_{kv_h}^T  (m, m, k=d_h; B is the A->W re-pack of
-        // the group's ktr8)
-        ops.push(PrimOp::MatMul(MatMul {
-            a: q8,
-            b: ktr8,
-            c: s,
-            m,
-            n: m,
-            k: d_h,
-            a_off: 0,
-            b_off: 0,
-            c_off: 0,
-            weight,
-        }));
-        // Softmax reads the Int32 S row directly (shift-invariant) and
-        // writes Int8 bytes to the A bank: P8 feeds O as the A operand.
-        ops.push(PrimOp::Vec(vec_op(VecOpSpec {
-            kind: VecKind::Softmax,
-            in1: s,
-            out: p8,
-            m,
-            n: m,
-            shift: smx_shift,
-            in1_bits: 32,
-            out_bits: 8,
-        })));
+            // O_h = P8_h·V8_{kv_h}  (m, d_h, k=m; B is the A->W re-pack of the
+            // group's v8)
+            ops.push(PrimOp::MatMul(MatMul {
+                a: p8,
+                b: v8,
+                c: o32,
+                m,
+                n: d_h,
+                k: m,
+                a_off: 0,
+                b_off: 0,
+                c_off: 0,
+                weight,
+            }));
+            ops.push(PrimOp::Vec(scale_shift_op(o32, o8, m, d_h, o_shift)));
+            o8_by_head.push(o8);
+            if h % g == 0 {
+                ktr8_by_group.push(ktr8);
+                v8_by_group.push(v8);
+            }
+        }
+    } else {
+        // Flash Attention (doc §2.2/§5.1): m > min(pe_rows, pe_cols) — the
+        // m×m S/P matrices are never materialized. Query tiles of B_r rows,
+        // KV tiles of B_c cols ([`attention_tiles`]). Per KV group: the
+        // per-tile K^T re-pack chain and the V projections (each an `a_off`
+        // row window into X). Per query tile: the Q projection (row window),
+        // then per KV tile the S_ij matmul, the `FlashSoftmax` (online
+        // softmax: the pipe's row state (m_i, l_i) across the per-row uops,
+        // the P8 tile out, the O_acc tile rescaled in place on the opposite
+        // C bank) and the accumulating O matmul; `FlashNormalize` divides
+        // the query tile's O_acc by l_i and quantizes it into the head's
+        // single (m, d_h) o8 tensor at the tile's row base.
+        let (b_r, b_c) = attention_tiles(m, cfg);
+        let n_q = m.div_ceil(b_r);
+        let n_kv = m.div_ceil(b_c);
+        let mut ktr8_by_group: Vec<Vec<u32>> = Vec::new();
+        let mut v8_by_group: Vec<Vec<u32>> = Vec::new();
+        for h in 0..heads {
+            let tag = format!("{li}_{h}");
+            let kv_h = h / g;
+            let o8 = Tensor::intern(tensors, &format!("o8{tag}"), m, d_h, 8, Domain::A8);
 
-        // O_h = P8_h·V8_{kv_h}  (m, d_h, k=m; B is the A->W re-pack of the
-        // group's v8)
-        ops.push(PrimOp::MatMul(MatMul {
-            a: p8,
-            b: v8,
-            c: o32,
-            m,
-            n: d_h,
-            k: m,
-            a_off: 0,
-            b_off: 0,
-            c_off: 0,
-            weight,
-        }));
-        ops.push(PrimOp::Vec(scale_shift_op(o32, o8, m, d_h, o_shift)));
-        o8_by_head.push(o8);
-        if h % g == 0 {
-            ktr8_by_group.push(ktr8);
-            v8_by_group.push(v8);
+            // The group's KV tiles: K^T re-pack + V projections (once per
+            // group, shared by the group's `g` query heads).
+            if h % g == 0 {
+                let mut ktr8_tiles: Vec<u32> = Vec::with_capacity(n_kv as usize);
+                let mut v8_tiles: Vec<u32> = Vec::with_capacity(n_kv as usize);
+                for c in 0..n_kv {
+                    let ctag = format!("{li}_{kv_h}_{c}");
+                    let c_base = c * b_c;
+                    let bc = (m - c_base).min(b_c);
+                    // K_{kv_h} tile: X rows [c_base, c_base + bc) through
+                    // the projection, then the K^T re-pack chain on the
+                    // *quantized* K8 (RoPE at the tile's position base,
+                    // Extend, Transpose, ScaleShift(0)) — the same chain
+                    // the fast path runs over the whole m.
+                    let k32 =
+                        Tensor::intern(tensors, &format!("k32{ctag}"), bc, d_h, 32, Domain::C);
+                    let k8 = Tensor::intern(tensors, &format!("k8{ctag}"), bc, d_h, 8, Domain::A8);
+                    let k8c = Tensor::intern(tensors, &format!("k8c{ctag}"), bc, d_h, 8, Domain::C);
+                    let ktr = Tensor::intern(tensors, &format!("ktr{ctag}"), d_h, bc, 8, Domain::C);
+                    let ktr8 =
+                        Tensor::intern(tensors, &format!("ktr8{ctag}"), d_h, bc, 8, Domain::A8);
+                    ops.push(PrimOp::MatMul(MatMul {
+                        a: x,
+                        b: wk,
+                        c: k32,
+                        m: bc,
+                        n: d_h,
+                        k: d,
+                        a_off: c_base,
+                        b_off: kv_h * d_h,
+                        c_off: 0,
+                        weight,
+                    }));
+                    ops.push(PrimOp::Vec(scale_shift_op(k32, k8, bc, d_h, qkv_shift)));
+                    if let Some(rd) = rope_dim {
+                        ops.push(PrimOp::Vec(rope_op(k8, bc, d_h, rd, 0, c_base)));
+                    }
+                    ops.push(PrimOp::Vec(vec_op(VecOpSpec {
+                        kind: VecKind::Extend,
+                        in1: k8,
+                        out: k8c,
+                        m: bc,
+                        n: d_h,
+                        shift: 0,
+                        in1_bits: 8,
+                        out_bits: 8,
+                    })));
+                    ops.push(PrimOp::Vec(vec_op(VecOpSpec {
+                        kind: VecKind::Transpose,
+                        in1: k8c,
+                        out: ktr,
+                        m: bc,
+                        n: d_h,
+                        shift: 0,
+                        in1_bits: 8,
+                        out_bits: 8,
+                    })));
+                    ops.push(PrimOp::Vec(vec_op(VecOpSpec {
+                        kind: VecKind::ScaleShift,
+                        in1: ktr,
+                        out: ktr8,
+                        m: d_h,
+                        n: bc,
+                        shift: 0,
+                        in1_bits: 8,
+                        out_bits: 8,
+                    })));
+                    // V_{kv_h} tile: X rows [c_base, c_base + bc).
+                    let v32 =
+                        Tensor::intern(tensors, &format!("v32{ctag}"), bc, d_h, 32, Domain::C);
+                    let v8 = Tensor::intern(tensors, &format!("v8{ctag}"), bc, d_h, 8, Domain::A8);
+                    ops.push(PrimOp::MatMul(MatMul {
+                        a: x,
+                        b: wv,
+                        c: v32,
+                        m: bc,
+                        n: d_h,
+                        k: d,
+                        a_off: c_base,
+                        b_off: kv_h * d_h,
+                        c_off: 0,
+                        weight,
+                    }));
+                    ops.push(PrimOp::Vec(scale_shift_op(v32, v8, bc, d_h, qkv_shift)));
+                    ktr8_tiles.push(ktr8);
+                    v8_tiles.push(v8);
+                }
+                ktr8_by_group.push(ktr8_tiles);
+                v8_by_group.push(v8_tiles);
+            }
+
+            // The query tiles: Q projection, the KV-tile loop, then the
+            // FlashNormalize into the head's o8 at the tile's row base.
+            for r in 0..n_q {
+                let r_base = r * b_r;
+                let br = (m - r_base).min(b_r);
+                let q32 = Tensor::intern(tensors, &format!("q32{tag}_{r}"), br, d_h, 32, Domain::C);
+                let q8 = Tensor::intern(tensors, &format!("q8{tag}_{r}"), br, d_h, 8, Domain::A8);
+                // Q_h tile = X[r_base..]·Wq[:,h]  (br, d_h, k=d).
+                ops.push(PrimOp::MatMul(MatMul {
+                    a: x,
+                    b: wq,
+                    c: q32,
+                    m: br,
+                    n: d_h,
+                    k: d,
+                    a_off: r_base,
+                    b_off: h * d_h,
+                    c_off: 0,
+                    weight,
+                }));
+                ops.push(PrimOp::Vec(scale_shift_op(q32, q8, br, d_h, qkv_shift)));
+                if let Some(rd) = rope_dim {
+                    ops.push(PrimOp::Vec(rope_op(q8, br, d_h, rd, 0, r_base)));
+                }
+                // The query tile's O_acc accumulator (no producer: the
+                // first FlashSoftmax registers it and the golden starts its
+                // row state at (i32::MIN, 0) — the first tile's alpha = 0
+                // zeroes the untouched accumulator bank on top of that).
+                let o_acc =
+                    Tensor::intern(tensors, &format!("oacc{tag}_{r}"), br, d_h, 32, Domain::C);
+                for c in 0..n_kv {
+                    let c_base = c * b_c;
+                    let bc = (m - c_base).min(b_c);
+                    let s =
+                        Tensor::intern(tensors, &format!("s{tag}_{r}_{c}"), br, bc, 32, Domain::C);
+                    let p8 =
+                        Tensor::intern(tensors, &format!("p8{tag}_{r}_{c}"), br, bc, 8, Domain::A8);
+                    // S_ij tile = Q8_tile·K^T8_tile  (br, bc, k=d_h; B is
+                    // the A->W re-pack of the group's KV-tile K^T8).
+                    ops.push(PrimOp::MatMul(MatMul {
+                        a: q8,
+                        b: ktr8_by_group[kv_h as usize][c as usize],
+                        c: s,
+                        m: br,
+                        n: bc,
+                        k: d_h,
+                        a_off: 0,
+                        b_off: 0,
+                        c_off: 0,
+                        weight,
+                    }));
+                    // Online softmax over the KV tiles: the row state
+                    // (m_i, l_i) rides the pipe across the per-row uops
+                    // (the RESET uop the scheduler emits for the first KV
+                    // tile clears it); P8 quantizes the tile's scores, the
+                    // O_acc tile is rescaled in place.
+                    ops.push(PrimOp::Vec(VecOp {
+                        kind: VecKind::FlashSoftmax,
+                        in1: s,
+                        in2: o_acc,
+                        out: p8,
+                        m: br,
+                        n: bc,
+                        off1: 0,
+                        off2: 0,
+                        off_out: 0,
+                        shift: smx_shift as u8,
+                        in1_bits: 32,
+                        in2_bits: 32,
+                        out_bits: 8,
+                        pos: 0,
+                    }));
+                    // O_acc += P8_tile·V8_tile  (br, d_h, k=bc; B is the
+                    // A->W re-pack of the group's KV-tile V8): the C bank
+                    // accumulator across the KV tiles.
+                    ops.push(PrimOp::MatMul(MatMul {
+                        a: p8,
+                        b: v8_by_group[kv_h as usize][c as usize],
+                        c: o_acc,
+                        m: br,
+                        n: d_h,
+                        k: bc,
+                        a_off: 0,
+                        b_off: 0,
+                        c_off: 0,
+                        weight,
+                    }));
+                }
+                // FlashNormalize: q = recip32(2^32, l_i); the o8 rows
+                // [r_base, r_base + br) = clamp8(((O_acc·q)>>16 + 64) >>
+                // (7 + o_shift)) — the fast path's O ScaleShift domain.
+                ops.push(PrimOp::Vec(VecOp {
+                    kind: VecKind::FlashNormalize,
+                    in1: o_acc,
+                    in2: NO_TENSOR,
+                    out: o8,
+                    m: br,
+                    n: d_h,
+                    off1: 0,
+                    off2: 0,
+                    off_out: 0,
+                    shift: o_shift as u8,
+                    in1_bits: 32,
+                    in2_bits: 0,
+                    out_bits: 8,
+                    pos: r_base,
+                }));
+            }
+            o8_by_head.push(o8);
         }
     }
 
@@ -1191,6 +1429,26 @@ mod tests {
         }
     }
 
+    /// The 8x8 Int8 test geometry (the compiler e2e config).
+    fn cfg() -> HwConfig {
+        HwConfig {
+            model: "lowering-test".into(),
+            tech: "t".into(),
+            pe_rows: 8,
+            pe_cols: 8,
+            precision: Precision::Int8,
+            weight_sram_kb: 1,
+            act_sram_kb: 1,
+            acc_sram_kb: 1,
+            dma_bus_bits: 64,
+            vector_lanes: 8,
+            fifo_depth: 16,
+            spare_pe_cols: 1,
+            spare_sram_rows: 1,
+            dse: Default::default(),
+        }
+    }
+
     fn int8_mm(m: u32, n: u32, k: u32) -> LayerSpec {
         LayerSpec::MatMul {
             m,
@@ -1210,7 +1468,7 @@ mod tests {
 
     #[test]
     fn matmul_lowering() {
-        let p = lower(&graph(vec![int8_mm(32, 16, 8)])).expect("lowers");
+        let p = lower(&graph(vec![int8_mm(32, 16, 8)]), &cfg()).expect("lowers");
         assert_eq!(p.ops.len(), 1);
         assert_eq!(p.tensors.len(), 3); // x_in, w0, c0
         match &p.ops[0] {
@@ -1226,7 +1484,7 @@ mod tests {
 
     #[test]
     fn two_matmul_inserts_quantization() {
-        let p = lower(&graph(vec![int8_mm(8, 8, 8), int8_mm(8, 8, 8)])).expect("lowers");
+        let p = lower(&graph(vec![int8_mm(8, 8, 8), int8_mm(8, 8, 8)]), &cfg()).expect("lowers");
         // mm, SS(quantize), mm
         assert_eq!(p.ops.len(), 3);
         match &p.ops[1] {
@@ -1241,12 +1499,15 @@ mod tests {
 
     #[test]
     fn swiglu_lowering_no_int16_intermediate() {
-        let p = lower(&graph(vec![LayerSpec::SwiGLU {
-            m: 16,
-            n: 8,
-            weight: Precision::Int8,
-            act: Precision::Int8,
-        }]))
+        let p = lower(
+            &graph(vec![LayerSpec::SwiGLU {
+                m: 16,
+                n: 8,
+                weight: Precision::Int8,
+                act: Precision::Int8,
+            }]),
+            &cfg(),
+        )
         .expect("lowers");
         // G32(mm), SS->g8, Extend->g16, SiLU(in-place), U32(mm), SS->u8,
         // SwiGLU = 7 ops
@@ -1282,15 +1543,18 @@ mod tests {
 
     #[test]
     fn attention_lowering_shape() {
-        let p = lower(&graph(vec![LayerSpec::FusedAttention {
-            m: 8,
-            d: 8,
-            heads: 2,
-            weight: Precision::Int8,
-            act: Precision::Int8,
-            kv_heads: None,
-            rope_dim: None,
-        }]))
+        let p = lower(
+            &graph(vec![LayerSpec::FusedAttention {
+                m: 8,
+                d: 8,
+                heads: 2,
+                weight: Precision::Int8,
+                act: Precision::Int8,
+                kv_heads: None,
+                rope_dim: None,
+            }]),
+            &cfg(),
+        )
         .expect("lowers");
         // Per-head pass A: Q(mm,ss) K(mm,ss,ext,tr,ss) V(mm,ss) S(mm)
         // SMX O(mm,ss) = 13 ops. Pass B: Y(mm) = 1 op per head.
@@ -1334,10 +1598,10 @@ mod tests {
 
     #[test]
     fn rmsnorm_after_matmul_inserts_extend() {
-        let p = lower(&graph(vec![
-            int8_mm(8, 8, 8),
-            LayerSpec::RmsNorm { m: 8, n: 8 },
-        ]))
+        let p = lower(
+            &graph(vec![int8_mm(8, 8, 8), LayerSpec::RmsNorm { m: 8, n: 8 }]),
+            &cfg(),
+        )
         .expect("lowers");
         // mm, SS(quantize), Extend, RmsNorm
         assert_eq!(p.ops.len(), 4);
@@ -1354,7 +1618,7 @@ mod tests {
 
     #[test]
     fn rmsnorm_on_input_extends_directly() {
-        let p = lower(&graph(vec![LayerSpec::RmsNorm { m: 8, n: 8 }])).expect("lowers");
+        let p = lower(&graph(vec![LayerSpec::RmsNorm { m: 8, n: 8 }]), &cfg()).expect("lowers");
         // Extend(input -> C), RmsNorm(in place)
         assert_eq!(p.ops.len(), 2);
         assert_eq!(vec_kind(&p, 0), VecKind::Extend);
@@ -1366,10 +1630,10 @@ mod tests {
 
     #[test]
     fn l2norm_after_matmul_inserts_extend() {
-        let p = lower(&graph(vec![
-            int8_mm(8, 8, 8),
-            LayerSpec::L2Norm { m: 8, n: 8 },
-        ]))
+        let p = lower(
+            &graph(vec![int8_mm(8, 8, 8), LayerSpec::L2Norm { m: 8, n: 8 }]),
+            &cfg(),
+        )
         .expect("lowers");
         // mm, SS(quantize), Extend, L2Norm
         assert_eq!(p.ops.len(), 4);
@@ -1386,7 +1650,7 @@ mod tests {
 
     #[test]
     fn l2norm_on_input_extends_directly() {
-        let p = lower(&graph(vec![LayerSpec::L2Norm { m: 8, n: 8 }])).expect("lowers");
+        let p = lower(&graph(vec![LayerSpec::L2Norm { m: 8, n: 8 }]), &cfg()).expect("lowers");
         // Extend(input -> C), L2Norm(in place)
         assert_eq!(p.ops.len(), 2);
         assert_eq!(vec_kind(&p, 0), VecKind::Extend);
@@ -1398,10 +1662,10 @@ mod tests {
 
     #[test]
     fn softmax_after_matmul_no_pre_scale() {
-        let p = lower(&graph(vec![
-            int8_mm(8, 8, 8),
-            LayerSpec::Softmax { m: 8, n: 8 },
-        ]))
+        let p = lower(
+            &graph(vec![int8_mm(8, 8, 8), LayerSpec::Softmax { m: 8, n: 8 }]),
+            &cfg(),
+        )
         .expect("lowers");
         // mm, SS(quantize)? — no: Softmax reads the Int32 C row directly,
         // so the layer lowers to mm, Softmax (C->A).
@@ -1421,11 +1685,14 @@ mod tests {
     fn matmul_after_softmax_quantizes_from_c8() {
         // Softmax output (A8) feeding a matmul passes through ensure_a8
         // unchanged (no redundant movement).
-        let p = lower(&graph(vec![
-            int8_mm(8, 8, 8),
-            LayerSpec::Softmax { m: 8, n: 8 },
-            int8_mm(8, 8, 8),
-        ]))
+        let p = lower(
+            &graph(vec![
+                int8_mm(8, 8, 8),
+                LayerSpec::Softmax { m: 8, n: 8 },
+                int8_mm(8, 8, 8),
+            ]),
+            &cfg(),
+        )
         .expect("lowers");
         // mm, SMX, mm
         assert_eq!(p.ops.len(), 3);

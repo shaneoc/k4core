@@ -66,7 +66,7 @@ fn mm(m: u32, n: u32, k: u32) -> LayerSpec {
 }
 
 fn program_of(layers: Vec<LayerSpec>) -> (Program, TensorPlan) {
-    let p = lower(&graph(layers)).expect("lowers");
+    let p = lower(&graph(layers), &cfg()).expect("lowers");
     let plan = build_plan(&p, &cfg()).expect("plans");
     (p, plan)
 }
@@ -81,7 +81,7 @@ fn run_model_with(
     layers: Vec<LayerSpec>,
     c: HwConfig,
 ) -> Result<(Harness, Program, sdac_compiler::Schedule)> {
-    let p = lower(&graph(layers))?;
+    let p = lower(&graph(layers), &c)?;
     let plan = build_plan(&p, &c)?;
     let sched = schedule(&p, &plan, &c)?;
     let ext_len = ((plan.total_bytes as usize) + 63) & !63;
@@ -397,7 +397,7 @@ fn e2e_deep_k_264_two_layer_bit_exact() -> Result<()> {
 /// the matmul is still bit-exact (doc §9.3).
 #[test]
 fn e2e_defect_injection_harvest_still_exact() -> Result<()> {
-    let p = lower(&graph(vec![mm(8, 8, 8)]))?;
+    let p = lower(&graph(vec![mm(8, 8, 8)]), &cfg())?;
     let c = cfg();
     let plan = build_plan(&p, &c)?;
     let sched = schedule(&p, &plan, &c)?;
@@ -439,6 +439,33 @@ fn attn(m: u32, d: u32, heads: u32, kv_heads: Option<u32>, rope_dim: Option<u32>
 #[test]
 fn e2e_gqa_attention_bit_exact() -> Result<()> {
     let (h, p, _s) = run_model(vec![attn(8, 8, 4, Some(2), None)])?;
+    let golden = golden_run_seeded(&p, &cfg())?;
+    check_output(&h, &p, &cfg(), &golden)
+}
+
+/// Flash Attention on 8x8 (doc §2.2/§5.1): m = 32 > min(pe_rows, pe_cols)
+/// = 8 and d = 64 > pe_cols, so the tiled online-softmax path runs (the
+/// m×m S/P matrices are never materialized): query tiles of B_r rows, KV
+/// tiles of B_c cols, the pipe's per-row state register file carrying
+/// (m_i, l_i) across the per-row `FlashSoftmax` uops, and `FlashNormalize`
+/// dividing the query tile's O_acc by l_i. d_h = 8 = lanes keeps the O_acc
+/// row within one C-bank row. The full-NPU harness must match the golden
+/// bit for bit.
+#[test]
+fn e2e_flash_attention_bit_exact() -> Result<()> {
+    let (h, p, _s) = run_model(vec![attn(32, 64, 8, None, None)])?;
+    let golden = golden_run_seeded(&p, &cfg())?;
+    check_output(&h, &p, &cfg(), &golden)
+}
+
+/// Flash Attention with GQA (2 KV heads per 8 query heads) and partial
+/// RoPE (rope_dim = 4 of d_h = 8) on 8x8 — the per-group K^T re-pack chain
+/// (RoPE at the KV tile's position base) shared by the group's query heads,
+/// and the flash row state across the tile-major uop stream. Bit-exact vs
+/// the golden.
+#[test]
+fn e2e_flash_attention_gqa_rope_bit_exact() -> Result<()> {
+    let (h, p, _s) = run_model(vec![attn(32, 64, 8, Some(2), Some(4))])?;
     let golden = golden_run_seeded(&p, &cfg())?;
     check_output(&h, &p, &cfg(), &golden)
 }

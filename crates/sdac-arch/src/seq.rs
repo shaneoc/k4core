@@ -222,6 +222,24 @@ pub fn build_seq(ctx: &mut Context, uop_count: u32) -> Result<()> {
     let m_cvta = bank_mask6(&mut b, "mcva", &d_srca)?;
     let m_conv_a = b.mux("m_conv_a", &is_conv, &m_cvta, &z6)?;
     let m_vec = b.or_("m_vec", &m_vec0, &m_conv_a)?;
+    // FlashSoftmax (doc §2.2/§5.1) touches a third bank: the score bank's
+    // OPPOSITE C bank (xb = !src) holds the query tile's O_acc accumulator
+    // and takes the P3 rescale write. The uop occupies xb, so a still-running
+    // writer of xb (e.g. the previous tile's eviction store) blocks the flash
+    // launch — the core's `vec_mask_q` does the reverse direction while the
+    // pipe runs. xb = src XOR 1 (C0 <-> C1); the RESET uop (same kind) claims
+    // it too (conservative — it writes no bank).
+    let is_fsmx = onehot(
+        &mut b,
+        "d_isfsmx",
+        &d_vop,
+        u32::from(sdac_ir::microcode::VecKind::FlashSoftmax as u8),
+    )?;
+    let c1_3 = b.const_("mdc1_3", Word::from_u64(1, 3))?;
+    let d_xb = b.xor("mdxb", &d_src3m, &c1_3)?;
+    let m_xb = bank_mask6(&mut b, "mxb", &d_xb)?;
+    let m_fsmx_xb = b.mux("m_fsmx_xb", &is_fsmx, &m_xb, &z6)?;
+    let m_vec = b.or_("m_vec2", &m_vec, &m_fsmx_xb)?;
     // COMPUTE_TILE dst is a C-bank (4|5): it reads the matching A/W pair
     // and accumulates into the C bank of the same pair.
     let dst4 = onehot(&mut b, "mdst4", &d_dst, 4)?;

@@ -527,7 +527,7 @@ fn gguf_orientation_mismatch_is_rejected() {
 #[test]
 fn seeded_image_matches_run_seeded() {
     let graph = synth_gguf().extract_model_graph(8).expect("graph");
-    let program = sdac_compiler::lower(&graph).expect("lowers");
+    let program = sdac_compiler::lower(&graph, &cfg()).expect("lowers");
     let plan = build_plan(&program, &cfg()).expect("plans");
     let mut ext = vec![0u8; sdac_compiler::ext_len(&plan)];
     fill_ext(&mut ext, &program, &plan).expect("fills");

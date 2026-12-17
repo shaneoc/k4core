@@ -179,7 +179,7 @@ fn bench_case(case: &Case, args: &Args) -> Result<()> {
     case.cfg.validate().context("bench config invalid")?;
     let file = ModelFile::from_toml(case.model_toml).context("parsing bench model")?;
     let graph = file.get(None)?.clone();
-    let program = Compiler::lower(&graph).context("lowering the bench model")?;
+    let program = Compiler::lower(&graph, &case.cfg).context("lowering the bench model")?;
     let (plan, sched) = Compiler::schedule(&program, &case.cfg).context("scheduling")?;
     let ext_len = (plan.total_bytes as usize).next_multiple_of(4).max(4);
     let uops = sched.uops.len() as u32;

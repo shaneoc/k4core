@@ -336,6 +336,43 @@ pub fn vec_fit(kind: VecKind, m: u32, n: u32, cfg: &HwConfig) -> Result<()> {
         // C read (Int8) -> C write (Int8), in place; the scale factor rides
         // the uop's `scale_u` slot. Same bank geometry as Silu.
         VecKind::Scale => strip(false)?,
+        // Flash Attention ops (doc §4.3/§5.2): the region is a query tile
+        // and the scheduler expands it into per-row uops (one query row per
+        // uop, the row state (m_i, l_i) held in the pipe registers across
+        // them, cleared by the VEC_FLAG_RESET uop). The score/O_acc rows are
+        // C-bank reads (n <= pe_cols), the P8/o8 rows are A-bank writes
+        // (n <= pe_rows), and v1 keeps every row single-chunk (n <= lanes):
+        // the row-state scalars and the opposite-bank O_acc latch are
+        // per-row, so a multi-chunk row would need the v_mio/alpha chunk
+        // plumbing that the single-chunk gate keeps out of the pipe. (Every
+        // DSE config sets lanes = pe_cols, so the gate costs nothing in
+        // practice.)
+        VecKind::FlashSoftmax | VecKind::FlashNormalize => {
+            let w = cfg.pe_cols.min(cfg.pe_rows).min(cfg.vector_lanes);
+            if n > w {
+                bail!(
+                    "vector op {:?}: region width n={n} exceeds the single-chunk \
+                     row width min(pe_cols, pe_rows, lanes)={w} — a flash row \
+                     must fit one chunk (the row state and the opposite-bank \
+                     O_acc latch are per-row)",
+                    kind
+                );
+            }
+            if m > c_depth {
+                bail!(
+                    "vector op {:?}: region rows m={m} exceed the C slice depth \
+                     {c_depth} — the score/O_acc tile rows are C-bank rows",
+                    kind
+                );
+            }
+            if m > a_depth {
+                bail!(
+                    "vector op {:?}: region rows m={m} exceed the A slice depth \
+                     {a_depth} — the P8/o8 tile rows are A-bank rows",
+                    kind
+                );
+            }
+        }
         // C read (x, `src` bank) + C write (y, `dst` bank) over the m axis,
         // depthwise K taps (K = the uop `shift`, 1..=4 — validated by the
         // scheduler/verify, not the fit): the `K x n` weight rows preload
@@ -370,6 +407,38 @@ pub fn vec_fit(kind: VecKind, m: u32, n: u32, cfg: &HwConfig) -> Result<()> {
     Ok(())
 }
 
+/// Whether `m` rides the single-block fast path: the full m×m S/P regions
+/// fit the banks, so no flash tiling is needed (and the lowering emits the
+/// bit-identical single-block schedule).
+pub fn attention_fast_path(m: u32, cfg: &HwConfig) -> bool {
+    m <= cfg.pe_rows.min(cfg.pe_cols)
+}
+
+/// The Flash Attention tile geometry for `m` query rows (doc §5.1): the
+/// query tile `B_r` (rows per query block) and the KV tile `B_c` (columns
+/// per KV block). Both are clamped to every bank bound the tiles touch, so
+/// a nonzero pair is always schedulable:
+/// - `B_r = min(m, pe_rows, a_depth, c_depth)` — the S_ij/P8 tiles, the
+///   per-tile q8/o8 A-stores and the bank-resident O_acc all carry B_r rows;
+/// - `B_c = min(m, pe_cols, pe_rows, lanes, a_depth, c_depth)` — the S_ij
+///   columns, the P8 columns, the V8 rows, the K^T8 columns and the
+///   single-chunk flash uop rows.
+///
+/// The lowering uses the pair only on the flash path (`m > min(pe_rows,
+/// pe_cols)`); the fast path runs the single m×m block (its softmax strip
+/// protocol handles m > lanes on its own).
+pub fn attention_tiles(m: u32, cfg: &HwConfig) -> (u32, u32) {
+    let (a_d, c_d) = (cfg.a_slice_depth(), cfg.c_slice_depth());
+    let b_r = m.min(cfg.pe_rows).min(a_d).min(c_d);
+    let b_c = m
+        .min(cfg.pe_cols)
+        .min(cfg.pe_rows)
+        .min(cfg.vector_lanes)
+        .min(a_d)
+        .min(c_d);
+    (b_r, b_c)
+}
+
 /// Tile fit for `FusedAttention{m, d, heads}` (doc §5.1/§5.2).
 ///
 /// The lowering (doc §5.1) runs the per-head weight-sliced projections
@@ -386,6 +455,15 @@ pub fn vec_fit(kind: VecKind, m: u32, n: u32, cfg: &HwConfig) -> Result<()> {
 /// O32) cannot be m/n-tiled (bank-wide, no CSlot region), and the quantized
 /// q8/k8/v8/o8/p8/ktr8 regions A-store with one A slice per column. `d`
 /// itself is unbounded (the Y matmul n/k-tiles and the final SS strips).
+///
+/// `m` beyond the array geometry rides the Flash Attention tiling (doc
+/// §2.2/§5.1): query tiles `B_r` and KV tiles `B_c` ([`attention_tiles`])
+/// keep the S_ij/P8 tiles, the per-tile q8/o8 A-stores and the bank-resident
+/// O_acc accumulator within the banks, so the m×m S/P matrices are never
+/// materialized and `m` is bounded only by the off-chip regions. The fast
+/// path ([`attention_fast_path`]) keeps the bounds above (the full S/P
+/// regions must fit the banks) and is bit-identical to the pre-flash
+/// schedule.
 pub fn attention_fit(m: u32, d: u32, heads: u32, cfg: &HwConfig) -> Result<()> {
     if d % heads != 0 {
         bail!("FusedAttention: d={d} must be divisible by heads={heads}");
@@ -407,27 +485,6 @@ pub fn attention_fit(m: u32, d: u32, heads: u32, cfg: &HwConfig) -> Result<()> {
         );
     }
     let d_h = d / heads;
-    if m > cfg.pe_rows {
-        bail!(
-            "FusedAttention: m={m} exceeds pe_rows={} — the P8 (m×m) and K^T8 \
-             (d_h×m) regions A-store `m` columns (one A slice per column)",
-            cfg.pe_rows
-        );
-    }
-    if m > cfg.a_slice_depth() || m > cfg.c_slice_depth() {
-        bail!(
-            "FusedAttention: m={m} exceeds an A/C slice depth — the q8/p8/o8 \
-             (m×d_h) A-stores and the S/QKV live C regions (m rows) must fit \
-             one m-tile (there is no C load)",
-        );
-    }
-    if m > cfg.pe_cols {
-        bail!(
-            "FusedAttention: m={m} exceeds pe_cols={} — the S/P regions are \
-             m×m C regions (bank-wide rows)",
-            cfg.pe_cols
-        );
-    }
     if d_h > cfg.pe_cols {
         bail!(
             "FusedAttention: d_h={d_h} exceeds pe_cols={} — the QKV output \
@@ -447,6 +504,60 @@ pub fn attention_fit(m: u32, d: u32, heads: u32, cfg: &HwConfig) -> Result<()> {
             "FusedAttention: d_h={d_h} exceeds an A/C slice depth — the K^T8 \
              region (d_h rows) is A-stored and the transposed ktr read",
         );
+    }
+    if attention_fast_path(m, cfg) {
+        // Single-block fast path: the live C intermediates (Q/K/V32, the
+        // m×m S, O32) and the m-wide A-stores (P8, K^T8) must fit one
+        // m-tile (there is no C load).
+        if m > cfg.a_slice_depth() || m > cfg.c_slice_depth() {
+            bail!(
+                "FusedAttention: m={m} exceeds an A/C slice depth — the q8/p8/o8 \
+                 (m×d_h) A-stores and the S/QKV live C regions (m rows) must fit \
+                 one m-tile (there is no C load)",
+            );
+        }
+    } else {
+        // Flash tiling: only the B_r × B_c tiles and the d_h-wide rows must
+        // fit the banks; m itself is bounded only by the off-chip regions.
+        let (b_r, b_c) = attention_tiles(m, cfg);
+        if b_r == 0 || b_c == 0 {
+            bail!(
+                "FusedAttention: m={m} cannot tile — degenerate bank geometry \
+                 (pe_rows={}, pe_cols={}, lanes={}, a_depth={}, c_depth={})",
+                cfg.pe_rows,
+                cfg.pe_cols,
+                cfg.vector_lanes,
+                cfg.a_slice_depth(),
+                cfg.c_slice_depth()
+            );
+        }
+        if d_h > cfg.vector_lanes {
+            bail!(
+                "FusedAttention: d_h={d_h} exceeds vector_lanes={} — the flash \
+                 O_acc rescale / FlashNormalize rows are single-chunk (one \
+                 lane per head dimension); the fast path (m <= min(pe_rows, \
+                 pe_cols) = {}) keeps the multi-chunk softmax strip protocol",
+                cfg.vector_lanes,
+                cfg.pe_rows.min(cfg.pe_cols)
+            );
+        }
+        if m > cfg.a_slice_depth() {
+            bail!(
+                "FusedAttention: m={m} exceeds the A slice depth {} — the head's \
+                 o8 output (m x d_h) is one full A tenant the per-tile \
+                 FlashNormalize uops write their query rows into",
+                cfg.a_slice_depth()
+            );
+        }
+        if d <= cfg.pe_cols {
+            bail!(
+                "FusedAttention: d={d} <= pe_cols={} with m={m} > min(pe_rows, pe_cols) \
+                 — the flash path's Y (m, d) is bank-only (no CSlot region), so its \
+                 m-tiles cannot be staged; a narrow Y rides the fast path \
+                 (m <= min(pe_rows, pe_cols))",
+                cfg.pe_cols
+            );
+        }
     }
     Ok(())
 }
@@ -590,6 +701,30 @@ mod tests {
         // fit is the C read width + the A row width (n <= pe_rows).
         assert!(vec_fit(VecKind::Conv1D, 8, 8, &c).is_ok());
         assert!(vec_fit(VecKind::Conv1D, 8, 32, &c).is_ok(), "n-strips");
+        // Flash ops: query-tile regions (m rows, the scheduler expands them
+        // into per-row uops), single-chunk row width
+        // min(pe_cols, pe_rows, lanes), tile rows within the slice depths.
+        assert!(vec_fit(VecKind::FlashSoftmax, 8, 8, &c).is_ok());
+        assert!(vec_fit(VecKind::FlashNormalize, 8, 8, &c).is_ok());
+        assert!(
+            vec_fit(VecKind::FlashSoftmax, 512, 8, &c).is_ok(),
+            "m <= c_depth=512"
+        );
+        assert!(
+            vec_fit(VecKind::FlashSoftmax, 513, 8, &c).is_err(),
+            "m=513 > c_depth=512"
+        );
+        assert!(
+            vec_fit(VecKind::FlashSoftmax, 1, 9, &c).is_err(),
+            "n=9 > 8: single-chunk row"
+        );
+        let mut fl = cfg();
+        fl.vector_lanes = 4;
+        assert!(vec_fit(VecKind::FlashSoftmax, 8, 4, &fl).is_ok(), "lanes=4");
+        assert!(
+            vec_fit(VecKind::FlashNormalize, 8, 5, &fl).is_err(),
+            "n=5 > lanes=4"
+        );
 
         // Wider config: the narrow (single-uop) Softmax path needs n to fit
         // both bank widths; beyond that the wide-strip path takes over.
@@ -627,8 +762,37 @@ mod tests {
         );
         // Deep d with d_h=8: d=64 k-tiles the QKV/Y reductions.
         assert!(attention_fit(8, 64, 8, &c).is_ok(), "deep d, d_h=8");
-        // m=16 > pe_rows=8: the P8/K^T8 A-store needs m columns of A slices.
-        assert!(attention_fit(16, 8, 2, &c).is_err(), "m=16 > pe_rows=8");
+        // m=16 > pe_rows=8: the flash tiling takes over (8-row query tiles,
+        // 8-column KV tiles) — the m×m S/P matrices are never materialized.
+        // (d=16 > pe_cols: the flash Y is a CSlot; a narrow Y (d <= pe_cols)
+        // is bank-only and its m-tiles cannot be staged — rejected below.)
+        assert!(attention_fit(16, 16, 2, &c).is_ok(), "m=16 flash-tiles");
+        assert_eq!(attention_tiles(16, &c), (8, 8));
+        assert!(
+            attention_fit(16, 8, 2, &c).is_err(),
+            "flash + narrow Y (d <= pe_cols)"
+        );
+        assert!(attention_fast_path(8, &c) && !attention_fast_path(9, &c));
+        // Deep sequences on the same 8x8 array: m=512 tiles into 64×64
+        // blocks; only the off-chip regions carry m. (The 32KiB/16KiB SRAMs
+        // give a_depth=4096 / c_depth=512, far beyond the 8-row tiles.)
+        assert!(attention_fit(128, 64, 8, &c).is_ok(), "m=128 flash");
+        assert!(attention_fit(256, 512, 64, &c).is_ok(), "m=256 flash");
+        assert!(attention_fit(512, 512, 64, &c).is_ok(), "m=512 flash");
+        assert_eq!(attention_tiles(512, &c), (8, 8));
+        // The flash O_acc rescale / FlashNormalize rows are single-chunk:
+        // d_h > lanes rejects (the fast path keeps the multi-chunk softmax
+        // strip protocol, so m=8 with the same config still fits).
+        let mut fl = cfg();
+        fl.vector_lanes = 4;
+        assert!(
+            attention_fit(16, 32, 4, &fl).is_err(),
+            "d_h=8 > lanes=4 (flash)"
+        );
+        assert!(
+            attention_fit(8, 32, 4, &fl).is_ok(),
+            "fast path ignores lanes"
+        );
         // d_h=16 > pe_cols=8: the QKV output width (bank-wide C rows).
         assert!(attention_fit(8, 16, 1, &c).is_err(), "d_h=16 > pe_cols=8");
         // d_h=16 > pe_rows=8: the q8/k8/v8 A-store widths (heads=2, d=32).
