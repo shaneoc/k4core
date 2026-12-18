@@ -222,7 +222,11 @@ pub fn l2norm_row(x: &[i32]) -> Vec<i32> {
 /// Row-wise softmax, Int32 in / Int8 out, with the documented temperature
 /// parameter `shift` (index = `(max - x) >> shift`).
 ///
-/// `e_i = EXP_LUT[clamp((max - x_i) >> shift, 0, 255)]`
+/// `e_i = EXP_LUT[idx_i]` with `idx_i = ((max - x_i) >> shift)` clamped the
+/// pipe's way: the subtraction wraps (32-bit), the shift is arithmetic, and
+/// the index is `dsh` when `dsh <u 256` else `255` — so a wrapped-negative
+/// distance (the KV-mask `i32::MIN` sentinel against a real row max) lands
+/// on `EXP_LUT[255] ≈ 0`, exactly like the RTL lane.
 /// `se = Σ e_i`, `q = (2^32 + se/2) / se`
 /// `y_i = clamp8(((e_i * q) >> 16 + 64) >> 7)`.
 pub fn softmax_row(x: &[i32], shift: u32) -> Vec<i32> {
@@ -231,8 +235,12 @@ pub fn softmax_row(x: &[i32], shift: u32) -> Vec<i32> {
     let e: Vec<i64> = x
         .iter()
         .map(|&v| {
-            let d = (mx - v) >> s;
-            let idx = d.clamp(0, 255) as usize;
+            // Wrapping like the pipe's 32-bit `sub`: a legal row never has
+            // `x > max`, so this only differs from saturating math on the
+            // KV-mask `i32::MIN` sentinel (which must wrap to a large
+            // negative `dsh` and clamp to index 255, e ≈ 0).
+            let d = (mx.wrapping_sub(v) >> s) as u32;
+            let idx = if d < 256 { d as usize } else { 255 };
             exp_lut()[idx] as i64
         })
         .collect();
@@ -1231,5 +1239,33 @@ mod tests {
         let fast_u = fast_path_ref(&s_uni, &v_uni, m, d_h, 8, o_shift);
         assert_eq!(flash_u, vec![15; m * d_h], "uniform flash o8: {flash_u:?}");
         assert_eq!(fast_u, vec![15; m * d_h], "uniform fast o8: {fast_u:?}");
+    }
+
+    /// The KV-mask sentinel: an `i32::MIN` column (the pipe's forced
+    /// "ignore this entry" value) wraps the `(max - x)` subtraction like the
+    /// RTL's 32-bit `sub`, lands on EXP_LUT[255] = 0, and drops out of the
+    /// row — the other columns are bit-identical to the unmasked row. (The
+    /// pre-fix saturating `clamp(0, 255)` would have sent the wrapped
+    /// negative distance to index 0 — the LARGEST weight — and poisoned the
+    /// row; this test pins the RTL-mirroring behaviour.)
+    #[test]
+    fn softmax_row_kv_mask_sentinel() {
+        let plain = [100i32, 50, 20, 75];
+        let mut masked = plain;
+        masked[2] = i32::MIN;
+        let y_plain = softmax_row(&plain, 4);
+        let y_masked = softmax_row(&masked, 4);
+        // The sentinel column carries exactly 0 weight ...
+        assert_eq!(y_masked[2], 0, "masked column weight");
+        // ... and the surviving columns are the softmax over the row
+        // MINUS the masked column: the mask renormalizes the attention
+        // weight over the populated cache rows (exactly what the decode
+        // bound must do).
+        let without = [100i32, 50, 75];
+        let y_without = softmax_row(&without, 4);
+        assert_eq!(y_masked[0], y_without[0], "column 0");
+        assert_eq!(y_masked[1], y_without[1], "column 1");
+        assert_eq!(y_masked[3], y_without[2], "column 3");
+        assert_ne!(y_plain, y_masked, "the sentinel must bite");
     }
 }

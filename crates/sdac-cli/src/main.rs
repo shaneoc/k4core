@@ -707,7 +707,8 @@ fn cmd_verify(bundle_path: &Path, backend_flag: Option<&str>, cap: u64) -> Resul
 
     // The golden reference: the image-backed golden reads the bundle's
     // staged image (the seeded draws, or the staged GGUF weights).
-    let golden = golden_run(&bundle.program, &bundle.plan, &bundle.ext_image, 0)?;
+    let mut img = bundle.ext_image.clone();
+    let golden = golden_run(&bundle.program, &bundle.plan, &mut img, 0)?;
 
     let t0 = std::time::Instant::now();
     let (got, stats, actual) = run_bundle(&bundle, backend, cap, None)?;

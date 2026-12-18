@@ -35,14 +35,14 @@ use anyhow::{Result, anyhow, bail, ensure};
 use sdac_ir::HwConfig;
 use sdac_ir::Precision;
 use sdac_ir::microcode::{
-    BANK_A0, BANK_A1, BANK_C0, BANK_C1, BANK_W0, BANK_W1, MicroOp, UopKind, VEC_DIV_STEPS,
-    VEC_FLAG_ACCUM, VEC_FLAG_ACCUM_SE, VEC_FLAG_APPLY, VEC_FLAG_COMPUTE, VEC_FLAG_RESET,
-    VEC_ISQ_STEPS, VEC_SMX_DIV_STEPS, VecKind, dma_pack_bits,
+    BANK_A0, BANK_A1, BANK_C0, BANK_C1, BANK_W0, BANK_W1, FLAG_KV_MASK, FLAG_KV_POS, MicroOp,
+    UopKind, VEC_DIV_STEPS, VEC_FLAG_ACCUM, VEC_FLAG_ACCUM_SE, VEC_FLAG_APPLY, VEC_FLAG_COMPUTE,
+    VEC_FLAG_RESET, VEC_ISQ_STEPS, VEC_SMX_DIV_STEPS, VecKind, dma_pack_bits,
 };
 use sdac_ir::tiling::{matmul_tiles, vec_fit};
 
 use crate::plan::{RegionLayout, TensorPlan, packed_col_byte_off};
-use crate::program::{Domain, MatMul, NO_TENSOR, PrimOp, Program, Subroutine, VecOp};
+use crate::program::{CacheWrite, Domain, MatMul, NO_TENSOR, PrimOp, Program, Subroutine, VecOp};
 
 /// One scheduled subroutine segment: the `len` uops at `[start_pc,
 /// start_pc + len)` of the contiguous `Schedule::uops` stream, ending in
@@ -196,8 +196,8 @@ impl Schedule {
                 UopKind::DmaStore => {
                     ensure!(is_a(u.src) || is_c(u.src), "uop {i}: only A/C stores exist");
                     ensure!(
-                        u.flags == 0,
-                        "uop {i}: stores carry no packing mode (flags = {})",
+                        u.flags & !FLAG_KV_POS == 0,
+                        "uop {i}: stores carry only the FLAG_KV_POS flag (flags = {})",
                         u.flags
                     );
                     ensure!(u.m_off >= 1, "uop {i}: zero-row DMA transfer");
@@ -426,15 +426,28 @@ fn check_vec_mode(i: usize, u: &MicroOp) -> Result<()> {
     if u.flags == 0 {
         return Ok(());
     }
-    let valid = matches!(
-        u.flags,
-        VEC_FLAG_RESET | VEC_FLAG_ACCUM | VEC_FLAG_ACCUM_SE | VEC_FLAG_COMPUTE | VEC_FLAG_APPLY
-    );
-    ensure!(valid, "uop {i}: invalid VEC_POST mode flag {:#x}", u.flags);
+    let kind = u.vec_kind()?;
     let is_row_op = matches!(
-        u.vec_kind()?,
+        kind,
         VecKind::RmsNorm | VecKind::L2Norm | VecKind::Softmax | VecKind::FlashSoftmax
     );
+    // FLAG_KV_MASK (bit 5) is the decode KV bound: it ORs with the
+    // row-protocol mode bits (bits 0-4) on Softmax/FlashSoftmax only — the
+    // pipe applies the column mask independently of the mode step. A lone
+    // FLAG_KV_MASK (mode 0: the single-block decode softmax) is valid too.
+    let (mode, kv_mask) = (u.flags & !FLAG_KV_MASK, u.flags & FLAG_KV_MASK != 0);
+    let valid = mode == 0
+        || matches!(
+            mode,
+            VEC_FLAG_RESET | VEC_FLAG_ACCUM | VEC_FLAG_ACCUM_SE | VEC_FLAG_COMPUTE | VEC_FLAG_APPLY
+        );
+    ensure!(valid, "uop {i}: invalid VEC_POST mode flag {:#x}", u.flags);
+    if kv_mask {
+        ensure!(
+            matches!(kind, VecKind::Softmax | VecKind::FlashSoftmax),
+            "uop {i}: FLAG_KV_MASK is only legal on Softmax/FlashSoftmax (got {kind:?})"
+        );
+    }
     ensure!(
         is_row_op,
         "uop {i}: VEC_POST mode {:#x} is only legal on RmsNorm/L2Norm/Softmax/FlashSoftmax",
@@ -617,6 +630,7 @@ pub fn schedule(program: &Program, plan: &TensorPlan, cfg: &HwConfig) -> Result<
                 PrimOp::MatMul(mm) => s.matmul(i, mm)?,
                 PrimOp::Vec(v) => s.vec(i, v)?,
                 PrimOp::Loop { .. } => s.loop_op(i, op)?,
+                PrimOp::CacheWrite(cw) => s.cache_write(i, cw)?,
             }
         }
         s.finalize()?;
@@ -675,6 +689,10 @@ impl<'a> Ctx<'a> {
                     for &s in streams {
                         last_use[s as usize] = i;
                     }
+                }
+                PrimOp::CacheWrite(cw) => {
+                    last_use[cw.src as usize] = i;
+                    last_use[cw.dst as usize] = i;
                 }
             }
         }
@@ -938,6 +956,97 @@ impl<'a> Ctx<'a> {
             .with_row_off_a(row_off as u16),
         );
         self.ext_written[t as usize] = true;
+        Ok(())
+    }
+
+    /// Lower a [`CacheWrite`] (op `i`): a `DmaStore` of `cw.m` rows from
+    /// `src`'s bank tenant into `dst`'s persistent region, flagged
+    /// `FLAG_KV_POS` — at launch the sequencer shifts the store address by
+    /// `pos_offset * stride`, so the rows land at cache row `pos_offset`
+    /// (prefill at 0: rows `[0, m)`; decode step `t`: row `t`). The store
+    /// is width-limited to the cache row width with the region's beat-padded
+    /// row pitch, exactly like [`a_store`].
+    fn cache_write(&mut self, i: usize, cw: &CacheWrite) -> Result<()> {
+        let src_t = self.program.tensor(cw.src)?;
+        let dst_t = self.program.tensor(cw.dst)?;
+        ensure!(
+            src_t.domain == Domain::A8 && dst_t.domain == Domain::A8,
+            "op {i}: CacheWrite operands must be A8 (src `{}`, dst `{}`)",
+            src_t.name,
+            dst_t.name
+        );
+        ensure!(
+            dst_t.persistent,
+            "op {i}: CacheWrite dst `{}` is not a persistent tensor",
+            dst_t.name
+        );
+        ensure!(
+            src_t.rows >= cw.m && cw.m >= 1,
+            "op {i}: CacheWrite row count {} exceeds src `{}`'s {} rows",
+            cw.m,
+            src_t.name,
+            src_t.rows
+        );
+        let dst_region = self.plan.region(cw.dst).ok_or_else(|| {
+            anyhow!(
+                "op {i}: persistent CacheWrite dst `{}` has no off-chip region",
+                dst_t.name
+            )
+        })?;
+        ensure!(
+            matches!(dst_region.layout, RegionLayout::ASlot),
+            "op {i}: CacheWrite dst `{}` region is not an A-store slot",
+            dst_t.name
+        );
+        ensure!(
+            src_t.cols == dst_region.cols,
+            "op {i}: CacheWrite src `{}` ({} cols) != dst `{}` ({} cols)",
+            src_t.name,
+            src_t.cols,
+            dst_t.name,
+            dst_region.cols
+        );
+        ensure!(
+            dst_region.cols <= self.cfg.pe_rows,
+            "op {i}: CacheWrite row width {} exceeds pe_rows={} (one A slice per column)",
+            dst_region.cols,
+            self.cfg.pe_rows
+        );
+        // The source must be bank-resident at the op (its producer — the
+        // K/V quantize — left it there; nothing between them evicts it),
+        // full-region: the store reads the tenant's bank rows directly.
+        let (bank, full, row_off) = self.bank_of_a(cw.src).ok_or_else(|| {
+            anyhow!(
+                "op {i}: CacheWrite src `{}` is not in an A bank",
+                src_t.name
+            )
+        })?;
+        ensure!(
+            full,
+            "op {i}: CacheWrite src `{}` has only a partial region in bank {bank}; \
+             the store would read stale bank rows",
+            src_t.name
+        );
+        ensure!(
+            row_off + cw.m <= self.cfg.a_slice_depth(),
+            "op {i}: CacheWrite src row range [{row_off}, {}) exceeds the A slice depth {}",
+            row_off + cw.m,
+            self.cfg.a_slice_depth()
+        );
+        let mut u = MicroOp::dma_store_shape(
+            bank,
+            dst_region.ext_addr,
+            cw.m as u16,
+            dst_region.cols as u16,
+            dst_region.stride as u16,
+        )
+        .with_row_off_a(row_off as u16);
+        u.flags = sdac_ir::microcode::FLAG_KV_POS;
+        self.uops.push(u);
+        // The dst region is staged now (the cache rows written plus the
+        // zero tail a_load_full reads); mark it written so a later
+        // load-before-read check accepts the region.
+        self.ext_written[cw.dst as usize] = true;
         Ok(())
     }
 
@@ -1666,6 +1775,9 @@ impl<'a> Ctx<'a> {
                     }
                 }
                 PrimOp::Loop { .. } => unreachable!("checked above"),
+                PrimOp::CacheWrite(_) => {
+                    bail!("op {i}.{j}: CacheWrite is a top-level op (not a loop-body op)")
+                }
             }
         }
         // No two body matmuls share a C (the body zero-accumulates every
@@ -1699,6 +1811,9 @@ impl<'a> Ctx<'a> {
                     PrimOp::Vec(v) => {
                         s.insert(v.out);
                     }
+                    PrimOp::CacheWrite(cw) => {
+                        s.insert(cw.dst);
+                    }
                     PrimOp::Loop { .. } => {}
                 }
             }
@@ -1716,6 +1831,7 @@ impl<'a> Ctx<'a> {
                     .filter(|&t| self.program.tensor(t).is_ok_and(|x| x.domain == Domain::A8))
                     .collect(),
                 PrimOp::Loop { .. } => unreachable!("checked above"),
+                PrimOp::CacheWrite(_) => unreachable!("validated above"),
             };
             for &t in &a8_reads {
                 if is_stream(t)
@@ -1768,6 +1884,7 @@ impl<'a> Ctx<'a> {
                 PrimOp::MatMul(mm) => [mm.a, mm.b],
                 PrimOp::Vec(v) => [v.in1, v.in2],
                 PrimOp::Loop { .. } => unreachable!(),
+                PrimOp::CacheWrite(_) => unreachable!("validated above"),
             };
             for &t in operands.iter().filter(|&&t| t != NO_TENSOR) {
                 if is_stream(t) && !reads.contains(&t) {
@@ -1832,6 +1949,7 @@ impl<'a> Ctx<'a> {
                 PrimOp::MatMul(mm) => self.body_matmul(i, j, mm, &mut body_uops)?,
                 PrimOp::Vec(v) => self.body_vec(i, j, v, &mut body_uops, streams)?,
                 PrimOp::Loop { .. } => unreachable!("checked above"),
+                PrimOp::CacheWrite(_) => unreachable!("validated above"),
             }
         }
 
@@ -2224,6 +2342,15 @@ impl<'a> Ctx<'a> {
                 if v.kind == VecKind::ScaleShift && v.n > self.cfg.pe_cols {
                     self.vec_strip_ss(i, v)?;
                 } else if v.kind == VecKind::Softmax && v.n > self.cfg.pe_cols {
+                    ensure!(
+                        !v.kv_mask,
+                        "op {i}: the decode KV mask needs a single-block softmax \
+                         (n = {} > pe_cols = {}): the pipe's column index is uop-local, \
+                         so the mask bound is only exact when the row window starts at \
+                         global column 0",
+                        v.n,
+                        self.cfg.pe_cols
+                    );
                     // Wide staged C -> A8: per-row multi-strip protocol.
                     self.vec_strip_softmax(i, v)?;
                 } else {
@@ -2234,10 +2361,19 @@ impl<'a> Ctx<'a> {
                     // The A dst may co-locate above a live tenant (doc
                     // §5.2): the pipe writes rows [row_off_a, row_off_a+m).
                     let (dst, off) = self.place_a_tenant(v.out, i, true, v.m)?;
-                    self.uops.push(
+                    let mut u =
                         MicroOp::vec_post(dst, src, v.kind, v.shift, v.m as u16, v.n as u16)
-                            .with_row_off_a(off as u16),
-                    );
+                            .with_row_off_a(off as u16);
+                    // The decode KV bound (FLAG_KV_MASK): the pipe forces
+                    // score columns >= pos_offset + m to i32::MIN. Only the
+                    // single-block path carries it (the bound is exact only
+                    // when the uop's column window starts at global column
+                    // 0 — the wide-strip and flash-tile paths bail above /
+                    // are never lowered with the flag set).
+                    if v.kv_mask {
+                        u.flags |= FLAG_KV_MASK;
+                    }
+                    self.uops.push(u);
                 }
             }
             // C read -> C write (in place when out == in1).
@@ -2493,7 +2629,15 @@ impl<'a> Ctx<'a> {
             VecKind::Conv1D => self.vec_conv1d(i, v)?,
             // Flash Attention: the query-tile region expands into
             // per-row uops (one query row per uop; doc §2.2/§5.1).
-            VecKind::FlashSoftmax | VecKind::FlashNormalize => self.vec_flash(i, v)?,
+            VecKind::FlashSoftmax | VecKind::FlashNormalize => {
+                ensure!(
+                    !v.kv_mask,
+                    "op {i}: the decode KV mask is not lowered on the flash path \
+                     (the per-tile column index is tile-local, so the mask bound is \
+                     only exact for a window starting at global column 0)"
+                );
+                self.vec_flash(i, v)?
+            }
         }
         Ok(())
     }
@@ -4105,6 +4249,7 @@ mod tests {
                 in2_bits: 0,
                 out_bits: 16,
                 pos: 0,
+                kv_mask: false,
             })
         };
         let ops = vec![
@@ -4158,6 +4303,7 @@ mod tests {
             in2_bits: 0,
             out_bits: 8,
             pos: 0,
+            kv_mask: false,
         });
         let err = schedule(&program, &plan, &e2e_cfg()).expect_err("must bail");
         assert!(
@@ -4201,6 +4347,7 @@ mod tests {
                 in2_bits: 0,
                 out_bits: 8,
                 pos: 0,
+                kv_mask: false,
             })
         };
         let mm_op = |a: u32, b: u32, c: u32| {
@@ -4238,6 +4385,7 @@ mod tests {
                 in2_bits: 0,
                 out_bits: 8,
                 pos: 0,
+                kv_mask: false,
             }),
         ];
         match conv_k {
@@ -4259,6 +4407,7 @@ mod tests {
                     in2_bits: 8,
                     out_bits: 8,
                     pos: 0,
+                    kv_mask: false,
                 }));
             }
             // In-bank Sub: y8 = x8 - y8 (out == in2).
@@ -4278,6 +4427,7 @@ mod tests {
                     in2_bits: 8,
                     out_bits: 8,
                     pos: 0,
+                    kv_mask: false,
                 }));
             }
         }
@@ -4332,6 +4482,7 @@ mod tests {
             in2_bits: 0,
             out_bits: 8,
             pos: 0,
+            kv_mask: false,
         }));
         let s = schedule(&program, &plan, &e2e_cfg()).expect("schedules");
         s.verify(&e2e_cfg()).expect("legal");
@@ -4533,5 +4684,177 @@ mod tests {
             })
             .expect("the GDN loop");
         assert_eq!(streams.len(), 4, "q8, k8n, v8, o8");
+    }
+    /// A hand-built cached program: mm -> SS quantize -> CacheWrite into a
+    /// persistent 8x8 cache (the op shape `lower_cached` emits).
+    fn cache_write_program() -> Program {
+        use crate::program::{CacheWrite, Tensor};
+        let mut k_cache = Tensor::new(4, "k_cache", 8, 8, 8, Domain::A8);
+        k_cache.persistent = true;
+        let tensors = vec![
+            Tensor::new(0, "x", 8, 8, 8, Domain::A8),
+            Tensor::new(1, "w", 8, 8, 8, Domain::W),
+            Tensor::new(2, "s", 8, 8, 32, Domain::C),
+            Tensor::new(3, "k8", 8, 8, 8, Domain::A8),
+            k_cache,
+        ];
+        let ops = vec![
+            PrimOp::MatMul(MatMul {
+                a: 0,
+                b: 1,
+                c: 2,
+                m: 8,
+                n: 8,
+                k: 8,
+                a_off: 0,
+                b_off: 0,
+                c_off: 0,
+                weight: Precision::Int8,
+            }),
+            PrimOp::Vec(VecOp {
+                kind: VecKind::ScaleShift,
+                in1: 2,
+                in2: NO_TENSOR,
+                out: 3,
+                m: 8,
+                n: 8,
+                off1: 0,
+                off2: 0,
+                off_out: 0,
+                shift: 8,
+                in1_bits: 32,
+                in2_bits: 0,
+                out_bits: 8,
+                pos: 0,
+                kv_mask: false,
+            }),
+            PrimOp::CacheWrite(CacheWrite {
+                src: 3,
+                dst: 4,
+                m: 8,
+            }),
+        ];
+        Program::single("cw", 7, tensors, ops, 0, 3)
+    }
+
+    #[test]
+    fn cache_write_lowers_to_kv_pos_store() {
+        let p = cache_write_program();
+        let plan = build_plan(&p, &e2e_cfg()).expect("plans");
+        let s = schedule(&p, &plan, &e2e_cfg()).expect("schedules");
+        let region = plan.region(4).expect("cache region");
+        let stores: Vec<&MicroOp> = s
+            .uops
+            .iter()
+            .filter(|u| u.kind == UopKind::DmaStore && u.flags == FLAG_KV_POS)
+            .collect();
+        assert_eq!(stores.len(), 1, "exactly one FLAG_KV_POS store");
+        let u = stores[0];
+        assert_eq!(u.ext_addr, region.ext_addr, "stores into the cache region");
+        assert_eq!(u.m_off, 8, "8 rows");
+        assert_eq!(u.n_off, 8, "cache row width");
+        assert_eq!(u.stride, region.stride as u16, "beat-padded row pitch");
+        // The verify table accepts the flagged store.
+        s.verify(&e2e_cfg()).expect("verifies");
+    }
+
+    #[test]
+    fn verify_rejects_non_kv_pos_store_flags() {
+        let (_p, _plan, s) = schedule_model(vec![mm(8, 8, 8)]).expect("schedules");
+        let idx = s
+            .uops
+            .iter()
+            .position(|u| u.kind == UopKind::DmaStore)
+            .expect("a store");
+        let mut bad = s.clone();
+        bad.uops[idx].flags = 2;
+        let err = bad.verify(&e2e_cfg()).expect_err("must bail").to_string();
+        assert!(err.contains("FLAG_KV_POS"), "{err}");
+    }
+
+    /// A hand-built masked-softmax program: mm -> Softmax(kv_mask). The
+    /// single-block softmax uop carries FLAG_KV_MASK; the flag is rejected
+    /// on any other op kind.
+    fn kv_mask_softmax_program() -> Program {
+        use crate::program::Tensor;
+        let tensors = vec![
+            Tensor::new(0, "x", 8, 8, 8, Domain::A8),
+            Tensor::new(1, "w", 8, 8, 8, Domain::W),
+            Tensor::new(2, "s", 8, 8, 32, Domain::C),
+            Tensor::new(3, "p8", 8, 8, 8, Domain::A8),
+        ];
+        let ops = vec![
+            PrimOp::MatMul(MatMul {
+                a: 0,
+                b: 1,
+                c: 2,
+                m: 8,
+                n: 8,
+                k: 8,
+                a_off: 0,
+                b_off: 0,
+                c_off: 0,
+                weight: Precision::Int8,
+            }),
+            PrimOp::Vec(VecOp {
+                kind: VecKind::Softmax,
+                in1: 2,
+                in2: NO_TENSOR,
+                out: 3,
+                m: 8,
+                n: 8,
+                off1: 0,
+                off2: 0,
+                off_out: 0,
+                shift: 8,
+                in1_bits: 32,
+                in2_bits: 0,
+                out_bits: 8,
+                pos: 0,
+                kv_mask: true,
+            }),
+        ];
+        Program::single("smx", 7, tensors, ops, 0, 3)
+    }
+
+    #[test]
+    fn kv_mask_softmax_sets_flag_on_softmax_uop() {
+        let p = kv_mask_softmax_program();
+        let plan = build_plan(&p, &e2e_cfg()).expect("plans");
+        let s = schedule(&p, &plan, &e2e_cfg()).expect("schedules");
+        let smx: Vec<&MicroOp> = s
+            .uops
+            .iter()
+            .filter(|u| {
+                u.kind == UopKind::VecPost && u.vec_kind().is_ok_and(|k| k == VecKind::Softmax)
+            })
+            .collect();
+        assert_eq!(smx.len(), 1, "one softmax uop");
+        assert_eq!(smx[0].flags, FLAG_KV_MASK, "the decode KV mask flag");
+        s.verify(&e2e_cfg()).expect("verifies");
+    }
+
+    #[test]
+    fn verify_rejects_kv_mask_on_other_kinds() {
+        let p = cache_write_program();
+        let plan = build_plan(&p, &e2e_cfg()).expect("plans");
+        let s = schedule(&p, &plan, &e2e_cfg()).expect("schedules");
+        // FLAG_KV_MASK on the ScaleShift uop: rejected.
+        let idx = s
+            .uops
+            .iter()
+            .position(|u| {
+                u.kind == UopKind::VecPost && u.vec_kind().is_ok_and(|k| k == VecKind::ScaleShift)
+            })
+            .expect("an SS uop");
+        let mut bad = s.clone();
+        bad.uops[idx].flags |= FLAG_KV_MASK;
+        let err = bad.verify(&e2e_cfg()).expect_err("must bail").to_string();
+        assert!(err.contains("FLAG_KV_MASK"), "{err}");
+        // An unknown flag bit: rejected.
+        let mut bad2 = s.clone();
+        bad2.uops[idx].flags |= 1 << 6;
+        let err = bad2.verify(&e2e_cfg()).expect_err("must bail").to_string();
+        assert!(err.contains("invalid VEC_POST mode"), "{err}");
     }
 }

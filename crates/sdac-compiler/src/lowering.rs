@@ -394,6 +394,7 @@ pub fn lower(graph: &ModelGraph, cfg: &HwConfig) -> Result<Program> {
                         in2_bits: 8,
                         out_bits: 8,
                         pos: *pos_offset,
+                        kv_mask: false,
                     }));
                 }
                 (a, None)
@@ -436,6 +437,7 @@ pub fn lower(graph: &ModelGraph, cfg: &HwConfig) -> Result<Program> {
                     in2_bits: 8,
                     out_bits: 8,
                     pos: 0,
+                    kv_mask: false,
                 }));
                 (cur_a, None)
             }
@@ -494,6 +496,7 @@ fn vec_op(s: VecOpSpec) -> VecOp {
         in2_bits: 0,
         out_bits: s.out_bits,
         pos: 0,
+        kv_mask: false,
     }
 }
 
@@ -530,6 +533,7 @@ fn rope_op(t: u32, m: u32, d_h: u32, rope_dim: u32, off: u32, pos: u32) -> VecOp
         in2_bits: 8,
         out_bits: 8,
         pos,
+        kv_mask: false,
     }
 }
 
@@ -1078,6 +1082,7 @@ fn lower_attention(
                         in2_bits: 32,
                         out_bits: 8,
                         pos: 0,
+                        kv_mask: false,
                     }));
                     // O_acc += P8_tile·V8_tile  (br, d_h, k=bc; B is the
                     // A->W re-pack of the group's KV-tile V8): the C bank
@@ -1113,6 +1118,7 @@ fn lower_attention(
                     in2_bits: 0,
                     out_bits: 8,
                     pos: r_base,
+                    kv_mask: false,
                 }));
             }
             o8_by_head.push(o8);
@@ -1338,6 +1344,7 @@ fn lower_gdn(
                 in2_bits: 8,
                 out_bits: 8,
                 pos: 0,
+                kv_mask: false,
             }), // p8 ← v − p = −e, in place
             bmm(p8, k8n, corr32, d_h, 1), // e′·k̂ᵀ (rank 1)
             PrimOp::Vec(scale_shift_op(
@@ -1362,6 +1369,7 @@ fn lower_gdn(
                 in2_bits: 8,
                 out_bits: 8,
                 pos: 0,
+                kv_mask: false,
             }), // S ← S − e·k̂ᵀ (the delta update), in place
             PrimOp::Vec(vec_op(VecOpSpec {
                 kind: VecKind::Extend,

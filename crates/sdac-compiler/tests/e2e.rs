@@ -731,6 +731,7 @@ fn stream_base() -> (Vec<Tensor>, Vec<PrimOp>) {
         in2_bits: 0,
         out_bits: 8,
         pos: 0,
+        kv_mask: false,
     });
     let extend = PrimOp::Vec(VecOp {
         kind: VecKind::Extend,
@@ -747,6 +748,7 @@ fn stream_base() -> (Vec<Tensor>, Vec<PrimOp>) {
         in2_bits: 0,
         out_bits: 8,
         pos: 0,
+        kv_mask: false,
     });
     (
         vec![
@@ -890,6 +892,7 @@ fn e2e_sub_bit_exact() -> Result<()> {
         in2_bits: 0,
         out_bits: 8,
         pos: 0,
+        kv_mask: false,
     }));
     ops.push(PrimOp::Vec(VecOp {
         kind: VecKind::Sub,
@@ -906,6 +909,7 @@ fn e2e_sub_bit_exact() -> Result<()> {
         in2_bits: 8,
         out_bits: 8,
         pos: 0,
+        kv_mask: false,
     }));
     let p = Program::single("e2e-sub", 7, tensors, ops, 0, 7);
     let (h, _s) = run_program(&p, &cfg())?;
@@ -934,6 +938,7 @@ fn e2e_scale_bit_exact() -> Result<()> {
         in2_bits: 0,
         out_bits: 8,
         pos: 0,
+        kv_mask: false,
     }));
     let p = Program::single("e2e-scale", 7, tensors, ops, 0, 4);
     let (h, s) = run_program(&p, &cfg())?;
@@ -991,6 +996,7 @@ fn e2e_conv1d_bit_exact() -> Result<()> {
         in2_bits: 8,
         out_bits: 8,
         pos: 0,
+        kv_mask: false,
     }));
     let p = Program::single("e2e-conv1d", 7, tensors, ops, 0, 6);
     let (h, _s) = run_program(&p, &cfg())?;
@@ -1028,6 +1034,7 @@ fn e2e_conv1d_k1_inplace_bit_exact() -> Result<()> {
         in2_bits: 8,
         out_bits: 8,
         pos: 0,
+        kv_mask: false,
     }));
     let p = Program::single("e2e-conv1d-k1", 7, tensors, ops, 0, 4);
     let (h, s) = run_program(&p, &cfg())?;

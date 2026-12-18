@@ -266,7 +266,8 @@ fn gguf_weights_stage_bit_exact() {
 
     // The image-backed golden runs on the staged image (the harness
     // bit-exactness is the CLI e2e's job; here the image simply executes).
-    let out = golden_run(&bundle.program, &bundle.plan, &bundle.ext_image, 0).expect("golden");
+    let mut img = bundle.ext_image.clone();
+    let out = golden_run(&bundle.program, &bundle.plan, &mut img, 0).expect("golden");
     let out_t = bundle
         .program
         .tensor(bundle.program.output())
@@ -531,7 +532,7 @@ fn seeded_image_matches_run_seeded() {
     let plan = build_plan(&program, &cfg()).expect("plans");
     let mut ext = vec![0u8; sdac_compiler::ext_len(&plan)];
     fill_ext(&mut ext, &program, &plan).expect("fills");
-    let via_image = golden_run(&program, &plan, &ext, 0).expect("image golden");
+    let via_image = golden_run(&program, &plan, &mut ext, 0).expect("image golden");
     let seeded = golden_run_seeded(&program, &cfg()).expect("seeded golden");
     assert_eq!(via_image, seeded);
 }

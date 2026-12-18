@@ -129,6 +129,14 @@ pub struct VecOp {
     /// reuses it as the query tile's row base (doc §5.1): the scheduler
     /// writes the tile's rows to the head's o8 tenant at `row_off + pos`.
     pub pos: u32,
+    /// The decode KV-cache bound (`Softmax`/`FlashSoftmax` only): the uop
+    /// carries `FLAG_KV_MASK`, so the pipe forces score column
+    /// `j >= pos_offset + m` to `i32::MIN` before the max/sum/exp steps —
+    /// the unpopulated tail of a fixed-width decode KV cache drops out of
+    /// the softmax (doc §2.2). Only the cached decode subroutine sets it
+    /// (the uop's column window starts at global column 0, so the
+    /// uop-local bound is exact); prefill and standalone Softmax never do.
+    pub kv_mask: bool,
 }
 
 /// A loop: run `body` `count` times, with the `streams` tensors addressed
@@ -166,6 +174,9 @@ pub enum PrimOp {
         /// but the scheduler supports a single loop level, doc §5.2).
         body: Vec<PrimOp>,
     },
+    /// A persistent KV-cache / state write (see [`CacheWrite`]). Top-level
+    /// only (never a loop-body op).
+    CacheWrite(CacheWrite),
 }
 
 /// One named subroutine: a flat op list with its own input/output tensor
@@ -182,6 +193,26 @@ pub struct Subroutine {
     pub ops: Vec<PrimOp>,
     pub input: u32,
     pub output: u32,
+}
+
+/// A KV-cache write: store `m` rows of `src` into the persistent `dst`
+/// region at row base = the runtime `pos_offset` (doc §5.1). The scheduler
+/// lowers it to a `DmaStore` into `dst`'s region with `FLAG_KV_POS`, so the
+/// sequencer shifts the store's off-chip address by `pos_offset * stride`:
+/// prefill runs at `pos_offset = 0` (rows `[0, m)`), decode step `t` writes
+/// row `t`. The golden merges `src`'s rows into `dst`'s view at row
+/// `pos_offset` (dst view = the produced value, else a persistent ext read,
+/// else zeros) and writes every produced persistent tensor back to its
+/// region at the end of the run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheWrite {
+    /// The source tensor (A8, `>= m` rows, `cols` = the cache row width).
+    pub src: u32,
+    /// The persistent destination tensor (A8, `max_seq × cols`, the KV
+    /// cache / state region).
+    pub dst: u32,
+    /// The rows written (prefill: `prefill_len`; decode: 1).
+    pub m: u32,
 }
 
 /// A lowered model: the tensor list and the named subroutines. `seed` is the

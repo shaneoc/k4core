@@ -48,8 +48,16 @@ type FlashState = std::collections::HashMap<u32, Vec<(i32, i64)>>;
 /// (what the hardware `ext` holds at start); see [`run_seeded`] for the
 /// seeded-image path. `pos_offset` is the runtime sequence index of the
 /// first new token (0 for a single-pass run; a cached decode step `k`
-/// drives `k`): it feeds RoPE's absolute angle (doc §5.1).
-pub fn run(program: &Program, plan: &TensorPlan, ext: &[u8], pos_offset: u32) -> Result<Vec<i32>> {
+/// drives `k`): it feeds RoPE's absolute angle, the KV-mask bound, and the
+/// cache row base (doc §5.1). The run writes every produced persistent
+/// (KV/state) tensor back to its region, so the cached flow carries the
+/// cache across subroutine runs in the same `ext` image.
+pub fn run(
+    program: &Program,
+    plan: &TensorPlan,
+    ext: &mut [u8],
+    pos_offset: u32,
+) -> Result<Vec<i32>> {
     let mut data = run_all(program, plan, ext, pos_offset)?;
     take_output(program, program.main().output, &mut data)
 }
@@ -58,11 +66,12 @@ pub fn run(program: &Program, plan: &TensorPlan, ext: &[u8], pos_offset: u32) ->
 /// return its output tensor's values. The cached flow runs `prefill`
 /// (pos_offset 0) once, then `decode` once per step at the step's
 /// `pos_offset` — against the same `ext` image, whose persistent KV/state
-/// regions carry the cache across steps.
+/// regions carry the cache across steps (the run writes the produced
+/// persistent tensors back to their regions).
 pub fn run_sub(
     program: &Program,
     plan: &TensorPlan,
-    ext: &[u8],
+    ext: &mut [u8],
     sub_idx: usize,
     pos_offset: u32,
 ) -> Result<Vec<i32>> {
@@ -87,7 +96,7 @@ pub fn run_sub(
 pub fn run_all(
     program: &Program,
     plan: &TensorPlan,
-    ext: &[u8],
+    ext: &mut [u8],
     pos_offset: u32,
 ) -> Result<Vec<Option<Vec<i32>>>> {
     run_all_sub(program, plan, ext, 0, pos_offset)
@@ -97,7 +106,7 @@ pub fn run_all(
 pub fn run_all_sub(
     program: &Program,
     plan: &TensorPlan,
-    ext: &[u8],
+    ext: &mut [u8],
     sub_idx: usize,
     pos_offset: u32,
 ) -> Result<Vec<Option<Vec<i32>>>> {
@@ -281,6 +290,105 @@ pub fn run_all_sub(
                     }
                 }
             }
+            PrimOp::CacheWrite(cw) => {
+                // The golden mirror of the scheduler's FLAG_KV_POS DmaStore:
+                // merge `cw.m` rows of `src` into `dst`'s view at row
+                // `pos_offset` (the dst view is the produced value, else a
+                // persistent ext read — the cache contents a previous step
+                // stored — else zeros), doc §5.1.
+                let src_t = program.tensor(cw.src)?;
+                let dst_t = program.tensor(cw.dst)?;
+                ensure!(
+                    src_t.domain == Domain::A8 && dst_t.domain == Domain::A8,
+                    "op {i}: CacheWrite operands must be A8 (src `{}`, dst `{}`)",
+                    src_t.name,
+                    dst_t.name
+                );
+                ensure!(
+                    dst_t.persistent,
+                    "op {i}: CacheWrite dst `{}` is not a persistent tensor",
+                    dst_t.name
+                );
+                ensure!(
+                    src_t.rows >= cw.m && cw.m >= 1,
+                    "op {i}: CacheWrite row count {} exceeds src `{}`'s {} rows",
+                    cw.m,
+                    src_t.name,
+                    src_t.rows
+                );
+                ensure!(
+                    src_t.cols == dst_t.cols,
+                    "op {i}: CacheWrite src `{}` ({} cols) != dst `{}` ({} cols)",
+                    src_t.name,
+                    src_t.cols,
+                    dst_t.name,
+                    dst_t.cols
+                );
+                ensure!(
+                    pos_offset + cw.m <= dst_t.rows,
+                    "op {i}: CacheWrite rows [{} + {}) exceed dst `{}`'s {} rows",
+                    pos_offset,
+                    cw.m,
+                    dst_t.name,
+                    dst_t.rows
+                );
+                let src = data[cw.src as usize]
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("op {i}: CacheWrite src not produced"))?
+                    .clone();
+                let mut dst_data: Vec<i32> = match data[cw.dst as usize].take() {
+                    Some(d) => d,
+                    None if dst_t.persistent => persistent_from_ext(program, plan, ext, cw.dst)?,
+                    None => vec![0i32; (dst_t.rows * dst_t.cols) as usize],
+                };
+                let cols = src_t.cols as usize;
+                for r in 0..cw.m {
+                    for c in 0..cols {
+                        dst_data[(pos_offset + r) as usize * cols + c] = src[r as usize * cols + c];
+                    }
+                }
+                data[cw.dst as usize] = Some(dst_data);
+            }
+        }
+    }
+
+    // Write every produced persistent (KV/state) tensor back to its region:
+    // the cached flow carries the cache across subroutine runs in the same
+    // `ext` image (prefill -> decode steps). The write is guarded to the
+    // plan's persistent front block — a persistent tensor outside it is a
+    // plan/lowering bug, not a silent overwrite of scratch.
+    for t in &program.tensors {
+        if !t.persistent {
+            continue;
+        }
+        let Some(vals) = data[t.id as usize].as_ref() else {
+            continue;
+        };
+        let region = plan.region(t.id).ok_or_else(|| {
+            anyhow::anyhow!("persistent tensor `{}` has no off-chip region", t.name)
+        })?;
+        ensure!(
+            region.ext_addr >= plan.state_block_base
+                && region.ext_addr + region.size() <= plan.state_block_end,
+            "persistent tensor `{}` region [{}, {}) is outside the state block [{}, {})",
+            t.name,
+            region.ext_addr,
+            region.ext_addr + region.size(),
+            plan.state_block_base,
+            plan.state_block_end
+        );
+        for r in 0..t.rows {
+            for c in 0..t.cols {
+                let off =
+                    region.ext_addr as usize + r as usize * region.stride as usize + c as usize;
+                let Some(byte) = ext.get_mut(off) else {
+                    bail!(
+                        "persistent region byte {off} past the {}-byte image",
+                        ext.len()
+                    );
+                };
+                *byte = vals[r as usize * t.cols as usize + c as usize] as i8 as u8;
+            }
         }
     }
 
@@ -301,7 +409,7 @@ pub fn run_all_seeded(program: &Program, cfg: &HwConfig) -> Result<Vec<Option<Ve
     let plan = crate::plan::build_plan(program, cfg)?;
     let mut ext = vec![0u8; crate::bundle::ext_len(&plan)];
     fill_ext(&mut ext, program, &plan)?;
-    run_all(program, &plan, &ext, 0)
+    run_all(program, &plan, &mut ext, 0)
 }
 
 /// Take a subroutine's output tensor values out of a finished `run_all_sub`
@@ -510,9 +618,24 @@ fn vec_compute(
                     }
                 }
                 VecKind::Softmax => {
-                    let row: Vec<i32> = (0..v.n)
+                    let mut row: Vec<i32> = (0..v.n)
                         .map(|j| in1[r as usize * v.n as usize + j as usize])
                         .collect();
+                    // The decode KV bound (FLAG_KV_MASK): a column
+                    // `j >= pos_offset + m` is an unpopulated KV-cache row —
+                    // force it to i32::MIN (the pipe's ignore sentinel), so
+                    // it drops out of the max/sum/exp steps and the unpopulated
+                    // tail of the fixed-width cache gets ~0 attention weight
+                    // (doc §2.2). `m` is the op's compiled query-row count,
+                    // matching the uop's `vec_m`.
+                    if v.kv_mask {
+                        let bound = pos_offset.wrapping_add(v.m);
+                        for j in 0..v.n {
+                            if j >= bound {
+                                row[j as usize] = i32::MIN;
+                            }
+                        }
+                    }
                     let y = fp::softmax_row(&row, u32::from(v.shift));
                     for j in 0..v.n {
                         o[r as usize * v.n as usize + j as usize] = y[j as usize];
@@ -707,11 +830,16 @@ fn vec_compute(
 
 /// The flat (m, n)-re-shaped values of one loop-body operand at iteration
 /// `t` (doc §5.1): a stream tensor's row-`t` slice, the whole tensor for a
-/// non-stream operand, or zero when the tensor was never produced (the
-/// scheduler's one-time zero A-load of the loop state, doc §5.2).
+/// non-stream operand, a persistent (KV/state) tensor's staged region when
+/// the run has not produced it (the cached GDN's persisted state — the
+/// contents a previous step stored), or zero when the tensor was never
+/// produced (the scheduler's one-time zero A-load of the loop state,
+/// doc §5.2).
 #[allow(clippy::too_many_arguments)] // one parameter per body-operand field
 fn body_view(
     program: &Program,
+    plan: &TensorPlan,
+    ext: &[u8],
     data: &[Option<Vec<i32>>],
     streams: &[u32],
     t: u32,
@@ -737,12 +865,18 @@ fn body_view(
         let base = t as usize * region.cols as usize;
         Ok(d[base..base + (m * n) as usize].to_vec())
     } else {
-        // An unproduced body read is zero (the zero-initialized loop state:
-        // the scheduler A-loads the tensor's zero region once, and the
-        // off-chip fill leaves A/CSlot regions zero).
-        Ok(data[tensor as usize]
-            .clone()
-            .unwrap_or_else(|| vec![0i32; (m * n) as usize]))
+        // An unproduced body read: a persistent (cached GDN state) tensor
+        // reads its staged region — the persisted state a previous step
+        // wrote back; anything else is zero (the zero-initialized loop
+        // state: the scheduler A-loads the tensor's zero region once, and
+        // the off-chip fill leaves A/CSlot regions zero).
+        match data[tensor as usize].clone() {
+            Some(d) => Ok(d),
+            None if program.tensor(tensor)?.persistent => {
+                persistent_from_ext(program, plan, ext, tensor)
+            }
+            None => Ok(vec![0i32; (m * n) as usize]),
+        }
     }
 }
 
@@ -770,13 +904,17 @@ fn run_body_op(
                 !streams.iter().any(|&s| s == mm.c),
                 "loop op {i}.{j}: a body matmul's C output cannot be a stream"
             );
-            let a = body_view(program, data, streams, t, mm.a, mm.m, mm.k, "matmul A")?;
+            let a = body_view(
+                program, plan, ext, data, streams, t, mm.a, mm.m, mm.k, "matmul A",
+            )?;
             let b = if program.tensor(mm.b)?.domain == Domain::W {
                 // The off-chip block (tensor, b_off) — the exact bytes the
                 // DMA W-loads for every consumer.
                 weight_block_from_ext(plan, ext, mm.b, mm.b_off, mm.weight)?
             } else {
-                body_view(program, data, streams, t, mm.b, mm.k, mm.n, "matmul B")?
+                body_view(
+                    program, plan, ext, data, streams, t, mm.b, mm.k, mm.n, "matmul B",
+                )?
             };
             // A body matmul with a non-stream C is fresh every iteration
             // (the Loop arm resets it at the iteration start); a second
@@ -801,9 +939,15 @@ fn run_body_op(
             data[mm.c as usize] = Some(c);
         }
         PrimOp::Vec(v) => {
-            let in1 = body_view(program, data, streams, t, v.in1, v.m, v.n, "vec in1")?;
+            let in1 = body_view(
+                program, plan, ext, data, streams, t, v.in1, v.m, v.n, "vec in1",
+            )?;
             let in2 = (v.in2 != crate::program::NO_TENSOR)
-                .then(|| body_view(program, data, streams, t, v.in2, v.m, v.n, "vec in2"))
+                .then(|| {
+                    body_view(
+                        program, plan, ext, data, streams, t, v.in2, v.m, v.n, "vec in2",
+                    )
+                })
                 .transpose()?;
             let o = vec_compute(
                 program,
@@ -832,6 +976,9 @@ fn run_body_op(
         }
         PrimOp::Loop { .. } => {
             bail!("loop op {i}.{j}: nested loops are not executable here")
+        }
+        PrimOp::CacheWrite(_) => {
+            bail!("loop op {i}.{j}: CacheWrite is a top-level op (not a loop-body op)")
         }
     }
     Ok(())
@@ -867,29 +1014,51 @@ pub fn input_values(program: &Program) -> Result<Vec<i32>> {
     Ok(vals)
 }
 
-/// Stage the off-chip memory for a simulated run: the input region and the
-/// weight regions (per-matmul draws, the same values the golden consumes).
-/// A/CSlot regions are left zero — the hardware stores them before reading.
+/// Stage the off-chip memory for a simulated run: every subroutine's input
+/// region and the weight regions (per-matmul draws, the same values the
+/// golden consumes). A/CSlot regions are left zero — the hardware stores
+/// them before reading.
+///
+/// The seeded draws run off ONE RNG stream in subroutine order (the main
+/// input first, so a single-pass program's staging is exactly what
+/// [`input_values`] returns), de-duplicated by tensor id; weight blocks are
+/// de-duplicated by `(tensor, b_off)` across ALL subroutines — a cached
+/// program's prefill and decode subroutines reference the same weight
+/// tensor ids (the weight-seed invariant), so each block is drawn once, by
+/// its first consumer, and every later consumer reads the same staged
+/// bytes.
 pub fn fill_ext(ext: &mut [u8], program: &Program, plan: &TensorPlan) -> Result<()> {
-    let in_t = program.tensor(program.input())?;
-    let in_region = plan
-        .region(program.input())
-        .ok_or_else(|| anyhow::anyhow!("plan has no input region"))?;
-    let vals = input_values(program)?;
-    let mut idx = 0usize;
-    for r in 0..in_t.rows {
-        for c in 0..in_t.cols {
-            let off =
-                in_region.ext_addr as usize + r as usize * in_region.stride as usize + c as usize;
-            ext[off] = vals[idx] as u8;
-            idx += 1;
+    let mut rng = XorShift64::new(program.seed);
+    let mut staged_inputs: Vec<u32> = Vec::new();
+    for sub in &program.subroutines {
+        if staged_inputs.contains(&sub.input) {
+            continue;
         }
+        let in_t = program.tensor(sub.input)?;
+        let in_region = plan
+            .region(sub.input)
+            .ok_or_else(|| anyhow::anyhow!("plan has no input region"))?;
+        for r in 0..in_t.rows {
+            for c in 0..in_t.cols {
+                let off = in_region.ext_addr as usize
+                    + r as usize * in_region.stride as usize
+                    + c as usize;
+                ext[off] = rng.int8() as u8;
+            }
+        }
+        staged_inputs.push(sub.input);
     }
 
     let mut filled: Vec<(u32, u32)> = Vec::new(); // (tensor, b_off) blocks
-    // Flattened pre-order: matmuls nested in loop bodies stage their W
-    // blocks with their flattened (first-consumer) index.
-    for (i, op) in flatten_ops(program.ops()).iter().enumerate() {
+    // Flattened pre-order across every subroutine: matmuls nested in loop
+    // bodies stage their W blocks with their flattened (first-consumer)
+    // index.
+    let all_ops: Vec<&PrimOp> = program
+        .subroutines
+        .iter()
+        .flat_map(|s| flatten_ops(&s.ops))
+        .collect();
+    for (i, op) in all_ops.iter().enumerate() {
         if let PrimOp::MatMul(mm) = op {
             let b_t = program.tensor(mm.b)?;
             if b_t.domain != Domain::W || filled.contains(&(mm.b, mm.b_off)) {
@@ -919,7 +1088,7 @@ pub fn fill_ext(ext: &mut [u8], program: &Program, plan: &TensorPlan) -> Result<
     // Conv1D weights: a W tensor consumed only by vec ops is staged by
     // its first consumer (the same draw the golden interpreter uses).
     let mut vec_filled: Vec<u32> = Vec::new();
-    for op in flatten_ops(program.ops()).iter() {
+    for op in all_ops.iter() {
         let v = match op {
             PrimOp::Vec(v) if v.kind == VecKind::Conv1D => v,
             _ => continue,
@@ -954,7 +1123,14 @@ pub fn fill_ext(ext: &mut [u8], program: &Program, plan: &TensorPlan) -> Result<
 fn vec_weight_draw(program: &Program, tensor: u32) -> Result<Vec<i32>> {
     let w_t = program.tensor(tensor)?;
     let mut first_vec: Option<usize> = None;
-    for (i, op) in flatten_ops(program.ops()).iter().enumerate() {
+    // The same flattened op index space [`fill_ext`] stages in: every
+    // subroutine's ops, in order.
+    let all_ops: Vec<&PrimOp> = program
+        .subroutines
+        .iter()
+        .flat_map(|s| flatten_ops(&s.ops))
+        .collect();
+    for (i, op) in all_ops.iter().enumerate() {
         match op {
             PrimOp::MatMul(mm) if mm.b == tensor => bail!(
                 "weight tensor {tensor}: consumed by both a matmul (op {i}) \
@@ -1233,6 +1409,7 @@ mod tests {
             in2_bits: 0,
             out_bits: 8,
             pos: 0,
+            kv_mask: false,
         });
         let extend = PrimOp::Vec(VecOp {
             kind: VecKind::Extend,
@@ -1249,6 +1426,7 @@ mod tests {
             in2_bits: 0,
             out_bits: 8,
             pos: 0,
+            kv_mask: false,
         });
         (
             vec![
@@ -1323,6 +1501,7 @@ mod tests {
                 in2_bits: 0,
                 out_bits: 8,
                 pos: 0,
+                kv_mask: false,
             }),
             PrimOp::Vec(VecOp {
                 kind: VecKind::Sub,
@@ -1339,6 +1518,7 @@ mod tests {
                 in2_bits: 8,
                 out_bits: 8,
                 pos: 0,
+                kv_mask: false,
             }),
         ]);
         let p = Program::single("sub", 7, tensors, ops, 0, 7);
@@ -1375,6 +1555,7 @@ mod tests {
                 in2_bits: 0,
                 out_bits: 8,
                 pos: 0,
+                kv_mask: false,
             }));
             let p = Program::single("scale", 7, tensors, ops, 0, 4);
             let got = run_seeded(&p, &cfg()).expect("runs");
@@ -1411,6 +1592,7 @@ mod tests {
                 in2_bits: 8,
                 out_bits: 8,
                 pos: 0,
+                kv_mask: false,
             }));
             let p = Program::single("conv1d", 7, tensors, ops, 0, out);
             let got = run_seeded(&p, &cfg()).expect("runs");
@@ -1583,7 +1765,7 @@ mod tests {
             }
         }
         let w = weight_draw(&p, 0, 2, 2, Precision::Int8);
-        let got = run(&p, &plan, &ext, 0).expect("runs");
+        let got = run(&p, &plan, &mut ext, 0).expect("runs");
         assert_eq!(got, naive_mm(&cache, 2, &w, 2, 2, 2));
     }
 
@@ -1638,7 +1820,7 @@ mod tests {
         }
         let x = input_draws(&p, 2, 2);
         let c1 = naive_mm(&x, 2, &weight_draw(&p, 0, 2, 2, Precision::Int8), 2, 2, 2);
-        let got = run(&p, &plan, &ext, 0).expect("runs");
+        let got = run(&p, &plan, &mut ext, 0).expect("runs");
         let want = naive_mm(&c1, 2, &weight_draw(&p, 1, 2, 2, Precision::Int8), 2, 2, 2);
         assert_eq!(got, want);
     }
@@ -1669,6 +1851,7 @@ mod tests {
                 in2_bits: 0,
                 out_bits: 8,
                 pos,
+                kv_mask: false,
             })];
             Program::single("rope", 7, tensors, ops, 0, 0)
         };
@@ -1678,9 +1861,9 @@ mod tests {
         let plan = crate::plan::build_plan(&p_a, &cfg()).expect("plans");
         let mut ext = vec![0u8; crate::bundle::ext_len(&plan)];
         fill_ext(&mut ext, &p_a, &plan).expect("fills");
-        let got_a = run(&p_a, &plan, &ext, 3).expect("runs (pos=2, po=3)");
-        let got_b = run(&p_b, &plan, &ext, 0).expect("runs (pos=5, po=0)");
-        let got_c = run(&p_c, &plan, &ext, 5).expect("runs (pos=0, po=5)");
+        let got_a = run(&p_a, &plan, &mut ext, 3).expect("runs (pos=2, po=3)");
+        let got_b = run(&p_b, &plan, &mut ext, 0).expect("runs (pos=5, po=0)");
+        let got_c = run(&p_c, &plan, &mut ext, 5).expect("runs (pos=0, po=5)");
         assert_eq!(got_a, got_b);
         assert_eq!(got_a, got_c);
         // And the values are the row-wise rope at position r + 5.
@@ -1691,5 +1874,186 @@ mod tests {
             want.extend(fp::rope_row(&row, r + 5, 4, 4));
         }
         assert_eq!(got_a, want);
+    }
+
+    /// A two-subroutine cached program: sub 0 quantizes K and CacheWrites
+    /// it into the persistent cache; sub 1 matmuls the cache into the
+    /// output. The run writes the produced persistent tensor back to its
+    /// region, and the next subroutine's run reads it from there.
+    #[test]
+    fn cache_write_merge_and_writeback() {
+        use crate::program::{CacheWrite, Subroutine, Tensor};
+        let mut k_cache = Tensor::new(4, "k_cache", 8, 8, 8, Domain::A8);
+        k_cache.persistent = true;
+        let tensors = vec![
+            Tensor::new(0, "x", 8, 8, 8, Domain::A8),
+            Tensor::new(1, "w", 8, 8, 8, Domain::W),
+            Tensor::new(2, "s", 8, 8, 32, Domain::C),
+            Tensor::new(3, "k8", 8, 8, 8, Domain::A8),
+            k_cache,
+            Tensor::new(5, "w2", 8, 8, 8, Domain::W),
+            Tensor::new(6, "y", 8, 8, 32, Domain::C),
+        ];
+        let prefill_ops = vec![
+            PrimOp::MatMul(MatMul {
+                a: 0,
+                b: 1,
+                c: 2,
+                m: 8,
+                n: 8,
+                k: 8,
+                a_off: 0,
+                b_off: 0,
+                c_off: 0,
+                weight: Precision::Int8,
+            }),
+            PrimOp::Vec(VecOp {
+                kind: VecKind::ScaleShift,
+                in1: 2,
+                in2: crate::program::NO_TENSOR,
+                out: 3,
+                m: 8,
+                n: 8,
+                off1: 0,
+                off2: 0,
+                off_out: 0,
+                shift: 8,
+                in1_bits: 32,
+                in2_bits: 0,
+                out_bits: 8,
+                pos: 0,
+                kv_mask: false,
+            }),
+            PrimOp::CacheWrite(CacheWrite {
+                src: 3,
+                dst: 4,
+                m: 8,
+            }),
+        ];
+        let decode_ops = vec![PrimOp::MatMul(MatMul {
+            a: 4,
+            b: 5,
+            c: 6,
+            m: 8,
+            n: 8,
+            k: 8,
+            a_off: 0,
+            b_off: 0,
+            c_off: 0,
+            weight: Precision::Int8,
+        })];
+        let p = Program {
+            model: "cw2".into(),
+            seed: 7,
+            tensors,
+            subroutines: vec![
+                Subroutine {
+                    name: "prefill".into(),
+                    ops: prefill_ops,
+                    input: 0,
+                    output: 3,
+                },
+                Subroutine {
+                    name: "decode".into(),
+                    ops: decode_ops,
+                    input: 0,
+                    output: 6,
+                },
+            ],
+        };
+        let plan = crate::plan::build_plan(&p, &cfg()).expect("plans");
+        let mut ext = vec![0u8; crate::bundle::ext_len(&plan)];
+        fill_ext(&mut ext, &p, &plan).expect("fills");
+
+        // Sub 0: the CacheWrite's dst view starts unproduced (zero region),
+        // merges k8's 8 rows at pos_offset 0, and the write-back lands them
+        // in the cache region.
+        let k8 = run_sub(&p, &plan, &mut ext, 0, 0).expect("prefill runs");
+        let region = plan.region(4).expect("cache region");
+        for r in 0..8u32 {
+            for c in 0..8u32 {
+                let off =
+                    region.ext_addr as usize + r as usize * region.stride as usize + c as usize;
+                assert_eq!(
+                    ext[off],
+                    k8[r as usize * 8 + c as usize] as i8 as u8,
+                    "cache region [{r},{c}]"
+                );
+            }
+        }
+
+        // Sub 1 at pos_offset 3: the matmul reads the persistent cache
+        // (unproduced in this run) from the staged region.
+        let y = run_sub(&p, &plan, &mut ext, 1, 3).expect("decode runs");
+        // The decode matmul is the flattened op 3 (sub 0 has 3 ops).
+        let w2 = weight_draw(&p, 3, 8, 8, Precision::Int8);
+        assert_eq!(y, naive_mm(&k8, 8, &w2, 8, 8, 8));
+    }
+
+    /// The KV mask: a `kv_mask` Softmax forces columns
+    /// `j >= pos_offset + m` to i32::MIN before the row softmax, so the
+    /// unpopulated cache tail drops out (EXP_LUT[255] = 0: its weight is
+    /// exactly 0 and the other columns are untouched).
+    #[test]
+    fn kv_mask_drops_unpopulated_cache_tail() {
+        use crate::program::Tensor;
+        let tensors = vec![
+            Tensor::new(0, "x", 1, 4, 8, Domain::A8),
+            Tensor::new(1, "w", 4, 4, 8, Domain::W),
+            Tensor::new(2, "s", 1, 4, 32, Domain::C),
+            Tensor::new(3, "p8", 1, 4, 8, Domain::A8),
+        ];
+        let ops = vec![
+            PrimOp::MatMul(MatMul {
+                a: 0,
+                b: 1,
+                c: 2,
+                m: 1,
+                n: 4,
+                k: 4,
+                a_off: 0,
+                b_off: 0,
+                c_off: 0,
+                weight: Precision::Int8,
+            }),
+            PrimOp::Vec(VecOp {
+                kind: VecKind::Softmax,
+                in1: 2,
+                in2: crate::program::NO_TENSOR,
+                out: 3,
+                m: 1,
+                n: 4,
+                off1: 0,
+                off2: 0,
+                off_out: 0,
+                shift: 4,
+                in1_bits: 32,
+                in2_bits: 0,
+                out_bits: 8,
+                pos: 0,
+                kv_mask: true,
+            }),
+        ];
+        let p = Program::single("mask", 7, tensors, ops, 0, 3);
+        let plan = crate::plan::build_plan(&p, &cfg()).expect("plans");
+        let mut ext = vec![0u8; crate::bundle::ext_len(&plan)];
+        fill_ext(&mut ext, &p, &plan).expect("fills");
+
+        // pos_offset 1, m 1 -> bound 2: columns 2, 3 are masked.
+        let got = run(&p, &plan, &mut ext, 1).expect("runs");
+        let x = input_values(&p).expect("input draws");
+        let w = weight_draw(&p, 0, 4, 4, Precision::Int8);
+        let s = naive_mm(&x, 4, &w, 1, 4, 4);
+        let mut row = s.clone();
+        row[2] = i32::MIN;
+        row[3] = i32::MIN;
+        let want = fp::softmax_row(&row, 4);
+        assert_eq!(got, want);
+        // The masked columns carry exactly 0 weight ...
+        assert_eq!(got[2], 0);
+        assert_eq!(got[3], 0);
+        // ... and the mask changed the row vs the unmasked softmax.
+        let unmasked = fp::softmax_row(&s, 4);
+        assert_ne!(got, unmasked, "the mask must bite");
     }
 }
