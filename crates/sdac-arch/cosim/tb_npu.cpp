@@ -2,12 +2,13 @@
 //
 // Closed-loop driver: models the off-chip memory (byte-addressable, 1-cycle
 // read latency) and the uop boot ROM exactly like the Rust `Harness`
-// (crates/sdac-arch/src/harness.rs), runs the program to `halt`, and
-// compares the final off-chip state against the golden-staged expectation
-// bit for bit.
+// (crates/sdac-arch/src/harness.rs), runs the boot segment and then the
+// main subroutine (two start entries at `0` / `main_pc`, no reset between,
+// mirroring `Harness::run_single_pass`), and compares the final off-chip
+// state against the golden-staged expectation bit for bit.
 //
 // Files (all in the directory given as argv[1]):
-//   meta.txt       key=value: bus_bytes, ext_len, uop_count, cap
+//   meta.txt       key=value: bus_bytes, ext_len, uop_count, main_pc, cap
 //   uops.bin       uop_count x 24 bytes (6 little-endian u32 words per uop)
 //   ext_init.bin   ext_len bytes (initial off-chip memory)
 //   ext_expect.bin ext_len bytes (expected off-chip memory after halt)
@@ -62,8 +63,9 @@ int main(int argc, char **argv) {
       return 3;
     }
     char line[256];
-    uint64_t k_bus = 0, k_ext = 0, k_uops = 0, k_cap = 0;
-    bool have_bus = false, have_ext = false, have_uops = false, have_cap = false;
+    uint64_t k_bus = 0, k_ext = 0, k_uops = 0, k_cap = 0, k_main = 0;
+    bool have_bus = false, have_ext = false, have_uops = false, have_cap = false,
+         have_main = false;
     while (fgets(line, sizeof line, f)) {
       if (strncmp(line, "bus_bytes=", 10) == 0) {
         k_bus = strtoull(line + 10, nullptr, 10);
@@ -77,10 +79,13 @@ int main(int argc, char **argv) {
       } else if (strncmp(line, "cap=", 4) == 0) {
         k_cap = strtoull(line + 4, nullptr, 10);
         have_cap = true;
+      } else if (strncmp(line, "main_pc=", 8) == 0) {
+        k_main = strtoull(line + 8, nullptr, 10);
+        have_main = true;
       }
     }
     fclose(f);
-    if (!have_bus || !have_ext || !have_uops || !have_cap) {
+    if (!have_bus || !have_ext || !have_uops || !have_cap || !have_main) {
       std::fprintf(stderr, "meta.txt missing keys\n");
       return 3;
     }
@@ -138,65 +143,76 @@ int main(int argc, char **argv) {
       top->uop_load_valid = 0;
     }
 
-    // ---- start pulse (enter subroutine at PC 0, mirroring Harness::start_at(0, 0)) ----
-    top->pos_offset = 0;
-    top->start_pc = 0;
-    top->start = 1;
-    cycle();
-    top->start = 0;
-
-    // ---- run to halt, modeling the off-chip interface ----
+    // ---- run the segments to halt, modeling the off-chip interface ----
+    // The ROM is `[boot, ...subroutines]`: enter boot at PC 0, run to
+    // halt, then enter the main subroutine at `main_pc` (mirroring
+    // Harness::run_single_pass) — no reset between segments. `pos_offset`
+    // is 0 for the single-pass flow.
+    const uint64_t main_pc = k_main;
     uint64_t cycles = 0;
     uint64_t dma_bytes = 0;
     bool pending = false;
     uint32_t pending_addr = 0;
-    bool halted = false;
-    for (uint64_t c = 0; c < cap; c++) {
-      if (pending) {
-        uint64_t w = 0;
-        for (int i = 0; i < 8; i++) {
-          size_t a = (size_t)pending_addr + i;
-          uint8_t byte = a < ext_len ? ext[a] : 0;
-          w |= (uint64_t)byte << (8 * i);
-        }
-        top->dma_rdata = (vluint64_t)w;
-        pending = false;
-      }
+    // 0 = halted, 1 = no halt within cap, 2 = self-test failure.
+    auto start_and_run = [&](uint32_t pc) -> int {
+      top->pos_offset = 0;
+      top->start_pc = pc;
+      top->start = 1;
       cycle();
-      cycles++;
-      if (top->selftest_fail) {
-        std::fprintf(stderr, "COSIM SELFTEST-FAIL at cycle %llu\n",
-                     (unsigned long long)cycles);
-        return 2;
-      }
-      if (top->dma_req_valid) {
-        dma_bytes += 8;
-        uint32_t addr = (uint32_t)top->dma_req_addr;
-        if (top->dma_req_we) {
-          uint64_t data = (uint64_t)top->dma_req_data;
-          uint8_t be = (uint8_t)top->dma_req_be;
-          // Byte enables gate the commit: the store beat is zero-padded
-          // past the row's data bytes (doc 4.7), so only enabled bytes
-          // land off-chip.
+      top->start = 0;
+      for (uint64_t c = 0; c < cap; c++) {
+        if (pending) {
+          uint64_t w = 0;
           for (int i = 0; i < 8; i++) {
-            if (!((be >> i) & 1)) continue;
-            size_t a = (size_t)addr + i;
-            if (a < ext_len) ext[a] = (uint8_t)(data >> (8 * i));
+            size_t a = (size_t)pending_addr + i;
+            uint8_t byte = a < ext_len ? ext[a] : 0;
+            w |= (uint64_t)byte << (8 * i);
           }
-        } else {
-          pending = true;
-          pending_addr = addr;
+          top->dma_rdata = (vluint64_t)w;
+          pending = false;
+        }
+        cycle();
+        cycles++;
+        if (top->selftest_fail) {
+          std::fprintf(stderr, "COSIM SELFTEST-FAIL at cycle %llu\n",
+                       (unsigned long long)cycles);
+          return 2;
+        }
+        if (top->dma_req_valid) {
+          dma_bytes += 8;
+          uint32_t addr = (uint32_t)top->dma_req_addr;
+          if (top->dma_req_we) {
+            uint64_t data = (uint64_t)top->dma_req_data;
+            uint8_t be = (uint8_t)top->dma_req_be;
+            // Byte enables gate the commit: the store beat is zero-padded
+            // past the row's data bytes (doc 4.7), so only enabled bytes
+            // land off-chip.
+            for (int i = 0; i < 8; i++) {
+              if (!((be >> i) & 1)) continue;
+              size_t a = (size_t)addr + i;
+              if (a < ext_len) ext[a] = (uint8_t)(data >> (8 * i));
+            }
+          } else {
+            pending = true;
+            pending_addr = addr;
+          }
+        }
+        if (top->halt) {
+          return 0;
         }
       }
-      if (top->halt) {
-        halted = true;
-        break;
-      }
-    }
-    if (!halted) {
-      std::fprintf(stderr, "COSIM NO-HALT within %llu cycles (last pc=%llu)\n",
-                   (unsigned long long)cap, (unsigned long long)top->uop_pc);
+      std::fprintf(stderr,
+                   "COSIM NO-HALT within %llu cycles entering PC %u "
+                   "(last pc=%llu)\n",
+                   (unsigned long long)cap, pc, (unsigned long long)top->uop_pc);
       return 1;
+    };
+    int st = start_and_run(0);
+    if (st == 0) {
+      st = start_and_run((uint32_t)main_pc);
+    }
+    if (st != 0) {
+      return st;
     }
 
     // Optional compare mask (see the file list above): every byte compares

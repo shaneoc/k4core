@@ -42,7 +42,26 @@ use sdac_ir::microcode::{
 use sdac_ir::tiling::{matmul_tiles, vec_fit};
 
 use crate::plan::{RegionLayout, TensorPlan, packed_col_byte_off};
-use crate::program::{Domain, MatMul, NO_TENSOR, PrimOp, Program, VecOp};
+use crate::program::{Domain, MatMul, NO_TENSOR, PrimOp, Program, Subroutine, VecOp};
+
+/// One scheduled subroutine segment: the `len` uops at `[start_pc,
+/// start_pc + len)` of the contiguous `Schedule::uops` stream, ending in
+/// `HALT`. `subroutines[0]` is always the boot segment (`SELF_TEST +
+/// HARVEST + HALT` at pc 0); the rest are the `Program`'s subroutines in
+/// order (doc §5.1/§5.2). The harness enters each with
+/// `Harness::start_at(start_pc, pos_offset)` — no reset between them.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ScheduledSubroutine {
+    /// `"boot"` for the MBIST segment, else the `Subroutine::name`.
+    pub name: String,
+    /// The uop index the segment starts at (the `start_pc` port value).
+    pub start_pc: u32,
+    /// The segment length in uops (including the trailing `HALT`).
+    pub len: u32,
+    /// The estimated cycles of this segment alone ([`est_cycles`] over the
+    /// segment's uop range).
+    pub est_cycles: u64,
+}
 
 /// A scheduled program: the uop list + a model-estimate cycle count.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,26 +71,68 @@ pub struct Schedule {
     /// sequencer plus the unit's busy cycles (doc §5.2, a model estimate
     /// — the harness measures the exact count).
     pub est_cycles: u64,
+    /// The subroutine table: `[boot, ...program subroutines]`, contiguous
+    /// and gapless over `uops` (verified by [`Schedule::verify`]).
+    pub subroutines: Vec<ScheduledSubroutine>,
 }
 
 impl Schedule {
     /// Re-encode every uop and check the word round-trip, the field
-    /// ranges, the per-kind bank validity, and the SELF_TEST/HARVEST
-    /// prefix + HALT suffix.
+    /// ranges, the per-kind bank validity, and the subroutine table:
+    /// contiguous, non-overlapping, gapless coverage of the uop stream,
+    /// boot (`SELF_TEST + HARVEST + HALT`) first, every segment HALT-
+    /// terminated.
     pub fn verify(&self, cfg: &HwConfig) -> Result<()> {
         let uops = &self.uops;
         ensure!(!uops.is_empty(), "empty schedule");
         ensure!(
-            matches!(uops[0].kind, UopKind::SelfTest),
-            "schedule must start with SELF_TEST"
+            !self.subroutines.is_empty(),
+            "schedule has no subroutine table"
+        );
+        let boot = &self.subroutines[0];
+        ensure!(
+            boot.name == "boot" && boot.start_pc == 0 && boot.len == 3,
+            "subroutine 0 must be the boot segment (boot@0 len 3), got `{}` @{} len {}",
+            boot.name,
+            boot.start_pc,
+            boot.len
         );
         ensure!(
-            uops.len() > 1 && matches!(uops[1].kind, UopKind::Harvest),
-            "schedule must run HARVEST after SELF_TEST"
+            matches!(uops[0].kind, UopKind::SelfTest)
+                && matches!(uops[1].kind, UopKind::Harvest)
+                && matches!(uops[2].kind, UopKind::Halt),
+            "the boot segment must be SELF_TEST, HARVEST, HALT"
         );
+        // The table covers the whole uop stream: contiguous, non-
+        // overlapping, gapless, every segment ends in HALT.
+        let mut next = 0u32;
+        for (i, sub) in self.subroutines.iter().enumerate() {
+            ensure!(
+                sub.start_pc == next,
+                "subroutine {i} (`{}`) starts at {pc} but the previous segment ends at {next}",
+                sub.name,
+                pc = sub.start_pc
+            );
+            ensure!(sub.len >= 1, "subroutine {i} (`{}`) is empty", sub.name);
+            let end = sub.start_pc.checked_add(sub.len).ok_or_else(|| {
+                anyhow::anyhow!("subroutine {i} (`{}`) overflows the pc space", sub.name)
+            })?;
+            ensure!(
+                (end as usize) <= uops.len(),
+                "subroutine {i} (`{}`) runs past the end of the uop stream",
+                sub.name
+            );
+            ensure!(
+                matches!(uops[(end - 1) as usize].kind, UopKind::Halt),
+                "subroutine {i} (`{}`) does not end with HALT",
+                sub.name
+            );
+            next = end;
+        }
         ensure!(
-            matches!(uops[uops.len() - 1].kind, UopKind::Halt),
-            "schedule must end with HALT"
+            (next as usize) == uops.len(),
+            "the subroutine table stops at {next}, but the uop stream has {} uops",
+            uops.len()
         );
         for (i, u) in uops.iter().enumerate() {
             let back = MicroOp::from_words(u.to_words())?;
@@ -486,6 +547,8 @@ impl Body {
 
 struct Ctx<'a> {
     program: &'a Program,
+    /// The subroutine this context schedules (its ops, input, output).
+    sub: &'a Subroutine,
     plan: &'a TensorPlan,
     cfg: &'a HwConfig,
     uops: Vec<MicroOp>,
@@ -512,39 +575,89 @@ struct Ctx<'a> {
 }
 
 /// Schedule a program on a concrete configuration (doc §5.2).
+///
+/// The uop stream is `[boot, ...each subroutine]`: boot is the MBIST
+/// self-test + harvest (HALT-terminated at pc 0, run once per process);
+/// every `Program` subroutine follows as its own HALT-terminated segment,
+/// entered via `Harness::start_at(start_pc, pos_offset)` without a reset.
+/// Each subroutine schedules with a fresh bank context — the boot sweep
+/// (and any prior subroutine) may have clobbered the banks, so everything
+/// is load-before-read; only the off-chip staging state (`ext_written`)
+/// carries across the boundary.
 pub fn schedule(program: &Program, plan: &TensorPlan, cfg: &HwConfig) -> Result<Schedule> {
-    let mut s = Ctx::new(program, plan, cfg);
-    s.uops.push(MicroOp::self_test());
-    s.uops.push(MicroOp::harvest());
-    for (i, op) in program.ops().iter().enumerate() {
-        match op {
-            PrimOp::MatMul(mm) => s.matmul(i, mm)?,
-            PrimOp::Vec(v) => s.vec(i, v)?,
-            PrimOp::Loop { .. } => s.loop_op(i, op)?,
+    ensure!(
+        !program.subroutines.is_empty(),
+        "program has no subroutines"
+    );
+    let mut uops: Vec<MicroOp> = Vec::new();
+    let mut subroutines: Vec<ScheduledSubroutine> = Vec::new();
+    let boot = [MicroOp::self_test(), MicroOp::harvest(), MicroOp::halt()];
+    let boot_est = est_cycles(&boot, cfg);
+    uops.extend_from_slice(&boot);
+    subroutines.push(ScheduledSubroutine {
+        name: "boot".into(),
+        start_pc: 0,
+        len: boot.len() as u32,
+        est_cycles: boot_est,
+    });
+    // The off-chip staging state: weights are staged by `fill_ext` before
+    // the run (carried across subroutine boundaries — they persist).
+    let mut ext_written = vec![false; program.tensors.len()];
+    for t in &program.tensors {
+        if t.domain == Domain::W {
+            ext_written[t.id as usize] = true;
         }
     }
-    s.finalize()?;
-    let est_cycles = est_cycles(&s.uops, cfg);
+    for sub in &program.subroutines {
+        ensure!(!sub.ops.is_empty(), "subroutine `{}` has no ops", sub.name);
+        let start_pc = uops.len() as u32;
+        let mut s = Ctx::new(program, plan, cfg, sub, std::mem::take(&mut ext_written));
+        for (i, op) in sub.ops.iter().enumerate() {
+            match op {
+                PrimOp::MatMul(mm) => s.matmul(i, mm)?,
+                PrimOp::Vec(v) => s.vec(i, v)?,
+                PrimOp::Loop { .. } => s.loop_op(i, op)?,
+            }
+        }
+        s.finalize()?;
+        let est = est_cycles(&s.uops, cfg);
+        let len = s.uops.len() as u32;
+        uops.append(&mut s.uops);
+        ext_written = s.ext_written;
+        subroutines.push(ScheduledSubroutine {
+            name: sub.name.clone(),
+            start_pc,
+            len,
+            est_cycles: est,
+        });
+    }
+    let est_cycles = est_cycles(&uops, cfg);
     let sched = Schedule {
-        uops: s.uops,
+        uops,
         est_cycles,
+        subroutines,
     };
     sched.verify(cfg)?;
     Ok(sched)
 }
 
 impl<'a> Ctx<'a> {
-    fn new(program: &'a Program, plan: &'a TensorPlan, cfg: &'a HwConfig) -> Self {
+    /// A fresh context for one subroutine: empty banks (nothing survives a
+    /// HALT boundary — every bank read is load-before-read), `last_use`
+    /// over the subroutine's own op indices, and the carried-over
+    /// `ext_written` staging state (the subroutine's input is staged
+    /// off-chip before entry, so it counts as written).
+    fn new(
+        program: &'a Program,
+        plan: &'a TensorPlan,
+        cfg: &'a HwConfig,
+        sub: &'a Subroutine,
+        mut ext_written: Vec<bool>,
+    ) -> Self {
         let n = program.tensors.len();
-        let mut ext_written = vec![false; n];
-        ext_written[program.input() as usize] = true;
-        for t in &program.tensors {
-            if t.domain == Domain::W {
-                ext_written[t.id as usize] = true;
-            }
-        }
+        ext_written[sub.input as usize] = true;
         let mut last_use = vec![0usize; n];
-        for (i, op) in program.ops().iter().enumerate() {
+        for (i, op) in sub.ops.iter().enumerate() {
             match op {
                 PrimOp::MatMul(mm) => {
                     last_use[mm.a as usize] = i;
@@ -567,6 +680,7 @@ impl<'a> Ctx<'a> {
         }
         Ctx {
             program,
+            sub,
             plan,
             cfg,
             uops: Vec::new(),
@@ -1576,8 +1690,8 @@ impl<'a> Ctx<'a> {
         // slot, a produced stream) carries real data and is read directly.
         let top_produced: std::collections::HashSet<u32> = {
             let mut s: std::collections::HashSet<u32> = std::collections::HashSet::new();
-            s.insert(self.program.input());
-            for op in self.program.ops() {
+            s.insert(self.sub.input);
+            for op in self.sub.ops.iter() {
                 match op {
                     PrimOp::MatMul(mm) => {
                         s.insert(mm.c);
@@ -2556,7 +2670,7 @@ impl<'a> Ctx<'a> {
         // full region here — unconditionally, at the head's last query
         // tile (the next flash op of another o8, or none) — so the ext
         // image is exact before pass B.
-        let next_flash = self.program.ops()[i + 1..].iter().find_map(|op| match op {
+        let next_flash = self.sub.ops[i + 1..].iter().find_map(|op| match op {
             PrimOp::Vec(w) if matches!(w.kind, VecKind::FlashSoftmax | VecKind::FlashNormalize) => {
                 Some(w.out)
             }
@@ -2740,7 +2854,7 @@ impl<'a> Ctx<'a> {
         // finalize full-region C-store must not repeat it: the C bank holds
         // one strip at a time, and a store wider than `pe_cols` would read
         // past the bank row (doc §5.2).
-        if v.out == self.program.output() {
+        if v.out == self.sub.output {
             self.output_c_stored = true;
         }
         Ok(())
@@ -2984,7 +3098,7 @@ impl<'a> Ctx<'a> {
         // finalize full-region C-store must not repeat it: the C bank holds
         // one strip at a time, and a store wider than `pe_cols` would read
         // past the bank row (doc §5.2).
-        if v.out == self.program.output() {
+        if v.out == self.sub.output {
             self.output_c_stored = true;
         }
         Ok(())
@@ -3312,7 +3426,7 @@ impl<'a> Ctx<'a> {
         // The strip stores above already staged the whole region, so the
         // finalize full-region C-store must not repeat it (the C bank
         // holds one strip at a time; doc §5.2).
-        if v.out == self.program.output() {
+        if v.out == self.sub.output {
             self.output_c_stored = true;
         }
         Ok(())
@@ -3473,7 +3587,7 @@ impl<'a> Ctx<'a> {
     /// (A-store for an A8 output; C-store for a C output — by its matmul
     /// when produced there, here when produced by a vector op), then HALT.
     fn finalize(&mut self) -> Result<()> {
-        let out = self.program.output();
+        let out = self.sub.output;
         match self.program.tensor(out)?.domain {
             Domain::A8 => {
                 if !self.ext_written[out as usize] {
@@ -3744,14 +3858,15 @@ mod tests {
     #[test]
     fn single_matmul_schedule_shape() {
         let (p, _plan, s) = schedule_model(vec![mm(8, 8, 8)]).expect("schedules");
-        // SELF_TEST, HARVEST, A-load, W-load, compute, C-store (output),
-        // HALT.
+        // Boot: SELF_TEST, HARVEST, HALT. Then A-load, W-load, compute,
+        // C-store (output), HALT.
         let kinds: Vec<UopKind> = s.uops.iter().map(|u| u.kind).collect();
         assert_eq!(
             kinds,
             vec![
                 UopKind::SelfTest,
                 UopKind::Harvest,
+                UopKind::Halt,
                 UopKind::DmaLoad,
                 UopKind::DmaLoad,
                 UopKind::ComputeTile,
@@ -3762,13 +3877,13 @@ mod tests {
         );
         assert!(s.est_cycles > 0);
         // The compute is a full 8x8x8 tile with zero_acc (first write).
-        let comp = &s.uops[4];
+        let comp = &s.uops[5];
         assert_eq!(comp.m_t, 8);
         assert_eq!(comp.n_t, 8);
         assert_eq!(comp.k_t, 8);
         assert_eq!(comp.flags, 1, "zero_acc on the first write");
         // The C store goes to the CSlot region (stride 32 at bus=64).
-        let store = &s.uops[5];
+        let store = &s.uops[6];
         let c_region = _plan.region(p.output()).expect("output region");
         assert_eq!(store.ext_addr, c_region.ext_addr);
         assert_eq!(c_region.stride, 32, "c_slot at bus=64");
@@ -3822,16 +3937,18 @@ mod tests {
                 )
             })
             .collect();
-        // SELF_TEST, HARVEST, A-load, W-load, compute, SS (quantize),
-        // Extend (A->C), RmsNorm (C->C in place), C-store, HALT.
+        // Boot: SELF_TEST, HARVEST, HALT. Then A-load, W-load, compute,
+        // SS (quantize), Extend (A->C), RmsNorm (C->C in place), C-store,
+        // HALT.
         assert_eq!(kinds[0], (UopKind::SelfTest, None));
-        assert_eq!(kinds[5], (UopKind::VecPost, Some(VecKind::ScaleShift)));
-        assert_eq!(kinds[6], (UopKind::VecPost, Some(VecKind::Extend)));
-        assert_eq!(kinds[7], (UopKind::VecPost, Some(VecKind::RmsNorm)));
-        assert_eq!(kinds[8].0, UopKind::DmaStore);
+        assert_eq!(kinds[2], (UopKind::Halt, None), "boot ends with HALT");
+        assert_eq!(kinds[6], (UopKind::VecPost, Some(VecKind::ScaleShift)));
+        assert_eq!(kinds[7], (UopKind::VecPost, Some(VecKind::Extend)));
+        assert_eq!(kinds[8], (UopKind::VecPost, Some(VecKind::RmsNorm)));
+        assert_eq!(kinds[9].0, UopKind::DmaStore);
         assert_eq!(kinds[kinds.len() - 1], (UopKind::Halt, None));
         // The in-place RmsNorm reads and writes the same C bank.
-        let rn = &s.uops[7];
+        let rn = &s.uops[8];
         assert_eq!(rn.src, rn.dst, "RmsNorm is in place");
         let _ = p;
     }
@@ -3852,16 +3969,18 @@ mod tests {
                 )
             })
             .collect();
-        // SELF_TEST, HARVEST, A-load, W-load, compute, SS (quantize),
-        // Extend (A->C), L2Norm (C->C in place), C-store, HALT.
+        // Boot: SELF_TEST, HARVEST, HALT. Then A-load, W-load, compute,
+        // SS (quantize), Extend (A->C), L2Norm (C->C in place), C-store,
+        // HALT.
         assert_eq!(kinds[0], (UopKind::SelfTest, None));
-        assert_eq!(kinds[5], (UopKind::VecPost, Some(VecKind::ScaleShift)));
-        assert_eq!(kinds[6], (UopKind::VecPost, Some(VecKind::Extend)));
-        assert_eq!(kinds[7], (UopKind::VecPost, Some(VecKind::L2Norm)));
-        assert_eq!(kinds[8].0, UopKind::DmaStore);
+        assert_eq!(kinds[2], (UopKind::Halt, None), "boot ends with HALT");
+        assert_eq!(kinds[6], (UopKind::VecPost, Some(VecKind::ScaleShift)));
+        assert_eq!(kinds[7], (UopKind::VecPost, Some(VecKind::Extend)));
+        assert_eq!(kinds[8], (UopKind::VecPost, Some(VecKind::L2Norm)));
+        assert_eq!(kinds[9].0, UopKind::DmaStore);
         assert_eq!(kinds[kinds.len() - 1], (UopKind::Halt, None));
         // The in-place L2Norm reads and writes the same C bank.
-        let l2 = &s.uops[7];
+        let l2 = &s.uops[8];
         assert_eq!(l2.src, l2.dst, "L2Norm is in place");
         let _ = p;
     }

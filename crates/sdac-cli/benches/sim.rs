@@ -194,8 +194,8 @@ fn bench_case(case: &Case, args: &Args) -> Result<()> {
             .context("boot-loading the uop ROM")?;
         let setup = t0.elapsed();
         let t1 = Instant::now();
-        h.start_at(0, 0).context("start pulse")?;
-        h.run_to_halt(args.cap).context("simulation did not halt")?;
+        h.run_single_pass(0, sched.subroutines[1].start_pc, args.cap)
+            .context("simulation did not halt")?;
         let window = t1.elapsed();
         let stats = h.stats().context("reading sim stats")?;
         Ok(Sample {

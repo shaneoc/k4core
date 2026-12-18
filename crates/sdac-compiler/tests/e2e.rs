@@ -89,8 +89,7 @@ fn run_model_with(
     let mut h = Harness::new(&c, sched.uops.len() as u32, ext_len)?;
     fill_ext(&mut h.ext, &p, &plan)?;
     h.load_program(&sched.uops)?;
-    h.start_at(0, 0)?;
-    h.run_to_halt(1_000_000)?;
+    h.run_single_pass(0, sched.subroutines[1].start_pc, 1_000_000)?;
     Ok((h, p, sched))
 }
 
@@ -414,8 +413,7 @@ fn e2e_defect_injection_harvest_still_exact() -> Result<()> {
     h.set_defect_inj(&inj)?;
 
     h.load_program(&sched.uops)?;
-    h.start_at(0, 0)?;
-    h.run_to_halt(1_000_000)?;
+    h.run_single_pass(0, sched.subroutines[1].start_pc, 1_000_000)?;
     assert_eq!(h.output("selftest_fail")?.as_u64(), 0, "no fatal fault");
     let golden = golden_run_seeded(&p, &cfg())?;
     check_output(&h, &p, &cfg(), &golden)
@@ -821,8 +819,7 @@ fn run_program(p: &Program, c: &HwConfig) -> Result<(Harness, sdac_compiler::Sch
     let mut h = Harness::new(c, sched.uops.len() as u32, ext_len)?;
     fill_ext(&mut h.ext, p, &plan)?;
     h.load_program(&sched.uops)?;
-    h.start_at(0, 0)?;
-    h.run_to_halt(1_000_000)?;
+    h.run_single_pass(0, sched.subroutines[1].start_pc, 1_000_000)?;
     Ok((h, sched))
 }
 

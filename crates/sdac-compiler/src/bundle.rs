@@ -50,12 +50,12 @@ use sdac_ir::{HwConfig, ModelGraph, Precision, pack_weights};
 use crate::golden::{fill_ext, input_values};
 use crate::plan::{RegionLayout, TensorPlan, build_plan, weight_precisions};
 use crate::program::{Domain, PrimOp, Program, flatten_ops};
-use crate::scheduler::{Schedule, est_cycles};
+use crate::scheduler::{Schedule, ScheduledSubroutine, est_cycles};
 
 /// The bundle magic: the ASCII bytes `SDACBIN`.
 pub const BUNDLE_MAGIC: [u8; 7] = *b"SDACBIN";
 /// The only supported bundle version.
-pub const BUNDLE_VERSION: u32 = 1;
+pub const BUNDLE_VERSION: u32 = 2;
 
 /// What [`Bundle::compile_gguf`] staged from the GGUF file.
 #[derive(Debug, Clone, Default)]
@@ -76,6 +76,7 @@ const SEC_TENSOR_PLAN: u32 = 3;
 const SEC_UOPS: u32 = 4;
 const SEC_EMBEDDINGS: u32 = 5;
 const SEC_WEIGHTS: u32 = 6;
+const SEC_SUBROUTINES: u32 = 7;
 
 /// The off-chip image length for a plan: `total_bytes` rounded up to a
 /// 64-byte beat (the widest bus's beat granularity — the harness `ext`
@@ -100,8 +101,12 @@ pub struct Bundle {
     pub program: Program,
     /// The off-chip tensor plan (region addresses).
     pub plan: TensorPlan,
-    /// The boot-loadable uop stream.
+    /// The boot-loadable uop stream (`[boot, ...subroutines]`, see
+    /// [`ScheduledSubroutine`]).
     pub uops: Vec<MicroOp>,
+    /// The subroutine table: `boot` + each `Program` subroutine, contiguous
+    /// over `uops` (the harness enters each with `start_at(start_pc, ...)`).
+    pub subroutines: Vec<ScheduledSubroutine>,
     /// The input tensor values (`rows * cols` i8 bytes, row-major) — the
     /// token embeddings a `serve` run feeds the model.
     pub embeddings: Vec<u8>,
@@ -117,7 +122,7 @@ impl Bundle {
     pub fn compile(cfg: &HwConfig, graph: &ModelGraph) -> Result<Bundle> {
         let program = crate::lowering::lower(graph, cfg)?;
         let (plan, sched) = crate::Compiler::schedule(&program, cfg)?;
-        Bundle::build(cfg, graph, &program, &plan, &sched.uops)
+        Bundle::build(cfg, graph, &program, &plan, &sched)
     }
 
     /// Compile with GGUF weight staging: [`Bundle::compile`] as usual (the
@@ -143,7 +148,7 @@ impl Bundle {
         graph: &ModelGraph,
         program: &Program,
         plan: &TensorPlan,
-        uops: &[MicroOp],
+        sched: &Schedule,
     ) -> Result<Bundle> {
         cfg.validate()?;
         graph.validate()?;
@@ -154,12 +159,9 @@ impl Bundle {
             derived == *plan,
             "the plan does not match build_plan(program, cfg)"
         );
-        // Verify the uop stream before bundling it.
-        Schedule {
-            uops: uops.to_vec(),
-            est_cycles: est_cycles(uops, cfg),
-        }
-        .verify(cfg)?;
+        // Verify the schedule (uop round-trip + subroutine table) before
+        // bundling it.
+        sched.verify(cfg)?;
 
         let embeddings = input_values(program)?
             .into_iter()
@@ -173,7 +175,8 @@ impl Bundle {
             graph: graph.clone(),
             program: program.clone(),
             plan: plan.clone(),
-            uops: uops.to_vec(),
+            uops: sched.uops.clone(),
+            subroutines: sched.subroutines.clone(),
             embeddings,
             ext_image,
         })
@@ -204,6 +207,11 @@ impl Bundle {
         }
         sections.push((SEC_UOPS, uops));
         sections.push((SEC_EMBEDDINGS, self.embeddings.clone()));
+        sections.push((
+            SEC_SUBROUTINES,
+            serde_json::to_vec(&self.subroutines)
+                .map_err(|e| anyhow::anyhow!("subroutines: {e}"))?,
+        ));
         sections.push((SEC_WEIGHTS, self.ext_image.clone()));
 
         let mut out = Vec::new();
@@ -247,6 +255,7 @@ impl Bundle {
         let mut uops_blob: Option<&[u8]> = None;
         let mut embeddings: Option<&[u8]> = None;
         let mut weights: Option<&[u8]> = None;
+        let mut subroutines_blob: Option<&[u8]> = None;
         for _ in 0..count {
             let kind = r.u32()?;
             let len = r.u64()?;
@@ -258,6 +267,7 @@ impl Bundle {
                 SEC_UOPS => &mut uops_blob,
                 SEC_EMBEDDINGS => &mut embeddings,
                 SEC_WEIGHTS => &mut weights,
+                SEC_SUBROUTINES => &mut subroutines_blob,
                 // Unknown section: skip (forward compatibility).
                 _ => continue,
             };
@@ -309,9 +319,16 @@ impl Bundle {
             }
             uops.push(MicroOp::from_words(words)?);
         }
+        // The subroutine table: boot + each Program subroutine, contiguous
+        // over the uop stream (the harness enters each with start_at).
+        let subroutines: Vec<ScheduledSubroutine> = serde_json::from_slice(
+            subroutines_blob.ok_or_else(|| anyhow::anyhow!("bundle has no subroutines section"))?,
+        )
+        .map_err(|e| anyhow::anyhow!("subroutines section: {e}"))?;
         Schedule {
             uops: uops.clone(),
             est_cycles: est_cycles(&uops, &cfg),
+            subroutines: subroutines.clone(),
         }
         .verify(&cfg)?;
 
@@ -343,6 +360,7 @@ impl Bundle {
             program,
             plan,
             uops,
+            subroutines,
             embeddings: emb.to_vec(),
             ext_image: img.to_vec(),
         })
@@ -870,11 +888,11 @@ mod tests {
         assert_eq!(&bytes[..7], &BUNDLE_MAGIC);
         assert_eq!(
             u32::from_le_bytes(bytes[7..11].try_into().expect("4 bytes")),
-            1
+            BUNDLE_VERSION
         );
         assert_eq!(
             u32::from_le_bytes(bytes[11..15].try_into().expect("4 bytes")),
-            6
+            7
         );
 
         let back = Bundle::from_bytes(&bytes).expect("round trip");
@@ -920,8 +938,8 @@ mod tests {
             Harness::new(&back.cfg, back.uops.len() as u32, ext_len(&back.plan)).expect("harness");
         h.ext.copy_from_slice(&back.ext_image);
         h.load_program(&back.uops).expect("load_program");
-        h.start_at(0, 0).expect("start");
-        h.run_to_halt(1_000_000).expect("halts");
+        h.run_single_pass(0, back.subroutines[1].start_pc, 1_000_000)
+            .expect("single pass");
 
         let golden = golden_run(&back.program, &back.plan, &back.ext_image).expect("golden");
         let out = back
@@ -983,7 +1001,7 @@ mod tests {
         // Bad version (the u32 right after the magic).
         let mut bad = bytes.clone();
         let ver = BUNDLE_MAGIC.len();
-        bad[ver..ver + 4].copy_from_slice(&2u32.to_le_bytes());
+        bad[ver..ver + 4].copy_from_slice(&99u32.to_le_bytes());
         let err = Bundle::from_bytes(&bad)
             .expect_err("bad version")
             .to_string();
@@ -1001,7 +1019,7 @@ mod tests {
         // one): drop the section and fix the count.
         let mut missing = bytes[..weights_start - 12].to_vec();
         let cnt = BUNDLE_MAGIC.len() + 4;
-        missing[cnt..cnt + 4].copy_from_slice(&5u32.to_le_bytes());
+        missing[cnt..cnt + 4].copy_from_slice(&6u32.to_le_bytes());
         let err = Bundle::from_bytes(&missing)
             .expect_err("missing weights")
             .to_string();

@@ -528,8 +528,8 @@ fn run_bundle(
     }
     h.load_program(&bundle.uops)
         .context("boot-loading the uop ROM")?;
-    h.start_at(0, 0).context("start pulse")?;
-    h.run_to_halt(cap).context("simulation did not halt")?;
+    h.run_single_pass(0, bundle.subroutines[1].start_pc, cap)
+        .context("simulation did not halt")?;
     let stats = h.stats().context("reading sim stats")?;
     let out = read_output(&h, &bundle.program, &bundle.plan)?;
     Ok((out, stats, actual_backend))

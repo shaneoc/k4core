@@ -269,6 +269,19 @@ impl Harness {
         })
     }
 
+    /// The single-pass flow: run the boot segment (`start_at(boot_pc, 0)` →
+    /// halt), then the model's `main` subroutine (`start_at(main_pc, 0)` →
+    /// halt) — **no reset between** (`colinv` / MBIST calibration and `ext`
+    /// survive). The cached prefill/decode flow keeps explicit `start_at`
+    /// calls; this helper is the one-shot-program convenience. `cap` bounds
+    /// each of the two runs.
+    pub fn run_single_pass(&mut self, boot_pc: u32, main_pc: u32, cap: u64) -> Result<()> {
+        self.start_at(boot_pc, 0)?;
+        self.run_to_halt(cap)?;
+        self.start_at(main_pc, 0)?;
+        self.run_to_halt(cap)
+    }
+
     /// Read a top output port (full-width [`Word`]).
     pub fn output(&self, name: &str) -> Result<Word> {
         self.sim

@@ -288,8 +288,9 @@ fn cosim_graph(tag: &str, graph: &ModelGraph, cfg: &HwConfig) {
     std::fs::write(
         work.join("meta.txt"),
         format!(
-            "bus_bytes=8\next_len={ext_len}\nuop_count={}\ncap={CAP_CYCLES}\n",
-            sched.uops.len()
+            "bus_bytes=8\next_len={ext_len}\nuop_count={}\nmain_pc={}\ncap={CAP_CYCLES}\n",
+            sched.uops.len(),
+            sched.subroutines[1].start_pc
         ),
     )
     .expect("write meta");
