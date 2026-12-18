@@ -140,7 +140,7 @@ fn top_matmul_roundtrip_via_uops() {
         MicroOp::halt(),
     ];
     h.load_program(&uops).expect("load program");
-    h.start().expect("start");
+    h.start_at(0, 0).expect("start");
     h.run_to_halt(20_000).expect("halts");
 
     // The stored C is bit-exact against the golden Int8 matmul.
@@ -181,7 +181,7 @@ fn top_ternary_matmul_e2e() {
         MicroOp::halt(),
     ];
     h.load_program(&uops).expect("load program");
-    h.start().expect("start");
+    h.start_at(0, 0).expect("start");
     h.run_to_halt(20_000).expect("halts");
 
     check_ext_c(&h, &golden_c_ternary());
@@ -248,7 +248,7 @@ fn top_c_load_store_roundtrip_via_uops() {
         MicroOp::halt(),
     ];
     h.load_program(&uops).expect("load program");
-    h.start().expect("start");
+    h.start_at(0, 0).expect("start");
     h.run_to_halt(20_000).expect("halts");
 
     let read = |h: &Harness, off: usize| {
@@ -301,7 +301,7 @@ fn top_harvest_e2e() {
         MicroOp::halt(),
     ];
     h.load_program(&uops).expect("load program");
-    h.start().expect("start");
+    h.start_at(0, 0).expect("start");
     h.run_to_halt(200_000).expect("halts");
 
     // The self-test found exactly the injected column, no false fatal.

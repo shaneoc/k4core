@@ -706,6 +706,7 @@ impl GgufFile {
             name: arch,
             seed: 7,
             layers,
+            max_seq_len: None,
         };
         graph.validate()?;
         Ok(graph)

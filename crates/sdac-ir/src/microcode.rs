@@ -83,6 +83,16 @@ pub const DMA_PACK_INT8: u8 = 0;
 pub const DMA_PACK_INT4: u8 = 1;
 pub const DMA_PACK_TERNARY: u8 = 2;
 
+/// `DmaStore` positional flag (`flags[0]`): at launch the sequencer adds
+/// `pos_offset * stride` to the uop's off-chip `ext_addr`, so a `1 x d_h`
+/// K_new/V_new store lands at cache row `pos_offset` of the persistent KV
+/// cache instead of row 0. Only legal on a `DmaStore` (a store's `flags` are
+/// otherwise 0); `Schedule::verify` rejects it on any other kind. This bit
+/// is kind-distinct from the `DmaLoad` packing mode (`flags[1:0]`), which a
+/// store never carries — the two never share an op. Additive: every
+/// pre-existing store keeps `flags = 0` (flag clear) and encodes unchanged.
+pub const FLAG_KV_POS: u8 = 1 << 0;
+
 /// The source element width (bits) of a `DmaLoad` packing-mode flag:
 /// `8 >> flags` for the legal flags `0..=2`.
 pub fn dma_pack_bits(flags: u8) -> Result<u32> {
@@ -284,6 +294,19 @@ pub const VEC_FLAG_ACCUM: u8 = 1 << 1;
 pub const VEC_FLAG_ACCUM_SE: u8 = 1 << 2;
 pub const VEC_FLAG_COMPUTE: u8 = 1 << 3;
 pub const VEC_FLAG_APPLY: u8 = 1 << 4;
+
+/// `Softmax` / `FlashSoftmax` KV-mask flag (`flags[5]`, above the wide-strip
+/// `VEC_FLAG_*` modes in `flags[4:0]`): while the pipe sweeps the score row's
+/// columns, force `score = i32::MIN` for every column `col_idx >= pos_offset
+/// + m` (m = the uop's query-row count) before the max/sum/exp step, so the
+/// unpopulated tail of a fixed-width decode KV cache gets ~0 attention weight
+/// and drops out of the softmax. `i32::MIN` is the pipe's existing
+/// "ignore this entry" sentinel (the `VEC_FLAG_RESET` state). Only the
+/// attention score softmaxes set this (the decode subroutine); the standalone
+/// `Softmax { m, n }` layer and prefill never do, so masking is flag-gated
+/// (never unconditional) and every pre-existing VEC uop keeps the bit clear.
+/// Legal on `Softmax` and `FlashSoftmax` only.
+pub const FLAG_KV_MASK: u8 = 1 << 5;
 
 /// Restoring-division steps of the vector pipe's 54-bit divider (the
 /// RmsNorm dividend `n·2^40`, the L2Norm dividend `2^40` and the Softmax

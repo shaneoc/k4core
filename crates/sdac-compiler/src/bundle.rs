@@ -838,6 +838,7 @@ mod tests {
     fn graph(layers: Vec<LayerSpec>) -> ModelGraph {
         ModelGraph {
             name: "bundle".into(),
+            max_seq_len: None,
             seed: 7,
             layers,
         }
@@ -919,7 +920,7 @@ mod tests {
             Harness::new(&back.cfg, back.uops.len() as u32, ext_len(&back.plan)).expect("harness");
         h.ext.copy_from_slice(&back.ext_image);
         h.load_program(&back.uops).expect("load_program");
-        h.start().expect("start");
+        h.start_at(0, 0).expect("start");
         h.run_to_halt(1_000_000).expect("halts");
 
         let golden = golden_run(&back.program, &back.plan, &back.ext_image).expect("golden");

@@ -515,12 +515,34 @@ pub struct ModelGraph {
     pub name: String,
     pub seed: u64,
     pub layers: Vec<LayerSpec>,
+    /// Maximum context window: the total number of token positions the KV
+    /// cache is provisioned for (the fixed decode attention width and the KV
+    /// cache row count). `None` = single-pass compilation (`lower`); `Some` =
+    /// cached prefill/decode compilation (`lower_cached`). Sizes the attention
+    /// KV caches only — a GatedDeltaNet state is a fixed `(d_head, d_head)`
+    /// matrix independent of the sequence length. Defaults to `None` so
+    /// pre-existing model files (which omit it) parse unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_seq_len: Option<u32>,
 }
 
 impl ModelGraph {
     pub fn validate(&self) -> Result<()> {
         if self.layers.is_empty() {
             bail!("model `{}` has no layers", self.name);
+        }
+        if let Some(msl) = self.max_seq_len {
+            ensure!(msl >= 1, "model `{}`: max_seq_len must be >= 1", self.name);
+            let m = self.input_shape().0;
+            if m > 0 {
+                ensure!(
+                    msl >= m,
+                    "model `{}`: max_seq_len ({msl}) must be >= the model's \
+                     token rows m ({m}) — the prefill length must fit the \
+                     context window",
+                    self.name
+                );
+            }
         }
         let wrap = |i: usize, e: anyhow::Error| {
             anyhow::anyhow!("model `{}` layer {} ({})", self.name, i, e.to_string())
@@ -792,9 +814,98 @@ seed = 1
     }
 
     #[test]
+    fn max_seq_len_validation() {
+        let mm = || LayerSpec::MatMul {
+            m: 32,
+            n: 64,
+            k: 64,
+            weight: Precision::Int8,
+            act: Precision::Int8,
+        };
+        // None = single-pass compilation (backward compatible).
+        let none = ModelGraph {
+            name: "a".into(),
+            seed: 1,
+            layers: vec![mm()],
+            max_seq_len: None,
+        };
+        none.validate().expect("None valid");
+        // Some(msl) with msl >= m (the prefill length) is valid.
+        let eq = ModelGraph {
+            name: "b".into(),
+            seed: 1,
+            layers: vec![mm()],
+            max_seq_len: Some(32),
+        };
+        eq.validate().expect("max_seq_len == m valid");
+        let gt = ModelGraph {
+            name: "b2".into(),
+            seed: 1,
+            layers: vec![mm()],
+            max_seq_len: Some(128),
+        };
+        gt.validate().expect("max_seq_len > m valid");
+        // max_seq_len < m is rejected: the prefill would not fit the cache.
+        let small = ModelGraph {
+            name: "c".into(),
+            seed: 1,
+            layers: vec![mm()],
+            max_seq_len: Some(16),
+        };
+        assert!(small.validate().is_err());
+        // max_seq_len = 0 is rejected.
+        let zero = ModelGraph {
+            name: "d".into(),
+            seed: 1,
+            layers: vec![mm()],
+            max_seq_len: Some(0),
+        };
+        assert!(zero.validate().is_err());
+    }
+
+    #[test]
+    fn max_seq_len_toml_round_trip() {
+        let toml = r#"
+[[model]]
+name = "cached"
+seed = 1
+max_seq_len = 128
+  [[model.layers]]
+  kind = "MatMul"
+  m = 32
+  n = 64
+  k = 64
+  weight = "Int8"
+  act = "Int8"
+"#;
+        let file = ModelFile::from_toml(toml).expect("parses");
+        assert_eq!(file.models[0].max_seq_len, Some(128));
+        let out = file.to_toml().expect("serializes");
+        assert!(out.contains("max_seq_len"), "Some is serialized: {out}");
+        let reparsed = ModelFile::from_toml(&out).expect("round trip");
+        assert_eq!(file, reparsed);
+        // A model that omits max_seq_len parses to None (serde default).
+        let no_msl = r#"
+[[model]]
+name = "plain"
+seed = 1
+  [[model.layers]]
+  kind = "MatMul"
+  m = 32
+  n = 64
+  k = 64
+  weight = "Int8"
+  act = "Int8"
+"#;
+        let f2 = ModelFile::from_toml(no_msl).expect("parses");
+        assert_eq!(f2.models[0].max_seq_len, None);
+    }
+
+    #[test]
     fn shapes_and_macs() {
         let g = ModelGraph {
             name: "g".into(),
+            max_seq_len: None,
             seed: 1,
             layers: vec![
                 LayerSpec::RmsNorm { m: 32, n: 64 },
@@ -868,6 +979,7 @@ seed = 1
         // A full pre-norm-style block with two residual slots.
         let g = ModelGraph {
             name: "r".into(),
+            max_seq_len: None,
             seed: 1,
             layers: vec![
                 LayerSpec::RmsNorm { m: 32, n: 64 },
@@ -900,6 +1012,7 @@ seed = 1
         // Use-before-save
         let bad = ModelGraph {
             name: "b".into(),
+            max_seq_len: None,
             seed: 1,
             layers: vec![
                 LayerSpec::RmsNorm { m: 32, n: 64 },
@@ -910,6 +1023,7 @@ seed = 1
         // Shape mismatch between save and add
         let bad2 = ModelGraph {
             name: "b2".into(),
+            max_seq_len: None,
             seed: 1,
             layers: vec![
                 LayerSpec::RmsNorm { m: 32, n: 64 },
@@ -929,6 +1043,7 @@ seed = 1
         // valid as long as a shaped layer follows (input shape 32x64).
         let lead = ModelGraph {
             name: "l".into(),
+            max_seq_len: None,
             seed: 1,
             layers: vec![
                 LayerSpec::ResidualSave { slot: 0 },
@@ -941,6 +1056,7 @@ seed = 1
         // A residual-only model has no shaped layer (no input shape).
         let bad3 = ModelGraph {
             name: "b3".into(),
+            max_seq_len: None,
             seed: 1,
             layers: vec![LayerSpec::ResidualSave { slot: 0 }],
         };

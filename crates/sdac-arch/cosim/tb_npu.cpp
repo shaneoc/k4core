@@ -138,7 +138,9 @@ int main(int argc, char **argv) {
       top->uop_load_valid = 0;
     }
 
-    // ---- start pulse ----
+    // ---- start pulse (enter subroutine at PC 0, mirroring Harness::start_at(0, 0)) ----
+    top->pos_offset = 0;
+    top->start_pc = 0;
     top->start = 1;
     cycle();
     top->start = 0;

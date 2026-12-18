@@ -42,6 +42,7 @@ fn block_model() -> ModelGraph {
     let p = Precision::Int8;
     ModelGraph {
         name: "block_regress".into(),
+        max_seq_len: None,
         seed: 7,
         layers: vec![
             LayerSpec::RmsNorm { m: 32, n: 64 },

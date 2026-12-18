@@ -52,6 +52,11 @@ pub fn build_npu(ctx: &mut Context, cfg: &HwConfig, uop_count: u32) -> Result<()
     let uop_load_addr = b.input("uop_load_addr", 32)?;
     let uop_load_data = b.input("uop_load_data", UOP_BITS)?;
     let start = b.input("start", 1)?;
+    // Subroutine entry point loaded on `start` from S_IDLE/S_HALT (doc §4.4).
+    let start_pc = b.input("start_pc", 32)?;
+    // Runtime sequence position of the first new token (doc §4.4): RoPE angle
+    // base and the softmax KV-mask bound. Driven 0 for a single-pass run.
+    let pos_offset = b.input("pos_offset", 16)?;
     let defect_inj = b.input("defect_inj", rows * pcols)?;
 
     let o_req_valid = b.output("dma_req_valid", 1)?;
@@ -109,6 +114,7 @@ pub fn build_npu(ctx: &mut Context, cfg: &HwConfig, uop_count: u32) -> Result<()
         ("vec_rowoff_c", placeholder(&mut b, &mut ph, 16)?),
         ("vec_scale_u", placeholder(&mut b, &mut ph, 8)?),
         ("dma_rowoff", placeholder(&mut b, &mut ph, 16)?),
+        ("pos_offset", pos_offset),
         ("colinv", placeholder(&mut b, &mut ph, pcols * cbw)?),
         ("mb_en_a", placeholder(&mut b, &mut ph, 2 * rows)?),
         ("mb_en_w", placeholder(&mut b, &mut ph, 2 * pcols)?),
@@ -148,6 +154,8 @@ pub fn build_npu(ctx: &mut Context, cfg: &HwConfig, uop_count: u32) -> Result<()
         ("clk", clk),
         ("rst_n", rst_n),
         ("start", start),
+        ("start_pc", start_pc),
+        ("pos_offset", pos_offset),
         ("uop_load_valid", uop_load_valid),
         ("uop_load_addr", uop_load_addr),
         ("uop_load_data", uop_load_data),

@@ -489,6 +489,7 @@ mod tests {
     fn grid_size() {
         let m = sdac_ir::model::ModelGraph {
             name: "g".into(),
+            max_seq_len: None,
             seed: 1,
             layers: vec![sdac_ir::model::LayerSpec::RmsNorm { m: 8, n: 8 }],
         };
@@ -516,6 +517,7 @@ mod tests {
     fn tiny_matmul_selects_something() {
         let m = sdac_ir::model::ModelGraph {
             name: "g".into(),
+            max_seq_len: None,
             seed: 1,
             layers: vec![sdac_ir::model::LayerSpec::MatMul {
                 m: 8,
@@ -562,6 +564,7 @@ mod tests {
         // bounds it either — k-tiles in the C bank.)
         let m = sdac_ir::model::ModelGraph {
             name: "g".into(),
+            max_seq_len: None,
             seed: 1,
             layers: vec![sdac_ir::model::LayerSpec::FusedAttention {
                 m: 65,
@@ -587,6 +590,7 @@ mod tests {
     fn area_budget_rejects() {
         let m = sdac_ir::model::ModelGraph {
             name: "g".into(),
+            max_seq_len: None,
             seed: 1,
             layers: vec![sdac_ir::model::LayerSpec::MatMul {
                 m: 64,
@@ -609,6 +613,7 @@ mod tests {
     fn report_markdown_sections() {
         let m = sdac_ir::model::ModelGraph {
             name: "g".into(),
+            max_seq_len: None,
             seed: 1,
             layers: vec![
                 sdac_ir::model::LayerSpec::RmsNorm { m: 8, n: 8 },
@@ -640,6 +645,7 @@ mod tests {
     fn tiny_model() -> sdac_ir::model::ModelGraph {
         sdac_ir::model::ModelGraph {
             name: "g".into(),
+            max_seq_len: None,
             seed: 1,
             layers: vec![sdac_ir::model::LayerSpec::MatMul {
                 m: 8,
@@ -717,6 +723,7 @@ mod tests {
         // tiling tiles the sequence.)
         let m = sdac_ir::model::ModelGraph {
             name: "g".into(),
+            max_seq_len: None,
             seed: 1,
             layers: vec![sdac_ir::model::LayerSpec::FusedAttention {
                 m: 65,

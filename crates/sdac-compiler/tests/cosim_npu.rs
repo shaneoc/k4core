@@ -223,6 +223,7 @@ fn pre_norm_block() -> ModelGraph {
     use sdac_ir::model::LayerSpec;
     ModelGraph {
         name: "pre_norm_block".into(),
+        max_seq_len: None,
         seed: 7,
         layers: vec![
             LayerSpec::ResidualSave { slot: 0 },

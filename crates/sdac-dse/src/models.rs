@@ -1073,6 +1073,7 @@ mod tests {
     fn model_precision_picks_widest() {
         let g = ModelGraph {
             name: "g".into(),
+            max_seq_len: None,
             seed: 1,
             layers: vec![
                 LayerSpec::MatMul {

@@ -54,6 +54,15 @@ pub fn build_seq(ctx: &mut Context, uop_count: u32) -> Result<()> {
     let _clk = b.input("clk", 1)?;
     let _rst_n = b.input("rst_n", 1)?;
     let start = b.input("start", 1)?;
+    // Subroutine entry point: the PC loaded when `start` fires from S_IDLE or
+    // S_HALT (doc §4.4). `start_at(pc)` drives this so one uop ROM can hold
+    // [boot, prefill, decode, ...] and each subroutine is entered by jumping
+    // its `start_pc` without resetting the chip (colinv / MBIST state intact).
+    let start_pc = b.input("start_pc", 32)?;
+    // Runtime sequence position of the first new token (doc §4.4): a DmaStore
+    // with FLAG_KV_POS offsets its off-chip address by `pos_offset * stride`
+    // so K_new/V_new land at KV-cache row `pos_offset`.
+    let pos_offset = b.input("pos_offset", 16)?;
     let uop_load_valid = b.input("uop_load_valid", 1)?;
     let uop_load_addr = b.input("uop_load_addr", 32)?;
     let uop_load_data = b.input("uop_load_data", UOP_BITS)?;
@@ -135,6 +144,7 @@ pub fn build_seq(ctx: &mut Context, uop_count: u32) -> Result<()> {
     let st_idle = onehot(&mut b, "sq_s0", &state0, S_IDLE as u32)?;
     let st_fetch = onehot(&mut b, "sq_s1", &state0, S_FETCH as u32)?;
     let st_wait = onehot(&mut b, "sq_s2", &state0, S_WAIT as u32)?;
+    let st_halt = onehot(&mut b, "sq_s3", &state0, S_HALT as u32)?;
 
     // ---- uop ROM (boot-loaded; 1-cycle registered read at PC) ----
     let ra_rom = slc(&mut b, "sq_ra", &pc0, 0, ab_rom)?;
@@ -441,10 +451,23 @@ pub fn build_seq(ctx: &mut Context, uop_count: u32) -> Result<()> {
     let depth_n2 = slc(&mut b, "lb_depthN2", &d_sub, 0, 2)?;
     b.reg_finish(h_ldepth, &depth_n2)?;
 
-    // DMA ext advance: base + Σ iter_f * delta_f (mod 2^32).
+    // DMA ext advance: base + Σ iter_f * delta_f (mod 2^32), plus the
+    // FLAG_KV_POS positional shift (below).
     let ext_sum1 = b.add_u("lb_ext1", &ext_term[0], &ext_term[1])?;
     let ext_sum2 = b.add_u("lb_ext2", &ext_sum1, &ext_term[2])?;
-    let d_ext_eff = b.add_u("lb_exteff", &d_ext, &ext_sum2)?;
+    let d_ext_base = b.add_u("lb_exteff", &d_ext, &ext_sum2)?;
+    // FLAG_KV_POS (DmaStore flags[0]): shift the store's off-chip address by
+    // `pos_offset * stride` (mod 2^32) so K_new/V_new land at KV-cache row
+    // `pos_offset`. Gated on `is_store` (a load never carries the bit) and the
+    // flag itself; with the flag clear — every pre-existing store — the term
+    // is 0 and the address is bit-identical to before.
+    let kvpos_flag = slc(&mut b, "kvpos", &d_flags, 0, 1)?;
+    let kvpos_st = b.and_("kvposst", &kvpos_flag, &is_store)?;
+    let kvpos32 = b.zero_ext("kvpos32", &pos_offset, 32)?;
+    let kvstride32 = b.zero_ext("kvstride32", &d_stride, 32)?;
+    let kvoff = b.mul_u("kvoff", &kvpos32, &kvstride32)?;
+    let kvoff_t = b.mux("kvofft", &kvpos_st, &kvoff, &z32)?;
+    let d_ext_eff = b.add_u("lb_extkv", &d_ext_base, &kvoff_t)?;
 
     // ---- launch pulses (registered 1-cycle) ----
     let arr_go_q = b.reg("arr_go_q", &arr_launch, Word::from_u64(0, 1), None)?;
@@ -542,7 +565,14 @@ pub fn build_seq(ctx: &mut Context, uop_count: u32) -> Result<()> {
     let smode_q = b.reg_finish(h_smode, &is_hav)?;
 
     // ---- FSM next state ----
-    let start_dec = b.and_("start_dec", &st_idle, &start)?;
+    // `start` is honored from S_IDLE (a fresh run) or S_HALT (subroutine
+    // re-entry, doc §4.4): both are unit-idle states, so `halt_idle` guards a
+    // clean launch. On start_dec the PC loads `start_pc` (below) and the FSM
+    // moves to S_FETCH — the S_IDLE edge is `s_idle_n`, the S_HALT edge is
+    // added in `t1`; `halt_q` clears on that edge.
+    let start_from = b.or_("start_from", &st_idle, &st_halt)?;
+    let start_ok = b.and_("start_ok", &halt_idle, &start)?;
+    let start_dec = b.and_("start_dec", &start_from, &start_ok)?;
     // S_WAIT: explicit HALT uop, or ROM exhausted with every unit idle
     // (same gate as HALT, so final stores/drain finish before the harness
     // samples the stats), -> halt.
@@ -551,7 +581,10 @@ pub fn build_seq(ctx: &mut Context, uop_count: u32) -> Result<()> {
     let w1 = b.mux("sn_w1", &halt_launch, &c_s3, &w0)?;
     let s_wait_n = b.mux("sn_wait", &launch_any, &w1, &c_s2)?;
     let s_idle_n = b.mux("sn_idle", &start_dec, &c_s1, &c_s0)?;
-    let t1 = b.mux("sn_t1", &st_fetch, &c_s2, &c_s3)?;
+    // S_HALT + start_dec re-enters S_FETCH at start_pc (subroutine entry);
+    // S_HALT without start_dec stays halted.
+    let s_halt_n = b.mux("sn_halt", &start_dec, &c_s1, &c_s3)?;
+    let t1 = b.mux("sn_t1", &st_fetch, &c_s2, &s_halt_n)?;
     let t2 = b.mux("sn_t2", &st_wait, &s_wait_n, &t1)?;
     let state_n = b.mux("state_n", &st_idle, &s_idle_n, &t2)?;
     b.reg_finish(h_state, &state_n)?;
@@ -564,7 +597,8 @@ pub fn build_seq(ctx: &mut Context, uop_count: u32) -> Result<()> {
     let top_pc1 = b.add_u("lb_top_pc1", &top_pc, &one32)?;
     let p1a = b.mux("pc_t2", &back_jump, &top_pc1, &pc_inc)?;
     let p1 = b.mux("pc_t1", &launch_any, &p1a, &pc0)?;
-    let pc_n = b.mux("pc_n", &start_dec, &z32, &p1)?;
+    // start_dec loads the subroutine entry point `start_pc` (doc §4.4).
+    let pc_n = b.mux("pc_n", &start_dec, &start_pc, &p1)?;
     b.reg_finish(h_pc, &pc_n)?;
 
     // ---- outputs (all registered) ----
@@ -694,6 +728,85 @@ mod tests {
         // uop1's flags word carried FLAG_ZERO_ACC
         let _ = UopKind::ComputeTile;
         let _ = FLAG_ZERO_ACC;
+    }
+
+    #[test]
+    fn seq_reenter_subroutine_without_reset() {
+        // Subroutine entry (doc §4.4): one uop ROM holds [sub0, sub1]; after
+        // sub0 halts, re-entering at sub1's `start_pc` runs it to halt again
+        // with **no `rst_n` toggle** — so colinv / MBIST calibration and the
+        // rest of the chip's state survive across the jump. This is the
+        // primitive the prefill/decode flow rides on (one ROM, many entries).
+        let mut ctx = Context::new();
+        build_seq(&mut ctx, 6).expect("build");
+        ctx.check().expect("check");
+        let mut sim = CycleSim::new(&ctx, SEQ).expect("sim");
+        sim.set_input("clk", &Word::from_u64(1, 1)).expect("c");
+        sim.set_input("rst_n", &Word::from_u64(1, 1)).expect("r");
+
+        // ROM layout (sub0 entry PC 0, sub1 entry PC 3 — deliberately not the
+        // PC sub0 leaves, so the assert below proves `start_pc` is loaded):
+        //   pc 0: NOP        sub0 entry
+        //   pc 1: HALT       sub0 end
+        //   pc 2: NOP        padding (never entered)
+        //   pc 3: COMPUTE    sub1 entry (the observable: fires arr_go)
+        //   pc 4: NOP
+        //   pc 5: HALT       sub1 end
+        rom_write(&mut sim, 0, &MicroOp::nop());
+        rom_write(&mut sim, 1, &MicroOp::halt());
+        rom_write(&mut sim, 2, &MicroOp::nop());
+        rom_write(
+            &mut sim,
+            3,
+            &MicroOp::compute(BANK_C0, true, 0, 0, 0, 1, 1, 1),
+        );
+        rom_write(&mut sim, 4, &MicroOp::nop());
+        rom_write(&mut sim, 5, &MicroOp::halt());
+
+        // --- subroutine 0: enter at PC 0, run to halt. No compute -> no go.
+        sim.set_input("start_pc", &Word::from_u64(0, 32))
+            .expect("spc");
+        sim.set_input("start", &Word::from_u64(1, 1)).expect("s");
+        sim.step();
+        sim.set_input("start", &Word::from_u64(0, 1)).expect("s");
+        let mut go0 = false;
+        let mut halted0 = false;
+        for _ in 0..64 {
+            sim.step();
+            if sim.output("arr_go").expect("g").as_u64() == 1 {
+                go0 = true;
+            }
+            if sim.output("halt").expect("h").as_u64() == 1 {
+                halted0 = true;
+                break;
+            }
+        }
+        assert!(halted0, "subroutine 0 halted");
+        assert!(!go0, "subroutine 0 (NOP+HALT) launched no compute");
+
+        // --- subroutine 1: re-enter at PC 3 with NO rst_n toggle. The
+        // halt output must clear on the re-entry edge and the COMPUTE at
+        // PC 3 must launch (arr_go), proving start_pc was loaded and the
+        // second subroutine actually ran.
+        sim.set_input("start_pc", &Word::from_u64(3, 32))
+            .expect("spc");
+        sim.set_input("start", &Word::from_u64(1, 1)).expect("s");
+        sim.step();
+        sim.set_input("start", &Word::from_u64(0, 1)).expect("s");
+        let mut go1 = false;
+        let mut halted1 = false;
+        for _ in 0..64 {
+            sim.step();
+            if sim.output("arr_go").expect("g").as_u64() == 1 {
+                go1 = true;
+            }
+            if sim.output("halt").expect("h").as_u64() == 1 {
+                halted1 = true;
+                break;
+            }
+        }
+        assert!(go1, "subroutine 1's COMPUTE launched after re-entry");
+        assert!(halted1, "subroutine 1 halted");
     }
 
     #[test]

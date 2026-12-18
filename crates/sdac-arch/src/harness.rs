@@ -233,8 +233,29 @@ impl Harness {
         self.sim.set_input("defect_inj", value)
     }
 
-    /// Pulse `start` for one cycle.
-    pub fn start(&mut self) -> Result<()> {
+    /// Enter the subroutine at ROM address `pc`, at sequence position
+    /// `pos_offset`, and run it to halt.
+    ///
+    /// Drives the `start_pc` and `pos_offset` inputs, then pulses `start` for
+    /// one cycle. The sequencer samples `start_pc` on the start edge and loads
+    /// it into the program counter, so one uop ROM can hold
+    /// `[boot, prefill, decode, ...]` and each subroutine is entered by
+    /// jumping its `start_pc` — **without resetting the chip** (`rst_n`
+    /// stays high, `colinv` / MBIST calibration and the off-chip `ext`
+    /// survive across calls). `pos_offset` is the runtime index of the first
+    /// new token (0 for prefill / a single-pass run; the decode step `k` drives
+    /// `k`); it feeds RoPE's angle base, the KV-mask bound, and `FLAG_KV_POS`
+    /// store addressing. `start` is only honored from S_IDLE or S_HALT with
+    /// every unit idle (doc §4.4), so call this after the previous subroutine
+    /// has halted.
+    pub fn start_at(&mut self, pc: u32, pos_offset: u32) -> Result<()> {
+        ensure!(
+            pos_offset < (1 << 16),
+            "pos_offset {pos_offset} exceeds the 16-bit `pos_offset` port (max 65535)"
+        );
+        self.sim.set_input_u64("start_pc", u64::from(pc))?;
+        self.sim
+            .set_input_u64("pos_offset", u64::from(pos_offset))?;
         self.sim.set_input_u64("start", 1)?;
         self.step()?;
         self.sim.set_input_u64("start", 0)?;

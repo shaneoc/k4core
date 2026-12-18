@@ -3714,6 +3714,7 @@ mod tests {
     fn graph(layers: Vec<LayerSpec>) -> ModelGraph {
         ModelGraph {
             name: "t".into(),
+            max_seq_len: None,
             seed: 7,
             layers,
         }

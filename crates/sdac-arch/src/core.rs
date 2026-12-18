@@ -142,6 +142,11 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     let vec_scale_u = b.input("vec_scale_u", 8)?;
     let dma_rowoff = b.input("dma_rowoff", 16)?;
     let dma_rdata = b.input("dma_rdata", bus)?;
+    // Runtime sequence position of the first NEW token in this forward pass
+    // (doc §4.4): RoPE rotates at `(row + compile-time pos + pos_offset) mod
+    // 2^16` and the softmax KV-mask gates columns `>= pos_offset + m`. A
+    // single-pass run drives 0; the decode subroutine drives the token index.
+    let pos_offset = b.input("pos_offset", 16)?;
 
     // ---- self-test / harvest interfaces ----
     let colinv = b.input("colinv", pcols * cbw)?;
@@ -939,6 +944,17 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
     // dividend was pre-shifted by 54-33 = 21).
     let q33 = slc(&mut b, "v_q33", &div_q, 21, 54)?;
 
+    // FLAG_KV_MASK (Softmax/FlashSoftmax vec_flags[5]): the decode KV bound.
+    // A score column `j >= pos_offset + m` is an unpopulated KV-cache row, so
+    // its score is forced to i32::MIN (`neg32`) before the max/sum/exp steps —
+    // it then contributes ~0 attention weight and drops out. `m` is `v_m` (the
+    // uop's compiled query-row count, from `vec_m`), `pos_offset` the runtime
+    // port. Gated on the flag: with the flag clear (every pre-existing and
+    // standalone `LayerSpec::Softmax` op) the per-lane `kv_hit` is 0 and the
+    // datapath is bit-identical to before.
+    let kv_bound = b.add_u("v_kvbnd", &pos_offset, &v_m)?;
+    let kv_flag = slc(&mut b, "v_kvflg", &v_fl, 5, 6)?;
+
     let mut y_ss = Vec::with_capacity(lanes as usize);
     let mut y_silu = Vec::with_capacity(lanes as usize);
     let mut y_swi = Vec::with_capacity(lanes as usize);
@@ -967,7 +983,13 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
         let js_a = slc(&mut b, &format!("v_js_a{l}"), &j, 0, ab_rows)?;
         let x = sel_mux(&mut b, &format!("v_xw{l}"), &vrowc_words, &js_c)?;
         let in_n = b.lt_u(&format!("v_inn{l}"), &j, &v_n)?;
-        let xm = b.mux(&format!("v_xm{l}"), &in_n, &x, &neg32)?;
+        let xm_base = b.mux(&format!("v_xmb{l}"), &in_n, &x, &neg32)?;
+        // FLAG_KV_MASK: a decode KV-bound column (j >= pos_offset + m) is
+        // forced to neg32 (i32::MIN) so it drops out of the row max/sum.
+        let kv_lt = b.lt_u(&format!("v_kplt{l}"), &j, &kv_bound)?;
+        let kv_ge = b.not_(&format!("v_kpg{l}"), &kv_lt)?;
+        let kv_hit = b.and_(&format!("v_kph{l}"), &kv_flag, &kv_ge)?;
+        let xm = b.mux(&format!("v_xm{l}"), &kv_hit, &neg32, &xm_base)?;
         xm_l.push(xm);
 
         // ScaleShift (A dst): y8 = clamp8(ashr(x, shift))
@@ -1059,7 +1081,12 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
         let rp_f34 = b.rom(&format!("v_rpf{l}"), 34, &freq_data, &rp_faddr)?;
         let rp_fhi = slc(&mut b, &format!("v_rpfi{l}"), &rp_f34, 16, 34)?; // 18
         let rp_flo = slc(&mut b, &format!("v_rpflo{l}"), &rp_f34, 0, 16)?; // 16
-        let rp_pos16 = b.add_u(&format!("v_rppos{l}"), &v_row, &v_pos16)?;
+        // Effective RoPE angle position: (row + compile-time pos + runtime
+        // pos_offset) mod 2^16. Two chained 16-bit adds == one mod-2^16 sum
+        // (modular addition is associative); with pos_offset = 0 this reduces
+        // to the single-pass (row + v_pos16) exactly as before.
+        let rp_rowpos = b.add_u(&format!("v_rppre{l}"), &v_row, &v_pos16)?;
+        let rp_pos16 = b.add_u(&format!("v_rppos{l}"), &rp_rowpos, &pos_offset)?;
         let rp_pos32 = b.zero_ext(&format!("v_rpps32{l}"), &rp_pos16, 32)?;
         let rp_flo32 = b.zero_ext(&format!("v_rpflo32{l}"), &rp_flo, 32)?;
         let rp_plo = b.mul_u(&format!("v_rpplo{l}"), &rp_pos32, &rp_flo32)?; // 32
@@ -1282,7 +1309,15 @@ pub fn build_core(ctx: &mut Context, cfg: &HwConfig) -> Result<()> {
         let f_gt = b.lt_u(&format!("v_2fgt{l}"), &c127_8, &f_e48)?; // == 128
         let f_p8 = b.mux(&format!("v_2fp8{l}"), &f_gt, &c127_8, &f_e48)?; // min(·,127)
         let f_p8z = b.zero_ext(&format!("v_2fp8z{l}"), &f_p8, 32)?;
-        p8_32.push(b.mux(&format!("v_2fp8m{l}"), &in_nf, &f_p8z, &z32)?);
+        // FLAG_KV_MASK: a decode KV-bound column (jf >= pos_offset + m)
+        // contributes 0 to the Flash row sum (its P8 weight is zeroed); the
+        // tile max (mx_chunk, built from the masked xm) already ignores it.
+        let kv_lt_f = b.lt_u(&format!("v_2kplt{l}"), &jf, &kv_bound)?;
+        let kv_ge_f = b.not_(&format!("v_2kpg{l}"), &kv_lt_f)?;
+        let kv_hit_f = b.and_(&format!("v_2kph{l}"), &kv_flag, &kv_ge_f)?;
+        let kv_pass_f = b.not_(&format!("v_2kpv{l}"), &kv_hit_f)?;
+        let in_kvf = b.and_(&format!("v_2ikv{l}"), &in_nf, &kv_pass_f)?;
+        p8_32.push(b.mux(&format!("v_2fp8m{l}"), &in_kvf, &f_p8z, &z32)?);
 
         // FlashNormalize P3: y8 = clamp8(((sext64(O)·zext64(q33)) >> 16 +
         // 64) >> (7 + o_shift)) — the fast path's ScaleShift(o_shift) domain.
