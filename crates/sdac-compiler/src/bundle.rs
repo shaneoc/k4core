@@ -941,7 +941,7 @@ mod tests {
         h.run_single_pass(0, back.subroutines[1].start_pc, 1_000_000)
             .expect("single pass");
 
-        let golden = golden_run(&back.program, &back.plan, &back.ext_image).expect("golden");
+        let golden = golden_run(&back.program, &back.plan, &back.ext_image, 0).expect("golden");
         let out = back
             .program
             .tensor(back.program.output())

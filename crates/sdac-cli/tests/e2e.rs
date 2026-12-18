@@ -501,7 +501,7 @@ fn design_compile_verify_serve_gguf_real_weights() {
 
     // The in-process golden on the bundle's staged image.
     let bundle = sdac_compiler::bundle::Bundle::from_file(&bin).expect("load bundle");
-    let golden = sdac_compiler::golden_run(&bundle.program, &bundle.plan, &bundle.ext_image)
+    let golden = sdac_compiler::golden_run(&bundle.program, &bundle.plan, &bundle.ext_image, 0)
         .expect("golden");
     assert_eq!(got.len(), golden.len(), "output length");
     for (i, (g, w)) in got.iter().zip(golden.iter()).enumerate() {
