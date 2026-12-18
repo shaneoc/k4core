@@ -136,6 +136,13 @@ impl Region {
 pub struct TensorPlan {
     pub regions: Vec<Region>,
     pub total_bytes: u32,
+    /// The persistent KV/state front block: `[state_block_base,
+    /// state_block_end)` covers exactly the persistent tensors' regions
+    /// (contiguous, at the FRONT of `ext`). Empty — `base == end == 0` —
+    /// for a single-pass plan with no persistent tensors. The golden
+    /// write-guards cached runs to this range (doc §5.2).
+    pub state_block_base: u32,
+    pub state_block_end: u32,
 }
 
 impl TensorPlan {
@@ -148,17 +155,23 @@ impl TensorPlan {
 
 /// Build the off-chip plan for `program` on `cfg` (doc §5.2).
 ///
-/// Region assignment, in tensor-id order (deterministic addresses):
-/// - the model input: `Dense` (A-loaded per m-tile);
-/// - every weight tensor: `Dense` for a single consumer, `HeadSliced` when
-///   several matmuls consume head slices of it (FusedAttention);
-/// - every other A8 tensor: `ASlot` (A-store eviction / A→W re-pack /
-///   pass-B re-load / A8 final output);
-/// - every C-domain tensor with `cols > pe_cols`, and the C-domain model
-///   output: `CSlot` (strip-stored by the producer matmul, C-loaded per
-///   strip by the strip-scheduled vector ops). The remaining C tensors
-///   (live, `cols <= pe_cols`) never leave their C banks — there is no
-///   region for them.
+/// Region assignment:
+/// - the persistent KV/state tensors (a cached `lower_cached` program):
+///   the contiguous FRONT block, in tensor-id order — step-invariant
+///   `ext_addr`, sized only by `max_seq_len`/`d_h`/`heads`/`kv_heads`,
+///   never by `m`; `[state_block_base, state_block_end)` records the
+///   block for the golden write-guard;
+/// - then, in tensor-id order (deterministic addresses):
+///   - the model input: `Dense` (A-loaded per m-tile);
+///   - every weight tensor: `Dense` for a single consumer, `HeadSliced` when
+///     several matmuls consume head slices of it (FusedAttention);
+///   - every other A8 tensor: `ASlot` (A-store eviction / A→W re-pack /
+///     pass-B re-load / A8 final output);
+///   - every C-domain tensor with `cols > pe_cols`, and the C-domain model
+///     output: `CSlot` (strip-stored by the producer matmul, C-loaded per
+///     strip by the strip-scheduled vector ops). The remaining C tensors
+///     (live, `cols <= pe_cols`) never leave their C banks — there is no
+///     region for them.
 pub fn build_plan(program: &Program, cfg: &HwConfig) -> Result<TensorPlan> {
     let mut regions: Vec<Region> = Vec::new();
     let mut total: u64 = 0;
@@ -172,7 +185,42 @@ pub fn build_plan(program: &Program, cfg: &HwConfig) -> Result<TensorPlan> {
         Ok(())
     };
 
+    // The persistent front block: the cached run's KV/state regions,
+    // contiguous at the front of `ext` (A-store rows: beat-padded pitch).
+    let state_block_base = total as u32;
     for t in &program.tensors {
+        if !t.persistent {
+            continue;
+        }
+        ensure!(
+            t.domain == crate::program::Domain::A8,
+            "persistent tensor `{}` must be an A8 tensor",
+            t.name
+        );
+        ensure!(
+            t.id != program.input() && t.id != program.output(),
+            "persistent tensor `{}` cannot be the model input/output",
+            t.name
+        );
+        push(
+            &mut regions,
+            &mut total,
+            Region {
+                tensor: t.id,
+                ext_addr: 0,
+                rows: t.rows,
+                cols: t.cols,
+                stride: beat_pad(cfg, t.cols),
+                layout: RegionLayout::ASlot,
+            },
+        )?;
+    }
+    let state_block_end = ((total + 3) & !3) as u32;
+
+    for t in &program.tensors {
+        if t.persistent {
+            continue;
+        }
         let is_input = t.id == program.input();
         let is_output = t.id == program.output();
         match (is_input, t.domain, is_output) {
@@ -269,15 +317,26 @@ pub fn build_plan(program: &Program, cfg: &HwConfig) -> Result<TensorPlan> {
         }
     }
 
-    if regions
-        .iter()
-        .any(|r| r.ext_addr == 0 && r.tensor != program.input())
-    {
-        bail!("plan: overlapping region base 0");
+    // The regions are laid out sequentially by `push` (disjoint, aligned
+    // bases); the overlap guard catches a layout bug where two regions
+    // would share bytes.
+    for (i, a) in regions.iter().enumerate() {
+        for b in regions[i + 1..].iter() {
+            let (a0, a1) = (a.ext_addr, a.ext_addr + a.size());
+            let (b0, b1) = (b.ext_addr, b.ext_addr + b.size());
+            ensure!(
+                a1 <= b0 || b1 <= a0,
+                "plan: regions {} and {} overlap",
+                a.tensor,
+                b.tensor
+            );
+        }
     }
     Ok(TensorPlan {
         regions,
         total_bytes: total as u32,
+        state_block_base,
+        state_block_end,
     })
 }
 
@@ -354,4 +413,112 @@ pub fn packed_col_byte_off(col: u32, precision: Precision) -> Result<u32> {
         precision.weight_bits()
     );
     Ok((bits / 8) as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::program::{Domain, PrimOp, Tensor};
+    use sdac_ir::HwConfig;
+
+    fn cfg() -> HwConfig {
+        HwConfig {
+            model: "plan-test".into(),
+            tech: "t".into(),
+            pe_rows: 8,
+            pe_cols: 8,
+            precision: Precision::Int8,
+            weight_sram_kb: 1,
+            act_sram_kb: 1,
+            acc_sram_kb: 1,
+            dma_bus_bits: 64,
+            vector_lanes: 8,
+            fifo_depth: 16,
+            spare_pe_cols: 1,
+            spare_sram_rows: 1,
+            dse: Default::default(),
+        }
+    }
+
+    /// input(0) + weight(1) + A8 output(2) + two persistent A8 regions
+    /// (3: 16x8 KV-cache-shaped, 4: 8x8 state-shaped). Ops stay empty —
+    /// the plan only walks the tensor table (and the matmul consumers for
+    /// the weight layout).
+    fn cached_program(persistent: bool) -> Program {
+        let mut tensors = vec![
+            Tensor::new(0, "x", 8, 8, 8, Domain::A8),
+            Tensor::new(1, "w", 8, 8, 8, Domain::W),
+            Tensor::new(2, "y", 8, 8, 8, Domain::A8),
+        ];
+        let mut kv = Tensor::new(3, "kv", 16, 8, 8, Domain::A8);
+        let mut st = Tensor::new(4, "state", 8, 8, 8, Domain::A8);
+        if persistent {
+            kv = kv.with_persistent();
+            st = st.with_persistent();
+        }
+        tensors.push(kv);
+        tensors.push(st);
+        Program::single("cached", 7, tensors, Vec::<PrimOp>::new(), 0, 2)
+    }
+
+    #[test]
+    fn persistent_front_block() {
+        let c = cfg();
+        let p = cached_program(true);
+        let plan = build_plan(&p, &c).expect("plans");
+        // The two persistent regions (16x8 and 8x8, beat-padded 8-byte
+        // rows) are the contiguous front block: [0, 128) and [128, 192).
+        assert_eq!(plan.state_block_base, 0);
+        assert_eq!(plan.state_block_end, 192);
+        let kv = plan.region(3).expect("kv region");
+        let st = plan.region(4).expect("state region");
+        assert_eq!(kv.ext_addr, 0);
+        assert_eq!(st.ext_addr, 128);
+        assert_eq!(kv.stride, 8, "beat-padded 8-byte row");
+        // Everything else sits behind the block, in tensor-id order.
+        for id in [0u32, 1, 2] {
+            let r = plan.region(id).expect("region");
+            assert!(
+                r.ext_addr >= plan.state_block_end,
+                "tensor {id} at {} is inside the state block",
+                r.ext_addr
+            );
+        }
+        let x = plan.region(0).expect("input region");
+        let w = plan.region(1).expect("weight region");
+        let y = plan.region(2).expect("output region");
+        assert_eq!(x.ext_addr, 192);
+        assert_eq!(w.ext_addr, x.ext_addr + x.size());
+        assert_eq!(y.ext_addr, w.ext_addr + w.size());
+    }
+
+    #[test]
+    fn single_pass_plan_has_no_state_block() {
+        let c = cfg();
+        let p = cached_program(false);
+        let plan = build_plan(&p, &c).expect("plans");
+        assert_eq!(plan.state_block_base, 0);
+        assert_eq!(plan.state_block_end, 0);
+        // The input is the first region (ext_addr 0), as before the front
+        // block existed.
+        assert_eq!(plan.region(0).expect("input").ext_addr, 0);
+    }
+
+    #[test]
+    fn persistent_must_be_a8() {
+        let c = cfg();
+        let mut p = cached_program(true);
+        p.tensors[3].domain = Domain::C;
+        let err = build_plan(&p, &c).expect_err("must bail").to_string();
+        assert!(err.contains("must be an A8 tensor"), "{err}");
+    }
+
+    #[test]
+    fn persistent_cannot_be_io() {
+        let c = cfg();
+        let mut p = cached_program(true);
+        p.tensors[0].persistent = true; // the input
+        let err = build_plan(&p, &c).expect_err("must bail").to_string();
+        assert!(err.contains("cannot be the model input/output"), "{err}");
+    }
 }

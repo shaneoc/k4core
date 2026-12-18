@@ -29,6 +29,14 @@ pub struct Tensor {
     pub cols: u32,
     pub bits: u32,
     pub domain: Domain,
+    /// The tensor is a persistent KV-cache / GDN-state region of a cached
+    /// (`lower_cached`) program: the plan allocates it in the contiguous
+    /// FRONT block of `ext` (step-invariant `ext_addr`; its size depends
+    /// only on `max_seq_len`/`d_h`/`heads`/`kv_heads`, never on `m`), and
+    /// the golden write-guards cached runs to
+    /// `[state_block_base, state_block_end)`. Always `false` for the
+    /// single-pass `lower()`.
+    pub persistent: bool,
 }
 
 impl Tensor {
@@ -47,7 +55,18 @@ impl Tensor {
             cols,
             bits,
             domain,
+            persistent: false,
         }
+    }
+
+    /// Mark the tensor persistent (the cached run's KV-cache / GDN-state
+    /// regions — see [`Tensor::persistent`]).
+    // Used by `lower_cached` (the cached-decode increment); until then the
+    // lib target has no caller (the plan tests exercise it under cfg(test)).
+    #[allow(dead_code)]
+    pub(crate) fn with_persistent(mut self) -> Self {
+        self.persistent = true;
+        self
     }
 }
 

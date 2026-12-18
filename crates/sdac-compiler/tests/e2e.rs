@@ -757,6 +757,7 @@ fn stream_base() -> (Vec<Tensor>, Vec<PrimOp>) {
                 cols: 8,
                 bits: 8,
                 domain: Domain::A8,
+                persistent: false,
             },
             Tensor {
                 id: 1,
@@ -765,6 +766,7 @@ fn stream_base() -> (Vec<Tensor>, Vec<PrimOp>) {
                 cols: 8,
                 bits: 8,
                 domain: Domain::W,
+                persistent: false,
             },
             Tensor {
                 id: 2,
@@ -773,6 +775,7 @@ fn stream_base() -> (Vec<Tensor>, Vec<PrimOp>) {
                 cols: 8,
                 bits: 32,
                 domain: Domain::C,
+                persistent: false,
             },
             Tensor {
                 id: 3,
@@ -781,6 +784,7 @@ fn stream_base() -> (Vec<Tensor>, Vec<PrimOp>) {
                 cols: 8,
                 bits: 8,
                 domain: Domain::A8,
+                persistent: false,
             },
             Tensor {
                 id: 4,
@@ -789,6 +793,7 @@ fn stream_base() -> (Vec<Tensor>, Vec<PrimOp>) {
                 cols: 8,
                 bits: 8,
                 domain: Domain::C,
+                persistent: false,
             },
         ],
         vec![
@@ -837,6 +842,7 @@ fn e2e_sub_bit_exact() -> Result<()> {
             cols: 8,
             bits: 8,
             domain: Domain::W,
+            persistent: false,
         },
         Tensor {
             id: 6,
@@ -845,6 +851,7 @@ fn e2e_sub_bit_exact() -> Result<()> {
             cols: 8,
             bits: 32,
             domain: Domain::C,
+            persistent: false,
         },
         Tensor {
             id: 7,
@@ -853,6 +860,7 @@ fn e2e_sub_bit_exact() -> Result<()> {
             cols: 8,
             bits: 8,
             domain: Domain::A8,
+            persistent: false,
         },
     ]);
     ops.push(PrimOp::MatMul(MatMul {
@@ -956,6 +964,7 @@ fn e2e_conv1d_bit_exact() -> Result<()> {
             cols: 8,
             bits: 8,
             domain: Domain::W,
+            persistent: false,
         },
         Tensor {
             id: 6,
@@ -964,6 +973,7 @@ fn e2e_conv1d_bit_exact() -> Result<()> {
             cols: 8,
             bits: 8,
             domain: Domain::C,
+            persistent: false,
         },
     ]);
     ops.push(PrimOp::Vec(VecOp {
@@ -1001,6 +1011,7 @@ fn e2e_conv1d_k1_inplace_bit_exact() -> Result<()> {
         cols: 8,
         bits: 8,
         domain: Domain::W,
+        persistent: false,
     });
     ops.push(PrimOp::Vec(VecOp {
         kind: VecKind::Conv1D,
