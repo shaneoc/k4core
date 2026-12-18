@@ -149,25 +149,101 @@ pub enum PrimOp {
     },
 }
 
-/// A lowered model: the tensor list, the flat op list, and the model's
-/// input/output tensor ids. `seed` is the model seed (weight generation).
+/// One named subroutine: a flat op list with its own input/output tensor
+/// ids. A single-pass model lowers to one `"main"` subroutine; a cached
+/// model (`lower_cached`) lowers to `["prefill", "decode"]`. The scheduler
+/// emits each subroutine as a HALT-terminated ROM segment and records its
+/// `start_pc`, so the harness enters it with `start_at` without a reset
+/// (doc §4.4). All subroutines of one `Program` share its single tensor
+/// table — weights are model-level and created once, so prefill and decode
+/// must reference the same weight tensor ids (the weight-seed invariant).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Program {
-    pub model: String,
-    pub seed: u64,
-    pub tensors: Vec<Tensor>,
+pub struct Subroutine {
+    pub name: String,
     pub ops: Vec<PrimOp>,
     pub input: u32,
     pub output: u32,
 }
 
+/// A lowered model: the tensor list and the named subroutines. `seed` is the
+/// model seed (weight generation).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Program {
+    pub model: String,
+    pub seed: u64,
+    pub tensors: Vec<Tensor>,
+    pub subroutines: Vec<Subroutine>,
+}
+
 impl Program {
+    /// A single-subroutine program — the common case, one `"main"`
+    /// subroutine. Cached programs carry `["prefill", "decode"]` and are
+    /// built from the struct directly.
+    pub fn single(
+        model: &str,
+        seed: u64,
+        tensors: Vec<Tensor>,
+        ops: Vec<PrimOp>,
+        input: u32,
+        output: u32,
+    ) -> Self {
+        Program {
+            model: model.into(),
+            seed,
+            tensors,
+            subroutines: vec![Subroutine {
+                name: "main".into(),
+                ops,
+                input,
+                output,
+            }],
+        }
+    }
+
     /// The tensor with `id`, or an error (lowering assigns ids
     /// 0..tensors.len(), so this is a bounds check).
     pub fn tensor(&self, id: u32) -> anyhow::Result<&Tensor> {
         self.tensors
             .get(id as usize)
             .ok_or_else(|| anyhow::anyhow!("program tensor id {id} out of range"))
+    }
+
+    /// The first subroutine. A single-pass `Program` has exactly one
+    /// (`"main"`); this is the single-pass compatibility accessor. A cached
+    /// `Program` carries `["prefill", "decode"]` and its consumers address
+    /// the subroutines explicitly, never via `main`.
+    ///
+    /// # Panics
+    /// If `subroutines` is empty — an invariant every lowering maintains by
+    /// construction.
+    pub fn main(&self) -> &Subroutine {
+        &self.subroutines[0]
+    }
+
+    /// Mutable `main` (see `main`).
+    pub fn main_mut(&mut self) -> &mut Subroutine {
+        &mut self.subroutines[0]
+    }
+
+    /// The first subroutine's op list (single-pass compatibility).
+    pub fn ops(&self) -> &[PrimOp] {
+        &self.main().ops
+    }
+
+    /// Mutable access to the first subroutine's op list (single-pass
+    /// compatibility; used by the scheduler/lowering tests that patch ops).
+    pub fn ops_mut(&mut self) -> &mut Vec<PrimOp> {
+        &mut self.main_mut().ops
+    }
+
+    /// The first subroutine's input tensor id (single-pass compatibility).
+    pub fn input(&self) -> u32 {
+        self.main().input
+    }
+
+    /// The first subroutine's output tensor id (single-pass compatibility).
+    pub fn output(&self) -> u32 {
+        self.main().output
     }
 }
 

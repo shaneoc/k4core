@@ -516,7 +516,7 @@ pub fn schedule(program: &Program, plan: &TensorPlan, cfg: &HwConfig) -> Result<
     let mut s = Ctx::new(program, plan, cfg);
     s.uops.push(MicroOp::self_test());
     s.uops.push(MicroOp::harvest());
-    for (i, op) in program.ops.iter().enumerate() {
+    for (i, op) in program.ops().iter().enumerate() {
         match op {
             PrimOp::MatMul(mm) => s.matmul(i, mm)?,
             PrimOp::Vec(v) => s.vec(i, v)?,
@@ -537,14 +537,14 @@ impl<'a> Ctx<'a> {
     fn new(program: &'a Program, plan: &'a TensorPlan, cfg: &'a HwConfig) -> Self {
         let n = program.tensors.len();
         let mut ext_written = vec![false; n];
-        ext_written[program.input as usize] = true;
+        ext_written[program.input() as usize] = true;
         for t in &program.tensors {
             if t.domain == Domain::W {
                 ext_written[t.id as usize] = true;
             }
         }
         let mut last_use = vec![0usize; n];
-        for (i, op) in program.ops.iter().enumerate() {
+        for (i, op) in program.ops().iter().enumerate() {
             match op {
                 PrimOp::MatMul(mm) => {
                     last_use[mm.a as usize] = i;
@@ -1301,7 +1301,7 @@ impl<'a> Ctx<'a> {
                         n_cols as u16,
                         cr.stride as u16,
                     ));
-                    if mm.c == p.output {
+                    if mm.c == p.output() {
                         self.output_c_stored = true;
                     }
                 }
@@ -1576,8 +1576,8 @@ impl<'a> Ctx<'a> {
         // slot, a produced stream) carries real data and is read directly.
         let top_produced: std::collections::HashSet<u32> = {
             let mut s: std::collections::HashSet<u32> = std::collections::HashSet::new();
-            s.insert(self.program.input);
-            for op in &self.program.ops {
+            s.insert(self.program.input());
+            for op in self.program.ops() {
                 match op {
                     PrimOp::MatMul(mm) => {
                         s.insert(mm.c);
@@ -2556,7 +2556,7 @@ impl<'a> Ctx<'a> {
         // full region here — unconditionally, at the head's last query
         // tile (the next flash op of another o8, or none) — so the ext
         // image is exact before pass B.
-        let next_flash = self.program.ops[i + 1..].iter().find_map(|op| match op {
+        let next_flash = self.program.ops()[i + 1..].iter().find_map(|op| match op {
             PrimOp::Vec(w) if matches!(w.kind, VecKind::FlashSoftmax | VecKind::FlashNormalize) => {
                 Some(w.out)
             }
@@ -2740,7 +2740,7 @@ impl<'a> Ctx<'a> {
         // finalize full-region C-store must not repeat it: the C bank holds
         // one strip at a time, and a store wider than `pe_cols` would read
         // past the bank row (doc §5.2).
-        if v.out == self.program.output {
+        if v.out == self.program.output() {
             self.output_c_stored = true;
         }
         Ok(())
@@ -2984,7 +2984,7 @@ impl<'a> Ctx<'a> {
         // finalize full-region C-store must not repeat it: the C bank holds
         // one strip at a time, and a store wider than `pe_cols` would read
         // past the bank row (doc §5.2).
-        if v.out == self.program.output {
+        if v.out == self.program.output() {
             self.output_c_stored = true;
         }
         Ok(())
@@ -3312,7 +3312,7 @@ impl<'a> Ctx<'a> {
         // The strip stores above already staged the whole region, so the
         // finalize full-region C-store must not repeat it (the C bank
         // holds one strip at a time; doc §5.2).
-        if v.out == self.program.output {
+        if v.out == self.program.output() {
             self.output_c_stored = true;
         }
         Ok(())
@@ -3473,7 +3473,7 @@ impl<'a> Ctx<'a> {
     /// (A-store for an A8 output; C-store for a C output — by its matmul
     /// when produced there, here when produced by a vector op), then HALT.
     fn finalize(&mut self) -> Result<()> {
-        let out = self.program.output;
+        let out = self.program.output();
         match self.program.tensor(out)?.domain {
             Domain::A8 => {
                 if !self.ext_written[out as usize] {
@@ -3769,7 +3769,7 @@ mod tests {
         assert_eq!(comp.flags, 1, "zero_acc on the first write");
         // The C store goes to the CSlot region (stride 32 at bus=64).
         let store = &s.uops[5];
-        let c_region = _plan.region(p.output).expect("output region");
+        let c_region = _plan.region(p.output()).expect("output region");
         assert_eq!(store.ext_addr, c_region.ext_addr);
         assert_eq!(c_region.stride, 32, "c_slot at bus=64");
     }
@@ -3998,14 +3998,7 @@ mod tests {
             v(VecKind::Silu, 4, 4),
             v(VecKind::RmsNorm, 5, 5),
         ];
-        let program = Program {
-            model: "pressure".into(),
-            seed: 7,
-            tensors,
-            ops,
-            input: 0,
-            output: 4,
-        };
+        let program = Program::single("pressure", 7, tensors, ops, 0, 4);
         let plan = build_plan(&program, &e2e_cfg()).expect("plan");
         (program, plan)
     }
@@ -4031,7 +4024,7 @@ mod tests {
         let (mut program, plan) = live_c_pressure_program();
         // Replace op 2 (the third matmul) with a Transpose c1 -> c3:
         // dst must be disjoint from src (C0) — C0 holds live c0 -> bail.
-        program.ops[2] = PrimOp::Vec(VecOp {
+        program.ops_mut()[2] = PrimOp::Vec(VecOp {
             kind: VecKind::Transpose,
             in1: 5,
             in2: NO_TENSOR,
@@ -4169,14 +4162,7 @@ mod tests {
                 }));
             }
         }
-        let program = Program {
-            model: "twostream".into(),
-            seed: 7,
-            tensors,
-            ops,
-            input: 0,
-            output,
-        };
+        let program = Program::single("twostream", 7, tensors, ops, 0, output);
         let plan = build_plan(&program, &e2e_cfg()).expect("plan");
         (program, plan)
     }
@@ -4212,7 +4198,7 @@ mod tests {
     fn scale_schedule_in_place_c_bank() {
         // Output = Scale(x8c, u = 200): in place on the C stream.
         let (mut program, plan) = two_stream_program(None, 7);
-        program.ops.push(PrimOp::Vec(VecOp {
+        program.ops_mut().push(PrimOp::Vec(VecOp {
             kind: VecKind::Scale,
             in1: 7,
             in2: NO_TENSOR,
@@ -4282,7 +4268,7 @@ mod tests {
     fn conv1d_schedule_in_place_k1() {
         // In place: the Conv1D writes the x stream (output = x8c).
         let (mut program, plan) = two_stream_program(Some(1), 7);
-        match program.ops.last_mut().expect("the Conv1D") {
+        match program.ops_mut().last_mut().expect("the Conv1D") {
             PrimOp::Vec(v) => v.out = 7,
             _ => panic!("the last op is the Conv1D"),
         }
@@ -4420,7 +4406,7 @@ mod tests {
         );
         // The loop carries the four (m, d_h) streams.
         let streams = p
-            .ops
+            .ops()
             .iter()
             .find_map(|op| match op {
                 PrimOp::Loop { streams, .. } => Some(streams.clone()),

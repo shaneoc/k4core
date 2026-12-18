@@ -76,7 +76,7 @@ fn schedule_on(graph: &sdac_ir::ModelGraph, cfg: &HwConfig, label: &str) {
         .unwrap_or_else(|e| panic!("{file} on {label}: schedule failed: {e}"));
     assert!(!sched.uops.is_empty(), "{file} on {label}: no uops");
     assert!(sched.est_cycles > 0, "{file} on {label}: est_cycles is 0");
-    plan.region(p.output)
+    plan.region(p.output())
         .expect("{file} on {label}: model output is staged off-chip");
 }
 

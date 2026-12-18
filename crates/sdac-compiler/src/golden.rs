@@ -67,10 +67,10 @@ pub fn run_all(program: &Program, plan: &TensorPlan, ext: &[u8]) -> Result<Vec<O
 
     // Model input: the staged input region (the seeded Int8 draws for a
     // `fill_ext` image, the bundle embeddings otherwise).
-    let in_t = program.tensor(program.input)?;
+    let in_t = program.tensor(program.input())?;
     data[in_t.id as usize] = Some(input_from_ext(program, plan, ext)?);
 
-    for (i, op) in program.ops.iter().enumerate() {
+    for (i, op) in program.ops().iter().enumerate() {
         match op {
             PrimOp::MatMul(mm) => {
                 let a_t = program.tensor(mm.a)?;
@@ -236,9 +236,9 @@ pub fn run_all_seeded(program: &Program, cfg: &HwConfig) -> Result<Vec<Option<Ve
 
 /// Take the output tensor's values out of a finished `run_all` state.
 fn take_output(program: &Program, data: &mut [Option<Vec<i32>>]) -> Result<Vec<i32>> {
-    let out_t = program.tensor(program.output)?;
+    let out_t = program.tensor(program.output())?;
     let vals = data
-        .get_mut(program.output as usize)
+        .get_mut(program.output() as usize)
         .and_then(std::option::Option::take)
         .ok_or_else(|| anyhow::anyhow!("output tensor not produced"))?;
     Ok(vals
@@ -251,9 +251,9 @@ fn take_output(program: &Program, data: &mut [Option<Vec<i32>>]) -> Result<Vec<i
 /// `rows x cols` Int8 bytes at the region stride (what [`fill_ext`] and
 /// the CLI `stage_input` write).
 fn input_from_ext(program: &Program, plan: &TensorPlan, ext: &[u8]) -> Result<Vec<i32>> {
-    let in_t = program.tensor(program.input)?;
+    let in_t = program.tensor(program.input())?;
     let region = plan
-        .region(program.input)
+        .region(program.input())
         .ok_or_else(|| anyhow::anyhow!("plan has no input region"))?;
     let mut vals = Vec::with_capacity((in_t.rows * in_t.cols) as usize);
     for r in 0..in_t.rows {
@@ -720,7 +720,7 @@ pub fn weight_draw(program: &Program, i: usize, k: u32, n: u32, weight: Precisio
 /// consumes and [`Bundle::build`](crate::bundle::Bundle) snapshots as the
 /// embeddings).
 pub fn input_values(program: &Program) -> Result<Vec<i32>> {
-    let in_t = program.tensor(program.input)?;
+    let in_t = program.tensor(program.input())?;
     let mut rng = XorShift64::new(program.seed);
     let mut vals = Vec::with_capacity((in_t.rows * in_t.cols) as usize);
     for _ in 0..in_t.rows * in_t.cols {
@@ -733,9 +733,9 @@ pub fn input_values(program: &Program) -> Result<Vec<i32>> {
 /// weight regions (per-matmul draws, the same values the golden consumes).
 /// A/CSlot regions are left zero — the hardware stores them before reading.
 pub fn fill_ext(ext: &mut [u8], program: &Program, plan: &TensorPlan) -> Result<()> {
-    let in_t = program.tensor(program.input)?;
+    let in_t = program.tensor(program.input())?;
     let in_region = plan
-        .region(program.input)
+        .region(program.input())
         .ok_or_else(|| anyhow::anyhow!("plan has no input region"))?;
     let vals = input_values(program)?;
     let mut idx = 0usize;
@@ -751,7 +751,7 @@ pub fn fill_ext(ext: &mut [u8], program: &Program, plan: &TensorPlan) -> Result<
     let mut filled: Vec<(u32, u32)> = Vec::new(); // (tensor, b_off) blocks
     // Flattened pre-order: matmuls nested in loop bodies stage their W
     // blocks with their flattened (first-consumer) index.
-    for (i, op) in flatten_ops(&program.ops).iter().enumerate() {
+    for (i, op) in flatten_ops(program.ops()).iter().enumerate() {
         if let PrimOp::MatMul(mm) = op {
             let b_t = program.tensor(mm.b)?;
             if b_t.domain != Domain::W || filled.contains(&(mm.b, mm.b_off)) {
@@ -781,7 +781,7 @@ pub fn fill_ext(ext: &mut [u8], program: &Program, plan: &TensorPlan) -> Result<
     // Conv1D weights: a W tensor consumed only by vec ops is staged by
     // its first consumer (the same draw the golden interpreter uses).
     let mut vec_filled: Vec<u32> = Vec::new();
-    for op in flatten_ops(&program.ops).iter() {
+    for op in flatten_ops(program.ops()).iter() {
         let v = match op {
             PrimOp::Vec(v) if v.kind == VecKind::Conv1D => v,
             _ => continue,
@@ -816,7 +816,7 @@ pub fn fill_ext(ext: &mut [u8], program: &Program, plan: &TensorPlan) -> Result<
 fn vec_weight_draw(program: &Program, tensor: u32) -> Result<Vec<i32>> {
     let w_t = program.tensor(tensor)?;
     let mut first_vec: Option<usize> = None;
-    for (i, op) in flatten_ops(&program.ops).iter().enumerate() {
+    for (i, op) in flatten_ops(program.ops()).iter().enumerate() {
         match op {
             PrimOp::MatMul(mm) if mm.b == tensor => bail!(
                 "weight tensor {tensor}: consumed by both a matmul (op {i}) \
@@ -1203,14 +1203,7 @@ mod tests {
                 pos: 0,
             }),
         ]);
-        let p = Program {
-            model: "sub".into(),
-            seed: 7,
-            tensors,
-            ops,
-            input: 0,
-            output: 7,
-        };
+        let p = Program::single("sub", 7, tensors, ops, 0, 7);
         let got = run_seeded(&p, &cfg()).expect("runs");
         let x8 = stream_x8(&p);
         // Ops: 0 mm, 1 SS, 2 Extend, 3 mm, 4 SS, 5 Sub — the second
@@ -1245,14 +1238,7 @@ mod tests {
                 out_bits: 8,
                 pos: 0,
             }));
-            let p = Program {
-                model: "scale".into(),
-                seed: 7,
-                tensors,
-                ops,
-                input: 0,
-                output: 4,
-            };
+            let p = Program::single("scale", 7, tensors, ops, 0, 4);
             let got = run_seeded(&p, &cfg()).expect("runs");
             let x8c = stream_x8(&p);
             let want: Vec<i32> = x8c.iter().map(|v| fp::scale8(*v, u)).collect();
@@ -1288,14 +1274,7 @@ mod tests {
                 out_bits: 8,
                 pos: 0,
             }));
-            let p = Program {
-                model: "conv1d".into(),
-                seed: 7,
-                tensors,
-                ops,
-                input: 0,
-                output: out,
-            };
+            let p = Program::single("conv1d", 7, tensors, ops, 0, out);
             let got = run_seeded(&p, &cfg()).expect("runs");
             let x8c = stream_x8(&p);
             // Ops: 0 mm, 1 SS, 2 Extend, 3 Conv1D — the weight draw is
@@ -1339,7 +1318,7 @@ mod tests {
         let u = ((g8 + 128) & 0x7F) as u8;
         // The flattened index of the first matmul that stages each weight
         // block (the same draw `fill_ext` writes).
-        let flat = flatten_ops(&p.ops);
+        let flat = flatten_ops(p.ops());
         let first_idx = |bname: &str, b_off: u32| -> usize {
             flat.iter()
                 .enumerate()

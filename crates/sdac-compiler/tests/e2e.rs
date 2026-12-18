@@ -94,16 +94,16 @@ fn run_model_with(
     Ok((h, p, sched))
 }
 
-/// Assert the off-chip region of `p.output` matches the golden values.
+/// Assert the off-chip region of `p.output()` matches the golden values.
 /// C-domain outputs are i32 words (c-slot row pitch, beat-aligned per
 /// n-strip slots when n > pe_cols); A8 outputs are i8 bytes (a-slot row
 /// pitch, first `cols` bytes per row). [`Region::elem_off`] resolves both.
 fn check_output(h: &Harness, p: &Program, c: &HwConfig, golden: &[i32]) -> Result<()> {
     let plan = build_plan(p, c).expect("plans");
     let region = plan
-        .region(p.output)
+        .region(p.output())
         .expect("the output is staged off-chip");
-    let out = p.tensor(p.output)?;
+    let out = p.tensor(p.output())?;
     let mut idx = 0usize;
     for r in 0..out.rows {
         for cc in 0..out.cols {
@@ -902,14 +902,7 @@ fn e2e_sub_bit_exact() -> Result<()> {
         out_bits: 8,
         pos: 0,
     }));
-    let p = Program {
-        model: "e2e-sub".into(),
-        seed: 7,
-        tensors,
-        ops,
-        input: 0,
-        output: 7,
-    };
+    let p = Program::single("e2e-sub", 7, tensors, ops, 0, 7);
     let (h, _s) = run_program(&p, &cfg())?;
     let golden = golden_run_seeded(&p, &cfg())?;
     check_output(&h, &p, &cfg(), &golden)
@@ -937,14 +930,7 @@ fn e2e_scale_bit_exact() -> Result<()> {
         out_bits: 8,
         pos: 0,
     }));
-    let p = Program {
-        model: "e2e-scale".into(),
-        seed: 7,
-        tensors,
-        ops,
-        input: 0,
-        output: 4,
-    };
+    let p = Program::single("e2e-scale", 7, tensors, ops, 0, 4);
     let (h, s) = run_program(&p, &cfg())?;
     // The factor rides scale_u; the shift slot stays 0.
     let sc = s
@@ -999,14 +985,7 @@ fn e2e_conv1d_bit_exact() -> Result<()> {
         out_bits: 8,
         pos: 0,
     }));
-    let p = Program {
-        model: "e2e-conv1d".into(),
-        seed: 7,
-        tensors,
-        ops,
-        input: 0,
-        output: 6,
-    };
+    let p = Program::single("e2e-conv1d", 7, tensors, ops, 0, 6);
     let (h, _s) = run_program(&p, &cfg())?;
     let golden = golden_run_seeded(&p, &cfg())?;
     check_output(&h, &p, &cfg(), &golden)
@@ -1042,14 +1021,7 @@ fn e2e_conv1d_k1_inplace_bit_exact() -> Result<()> {
         out_bits: 8,
         pos: 0,
     }));
-    let p = Program {
-        model: "e2e-conv1d-k1".into(),
-        seed: 7,
-        tensors,
-        ops,
-        input: 0,
-        output: 4,
-    };
+    let p = Program::single("e2e-conv1d-k1", 7, tensors, ops, 0, 4);
     let (h, s) = run_program(&p, &cfg())?;
     let cv = s
         .uops
@@ -1068,7 +1040,7 @@ fn e2e_input_draw_matches_golden_convention() {
     let (p, plan) = program_of(vec![mm(8, 8, 8)]);
     let mut ext = vec![0u8; plan.total_bytes as usize];
     fill_ext(&mut ext, &p, &plan).expect("fills");
-    let region = plan.region(p.input).expect("input region");
+    let region = plan.region(p.input()).expect("input region");
     let mut rng = XorShift64::new(p.seed);
     for r in 0..8u32 {
         for c in 0..8u32 {

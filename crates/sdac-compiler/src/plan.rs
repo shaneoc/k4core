@@ -173,8 +173,8 @@ pub fn build_plan(program: &Program, cfg: &HwConfig) -> Result<TensorPlan> {
     };
 
     for t in &program.tensors {
-        let is_input = t.id == program.input;
-        let is_output = t.id == program.output;
+        let is_input = t.id == program.input();
+        let is_output = t.id == program.output();
         match (is_input, t.domain, is_output) {
             (true, _, _) => {
                 push(
@@ -271,7 +271,7 @@ pub fn build_plan(program: &Program, cfg: &HwConfig) -> Result<TensorPlan> {
 
     if regions
         .iter()
-        .any(|r| r.ext_addr == 0 && r.tensor != program.input)
+        .any(|r| r.ext_addr == 0 && r.tensor != program.input())
     {
         bail!("plan: overlapping region base 0");
     }
@@ -286,7 +286,7 @@ pub fn build_plan(program: &Program, cfg: &HwConfig) -> Result<TensorPlan> {
 /// `Dense` otherwise.
 fn weight_layout(program: &Program, id: u32) -> RegionLayout {
     let mut consumers: Vec<(u32, u32, u32)> = Vec::new(); // (b_off, k, n)
-    for op in crate::program::flatten_ops(&program.ops) {
+    for op in crate::program::flatten_ops(program.ops()) {
         if let crate::program::PrimOp::MatMul(mm) = op {
             if mm.b == id {
                 consumers.push((mm.b_off, mm.k, mm.n));
@@ -322,7 +322,7 @@ fn weight_layout(program: &Program, id: u32) -> RegionLayout {
 /// off-chip block could only hold one packing.
 pub fn weight_precisions(program: &Program) -> Result<Vec<Precision>> {
     let mut out = vec![Precision::Int8; program.tensors.len()];
-    for op in crate::program::flatten_ops(&program.ops) {
+    for op in crate::program::flatten_ops(program.ops()) {
         if let crate::program::PrimOp::MatMul(mm) = op {
             let slot = out
                 .get_mut(mm.b as usize)

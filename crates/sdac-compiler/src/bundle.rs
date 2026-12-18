@@ -316,7 +316,7 @@ impl Bundle {
         .verify(&cfg)?;
 
         // The embeddings: the recomputed input tensor's values.
-        let in_t = program.tensor(program.input)?;
+        let in_t = program.tensor(program.input())?;
         let emb = embeddings.ok_or_else(|| anyhow::anyhow!("bundle has no embeddings section"))?;
         ensure!(
             emb.len() == (in_t.rows * in_t.cols) as usize,
@@ -641,7 +641,7 @@ fn gguf_region_patches(
             // tensor coordinates: a column offset for the Q/K/V
             // projections, a row offset for the output projection).
             let mut offs: Vec<u32> = Vec::new();
-            for op in flatten_ops(&program.ops) {
+            for op in flatten_ops(program.ops()) {
                 if let PrimOp::MatMul(mm) = op {
                     if mm.b == tensor && !offs.contains(&mm.b_off) {
                         let (rows, cols) = region.w_load_shape(mm.b_off);
@@ -926,11 +926,11 @@ mod tests {
         let golden = golden_run(&back.program, &back.plan, &back.ext_image).expect("golden");
         let out = back
             .program
-            .tensor(back.program.output)
+            .tensor(back.program.output())
             .expect("output tensor");
         let region = back
             .plan
-            .region(back.program.output)
+            .region(back.program.output())
             .expect("output region");
         let mut idx = 0usize;
         for r in 0..out.rows {

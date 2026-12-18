@@ -466,7 +466,7 @@ fn cmd_compile(
     };
     bundle.to_file(out)?;
 
-    let out_t = bundle.program.tensor(bundle.program.output)?;
+    let out_t = bundle.program.tensor(bundle.program.output())?;
     println!(
         "compile `{}`{}: {} uops, {}-byte off-chip image, output {}x{} -> {}",
         graph.name,
@@ -538,10 +538,10 @@ fn run_bundle(
 /// Overwrite the input region with `vals` (rows*cols i8 bytes, row-major —
 /// the same addressing [`sdac_compiler::fill_ext`] stages it at).
 fn stage_input(h: &mut Harness, bundle: &Bundle, vals: &[u8]) -> Result<()> {
-    let in_t = bundle.program.tensor(bundle.program.input)?;
+    let in_t = bundle.program.tensor(bundle.program.input())?;
     let region = bundle
         .plan
-        .region(bundle.program.input)
+        .region(bundle.program.input())
         .ok_or_else(|| anyhow::anyhow!("plan has no input region"))?;
     let n = (in_t.rows * in_t.cols) as usize;
     ensure!(
@@ -568,7 +568,7 @@ fn read_output(
     program: &sdac_compiler::program::Program,
     plan: &sdac_compiler::plan::TensorPlan,
 ) -> Result<Vec<i32>> {
-    let out = program.output;
+    let out = program.output();
     let tensor = &program.tensors[out as usize];
     let (m, n) = (tensor.rows, tensor.cols);
     let region = plan
@@ -622,8 +622,8 @@ fn compare_output(got: &[i32], golden: &[i32], cols: u32) -> Result<()> {
 fn cmd_serve(bundle_path: &Path, backend_flag: Option<&str>, cap: u64) -> Result<()> {
     let bundle = Bundle::from_file(bundle_path)?;
     let backend = resolve_backend(backend_flag)?;
-    let in_t = bundle.program.tensor(bundle.program.input)?;
-    let out_t = bundle.program.tensor(bundle.program.output)?;
+    let in_t = bundle.program.tensor(bundle.program.input())?;
+    let out_t = bundle.program.tensor(bundle.program.output())?;
 
     eprintln!(
         "serve `{}`: {}x{} PEs, {} uops, input {}x{}, output {}x{} — ready (backend: {})",
@@ -714,7 +714,7 @@ fn cmd_verify(bundle_path: &Path, backend_flag: Option<&str>, cap: u64) -> Resul
     let sim_secs = t0.elapsed().as_secs_f64();
 
     // Bit-exact output check (hard error at the first divergence).
-    let out_t = bundle.program.tensor(bundle.program.output)?;
+    let out_t = bundle.program.tensor(bundle.program.output())?;
     compare_output(&got, &golden, out_t.cols)?;
 
     println!(

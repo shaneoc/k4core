@@ -453,14 +453,14 @@ pub fn lower(graph: &ModelGraph, cfg: &HwConfig) -> Result<Program> {
             graph.name
         );
     }
-    Ok(Program {
-        model: graph.name.clone(),
-        seed: graph.seed,
+    Ok(Program::single(
+        &graph.name,
+        graph.seed,
         tensors,
         ops,
         input,
-        output: cur,
-    })
+        cur,
+    ))
 }
 
 // ---- domain-insertion helpers -------------------------------------------
@@ -1461,7 +1461,7 @@ mod tests {
     }
 
     fn vec_kind(p: &Program, idx: usize) -> VecKind {
-        match &p.ops[idx] {
+        match p.ops()[idx] {
             PrimOp::Vec(v) => v.kind,
             _ => panic!("op {idx} is not a vec op"),
         }
@@ -1470,25 +1470,25 @@ mod tests {
     #[test]
     fn matmul_lowering() {
         let p = lower(&graph(vec![int8_mm(32, 16, 8)]), &cfg()).expect("lowers");
-        assert_eq!(p.ops.len(), 1);
+        assert_eq!(p.ops().len(), 1);
         assert_eq!(p.tensors.len(), 3); // x_in, w0, c0
-        match &p.ops[0] {
+        match p.ops()[0] {
             PrimOp::MatMul(mm) => {
                 assert_eq!((mm.m, mm.n, mm.k), (32, 16, 8));
                 assert_eq!(mm.weight, Precision::Int8);
             }
             _ => panic!("expected matmul"),
         }
-        assert_eq!(p.input, 0);
-        assert_eq!(p.output, 2);
+        assert_eq!(p.input(), 0);
+        assert_eq!(p.output(), 2);
     }
 
     #[test]
     fn two_matmul_inserts_quantization() {
         let p = lower(&graph(vec![int8_mm(8, 8, 8), int8_mm(8, 8, 8)]), &cfg()).expect("lowers");
         // mm, SS(quantize), mm
-        assert_eq!(p.ops.len(), 3);
-        match &p.ops[1] {
+        assert_eq!(p.ops().len(), 3);
+        match p.ops()[1] {
             PrimOp::Vec(v) => {
                 assert_eq!(v.kind, VecKind::ScaleShift);
                 // shift_to_bits(8, 8): range 8*16129 = 129032 -> 18 bits -> 10
@@ -1512,9 +1512,9 @@ mod tests {
         .expect("lowers");
         // G32(mm), SS->g8, Extend->g16, SiLU(in-place), U32(mm), SS->u8,
         // SwiGLU = 7 ops
-        assert_eq!(p.ops.len(), 7);
+        assert_eq!(p.ops().len(), 7);
         // The SiLU op is in place on the Int16-in-C gate region.
-        match &p.ops[3] {
+        match p.ops()[3] {
             PrimOp::Vec(v) => {
                 assert_eq!(v.kind, VecKind::Silu);
                 assert_eq!(v.in1, v.out, "SiLU is in place");
@@ -1526,7 +1526,7 @@ mod tests {
             _ => panic!("expected silu at op 3"),
         }
         // SwiGLU: gate from C (g16), up + output from A (u8, in place).
-        match &p.ops[6] {
+        match p.ops()[6] {
             PrimOp::Vec(v) => {
                 assert_eq!(v.kind, VecKind::SwiGLU);
                 assert_eq!(v.in2, v.out, "SwiGLU overwrites its up operand");
@@ -1560,17 +1560,17 @@ mod tests {
         // Per-head pass A: Q(mm,ss) K(mm,ss,ext,tr,ss) V(mm,ss) S(mm)
         // SMX O(mm,ss) = 13 ops. Pass B: Y(mm) = 1 op per head.
         // Total: 2*(13+1) + final SS = 29 ops.
-        assert_eq!(p.ops.len(), 29);
+        assert_eq!(p.ops().len(), 29);
         // Tensors: x_in + 4 weights + y + 13 per head + y8.
         assert_eq!(p.tensors.len(), 1 + 4 + 1 + 2 * 13 + 1);
-        assert_eq!(p.output, p.tensors.len() as u32 - 1);
+        assert_eq!(p.output(), p.tensors.len() as u32 - 1);
         // Head 0 pass A = ops 0..12, head 1 pass A = ops 13..25, pass B
         // (the per-head Y matmuls) = ops 26,27, final SS = op 28. Both Y
         // matmuls write the y C tensor (id 5: after x_in=0 and the four
         // weights), are d-wide, and reduce over d_h.
         for (idx, b_off) in [(26u32, 0u32), (27, 4)] {
-            let mm = match &p.ops[idx as usize] {
-                PrimOp::MatMul(mm) => *mm,
+            let mm = match p.ops()[idx as usize] {
+                PrimOp::MatMul(mm) => mm,
                 _ => panic!("expected matmul at op {idx}"),
             };
             assert_eq!(mm.c, 5, "y tensor id");
@@ -1579,15 +1579,15 @@ mod tests {
             assert_eq!(mm.b_off, b_off, "Y selects head's Wo block");
         }
         // The final SS reads y and produces the A8 output.
-        let final_ss = match &p.ops[28] {
-            PrimOp::Vec(v) => *v,
+        let final_ss = match p.ops()[28] {
+            PrimOp::Vec(v) => v,
             _ => panic!("expected final scale_shift at op 28"),
         };
         assert_eq!(final_ss.in1, 5);
-        assert_eq!(final_ss.out, p.output);
+        assert_eq!(final_ss.out, p.output());
         // Softmax outputs land in the A bank domain.
         let smx = p
-            .ops
+            .ops()
             .iter()
             .find_map(|op| match op {
                 PrimOp::Vec(v) if v.kind == VecKind::Softmax => Some(*v),
@@ -1605,25 +1605,25 @@ mod tests {
         )
         .expect("lowers");
         // mm, SS(quantize), Extend, RmsNorm
-        assert_eq!(p.ops.len(), 4);
+        assert_eq!(p.ops().len(), 4);
         assert_eq!(vec_kind(&p, 2), VecKind::Extend);
-        match &p.ops[3] {
+        match p.ops()[3] {
             PrimOp::Vec(v) => {
                 assert_eq!(v.kind, VecKind::RmsNorm);
                 assert_eq!(v.in1, v.out, "RmsNorm is in place");
             }
             _ => panic!(),
         }
-        assert_eq!(p.output, p.tensors.len() as u32 - 1);
+        assert_eq!(p.output(), p.tensors.len() as u32 - 1);
     }
 
     #[test]
     fn rmsnorm_on_input_extends_directly() {
         let p = lower(&graph(vec![LayerSpec::RmsNorm { m: 8, n: 8 }]), &cfg()).expect("lowers");
         // Extend(input -> C), RmsNorm(in place)
-        assert_eq!(p.ops.len(), 2);
+        assert_eq!(p.ops().len(), 2);
         assert_eq!(vec_kind(&p, 0), VecKind::Extend);
-        match &p.ops[0] {
+        match p.ops()[0] {
             PrimOp::Vec(v) => assert_eq!(v.in1, 0, "input is the Extend source"),
             _ => panic!(),
         }
@@ -1637,25 +1637,25 @@ mod tests {
         )
         .expect("lowers");
         // mm, SS(quantize), Extend, L2Norm
-        assert_eq!(p.ops.len(), 4);
+        assert_eq!(p.ops().len(), 4);
         assert_eq!(vec_kind(&p, 2), VecKind::Extend);
-        match &p.ops[3] {
+        match p.ops()[3] {
             PrimOp::Vec(v) => {
                 assert_eq!(v.kind, VecKind::L2Norm);
                 assert_eq!(v.in1, v.out, "L2Norm is in place");
             }
             _ => panic!(),
         }
-        assert_eq!(p.output, p.tensors.len() as u32 - 1);
+        assert_eq!(p.output(), p.tensors.len() as u32 - 1);
     }
 
     #[test]
     fn l2norm_on_input_extends_directly() {
         let p = lower(&graph(vec![LayerSpec::L2Norm { m: 8, n: 8 }]), &cfg()).expect("lowers");
         // Extend(input -> C), L2Norm(in place)
-        assert_eq!(p.ops.len(), 2);
+        assert_eq!(p.ops().len(), 2);
         assert_eq!(vec_kind(&p, 0), VecKind::Extend);
-        match &p.ops[0] {
+        match p.ops()[0] {
             PrimOp::Vec(v) => assert_eq!(v.in1, 0, "input is the Extend source"),
             _ => panic!(),
         }
@@ -1670,8 +1670,8 @@ mod tests {
         .expect("lowers");
         // mm, SS(quantize)? — no: Softmax reads the Int32 C row directly,
         // so the layer lowers to mm, Softmax (C->A).
-        assert_eq!(p.ops.len(), 2);
-        match &p.ops[1] {
+        assert_eq!(p.ops().len(), 2);
+        match p.ops()[1] {
             PrimOp::Vec(v) => {
                 assert_eq!(v.kind, VecKind::Softmax);
                 assert_eq!(v.in1, 2, "reads the matmul's C tensor");
@@ -1696,8 +1696,8 @@ mod tests {
         )
         .expect("lowers");
         // mm, SMX, mm
-        assert_eq!(p.ops.len(), 3);
-        match &p.ops[2] {
+        assert_eq!(p.ops().len(), 3);
+        match p.ops()[2] {
             PrimOp::MatMul(mm) => {
                 assert_eq!(mm.a, p.tensors[3].id, "A operand is the softmax A8 output");
                 assert_eq!(p.tensors[mm.a as usize].domain, Domain::A8);

@@ -269,7 +269,7 @@ fn gguf_weights_stage_bit_exact() {
     let out = golden_run(&bundle.program, &bundle.plan, &bundle.ext_image).expect("golden");
     let out_t = bundle
         .program
-        .tensor(bundle.program.output)
+        .tensor(bundle.program.output())
         .expect("output");
     assert_eq!(out.len(), (out_t.rows * out_t.cols) as usize);
     // The staged weights actually changed the run (vs the seeded draws).
