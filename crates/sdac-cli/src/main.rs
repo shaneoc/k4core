@@ -10,8 +10,11 @@
 //!     # builds the NPU DAG, emits *.sv + arch_summary.md (+ verilator lint gate)
 //! sdac compile --model <model.toml|model.gguf> --config <hw_config.toml>
 //!              --out <model.sdac-bin> [--model-name NAME] [--seq-len N]
+//!              [--max-seq-len N]
 //!     # graph + config -> Bundle (plan + uops + staged image) -> one artifact
 //!     # (.gguf: the requantized tensor weights are staged into the image)
+//!     # (--max-seq-len: cached prefill + decode lowering; .toml prefill_len =
+//!     #  the model's m, --seq-len must not conflict)
 //! sdac serve --bundle <model.sdac-bin> [--backend auto|jit|interp] [--cap N]
 //!     # line-oriented JSON requests on stdin -> {"output": [...], "cycles": N}
 //!     # on stdout; each request is one cold boot (MBIST + harvest + run)
@@ -117,9 +120,17 @@ enum Cmd {
         /// not used for .gguf models)
         #[arg(long)]
         model_name: Option<String>,
-        /// Token rows (m) of every block layer for a .gguf model (default 128)
-        #[arg(long, default_value_t = 128u32)]
-        seq_len: u32,
+        /// Token rows (m) of every block layer for a .gguf model — the
+        /// prefill length (default 128). For a .toml model the prefill length
+        /// is the model's own m; passing --seq-len with a conflicting value is
+        /// an error.
+        #[arg(long)]
+        seq_len: Option<u32>,
+        /// Context window: provision the KV caches / decode attention for this
+        /// many token positions and lower to a cached prefill + decode program
+        /// (overrides the model's `max_seq_len`; omit for single-pass lowering)
+        #[arg(long)]
+        max_seq_len: Option<u32>,
     },
     /// Serve a compiled bundle: line-oriented JSON requests on stdin,
     /// responses on stdout. Each request is one cold boot (MBIST self-test,
@@ -194,7 +205,15 @@ fn main() -> Result<()> {
             out,
             model_name,
             seq_len,
-        } => cmd_compile(&model, &config, &out, model_name.as_deref(), seq_len),
+            max_seq_len,
+        } => cmd_compile(
+            &model,
+            &config,
+            &out,
+            model_name.as_deref(),
+            seq_len,
+            max_seq_len,
+        ),
         Cmd::Serve {
             bundle,
             backend,
@@ -442,9 +461,43 @@ fn cmd_compile(
     config: &Path,
     out: &Path,
     name: Option<&str>,
-    seq_len: u32,
+    seq_len: Option<u32>,
+    max_seq_len: Option<u32>,
 ) -> Result<()> {
-    let (graph, gguf) = load_graph(model, name, seq_len)?;
+    let is_gguf = model
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+    // `.gguf`: --seq-len is the prefill-length knob (default 128) and stamps
+    // the graph's m. `.toml`: the graph carries its own m (load_graph ignores
+    // seq_len), so pass a placeholder.
+    let seq_len_eff = seq_len.unwrap_or(128);
+    let (mut graph, gguf) = load_graph(model, name, seq_len_eff)?;
+
+    // Decision 10: for a `.toml` model the prefill length is the model's own
+    // m; --seq-len with a conflicting value is an error (it is the .gguf
+    // knob, not a .toml override).
+    if !is_gguf {
+        if let Some(n) = seq_len {
+            let m = graph.input_shape().0;
+            ensure!(
+                n == m,
+                "--seq-len {n} conflicts with the model `{}` prefill length \
+                 m = {m} (for a .toml model --seq-len is not used; it is the \
+                 .gguf prefill-length knob)",
+                graph.name
+            );
+        }
+    }
+
+    // `--max-seq-len` overrides the graph's declared context window: it sizes
+    // the KV caches and switches the lowering to the cached prefill + decode
+    // program (Decision 7). `Bundle::compile` dispatches on the graph, and the
+    // bundle stores this graph, so load-time recomputation matches.
+    if let Some(msl) = max_seq_len {
+        graph.max_seq_len = Some(msl);
+    }
+
     let text = std::fs::read_to_string(config)
         .with_context(|| format!("reading config {}", config.display()))?;
     let cfg = HwConfig::from_toml(&text)
@@ -467,10 +520,15 @@ fn cmd_compile(
     bundle.to_file(out)?;
 
     let out_t = bundle.program.tensor(bundle.program.output())?;
+    let cached_note = match graph.max_seq_len {
+        Some(msl) => format!(" (cached prefill + decode, max_seq_len {msl})"),
+        None => String::new(),
+    };
     println!(
-        "compile `{}`{}: {} uops, {}-byte off-chip image, output {}x{} -> {}",
+        "compile `{}`{}{}: {} uops, {}-byte off-chip image, output {}x{} -> {}",
         graph.name,
-        source_note(gguf.is_some(), seq_len),
+        source_note(gguf.is_some(), seq_len_eff),
+        cached_note,
         bundle.uops.len(),
         bundle.ext_image.len(),
         out_t.rows,

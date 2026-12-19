@@ -675,6 +675,23 @@ pub fn lower_cached(
     })
 }
 
+/// Dispatch the lowering for a graph: the single-pass [`lower`] when the graph
+/// declares no `max_seq_len`, the cached [`lower_cached`] (prefill + decode)
+/// when it does (Decision 7). `prefill_len` is the graph's inherent `m`
+/// (`input_shape().0`): a `.toml` model's own `m`, or a `.gguf` model's
+/// `--seq-len`-stamped `m`. The dispatch is a pure function of `(graph, cfg)`,
+/// so the bundle's load-time recomputation derives the same program the
+/// compile-time path lowered.
+pub fn lower_dispatch(graph: &ModelGraph, cfg: &HwConfig) -> Result<Program> {
+    match graph.max_seq_len {
+        None => lower(graph, cfg),
+        Some(max_seq) => {
+            let prefill_len = graph.input_shape().0;
+            lower_cached(graph, cfg, prefill_len, max_seq)
+        }
+    }
+}
+
 // ---- domain-insertion helpers -------------------------------------------
 
 /// A one-input vec op with an explicit `out` tensor. `in2`, the offsets,

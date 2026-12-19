@@ -120,7 +120,7 @@ impl Bundle {
     /// The one-call path (the CLI `compile` flow): lower -> plan ->
     /// schedule -> bundle.
     pub fn compile(cfg: &HwConfig, graph: &ModelGraph) -> Result<Bundle> {
-        let program = crate::lowering::lower(graph, cfg)?;
+        let program = crate::lowering::lower_dispatch(graph, cfg)?;
         let (plan, sched) = crate::Compiler::schedule(&program, cfg)?;
         Bundle::build(cfg, graph, &program, &plan, &sched)
     }
@@ -291,8 +291,9 @@ impl Bundle {
         .map_err(|e| anyhow::anyhow!("tensor_plan section: {e}"))?;
 
         // Recompute the Program from the graph (the lowering is a pure
-        // function) and verify the stored plan against it.
-        let program = crate::lowering::lower(&graph, &cfg)?;
+        // function, dispatched on the graph's max_seq_len) and verify the
+        // stored plan against it.
+        let program = crate::lowering::lower_dispatch(&graph, &cfg)?;
         let derived = build_plan(&program, &cfg)?;
         ensure!(
             derived == plan,
