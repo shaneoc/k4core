@@ -45,7 +45,9 @@ use sdac_ir::rng::XorShift64;
 use sdac_ir::tiling::{attention_fast_path, attention_tiles};
 use sdac_ir::{HwConfig, ModelGraph, Precision};
 
-use crate::program::{Domain, MatMul, NO_TENSOR, PrimOp, Program, Tensor, VecOp};
+use crate::program::{
+    CacheWrite, Domain, MatMul, NO_TENSOR, PrimOp, Program, Subroutine, Tensor, VecOp,
+};
 
 impl Tensor {
     /// Register a tensor; ids are assigned 0..n in creation order.
@@ -63,6 +65,69 @@ impl Tensor {
     }
 }
 
+/// The cache / persistent-state handling of one lowering pass (doc §5.1).
+///
+/// `Single` is the plain one-pass [`lower`]; `Prefill` / `Decode` are the two
+/// subroutines [`lower_cached`] emits. When a `max_seq_len` is set, every
+/// `FusedAttention` gets a KV cache and every `GatedDeltaNet` a persistent
+/// state automatically (no per-layer opt-in — Decision 9): prefill writes the
+/// projected K/V into the cache (and the GDN state persists after its loop),
+/// decode writes the new token's K/V row and attends over the cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CacheMode {
+    /// The single-pass `lower()`: no KV caches, no persistent state.
+    Single,
+    /// The `lower_cached` prefill pass (`m = prefill_len`): `FusedAttention`
+    /// creates the persistent KV caches and `CacheWrite`s the projected K/V
+    /// (at `pos_offset = 0`); `GatedDeltaNet` persists its state.
+    Prefill { max_seq: u32 },
+    /// The `lower_cached` decode pass (`m = 1`): `FusedAttention` writes the
+    /// new K/V row (at the runtime `pos_offset`) and attends over the cache
+    /// with the KV mask; `GatedDeltaNet` reads/persists its state.
+    Decode { max_seq: u32 },
+}
+
+/// Intern a weight tensor by name, **reusing** an existing `W` tensor with
+/// the same name when one is present (doc §5.1, the weight-seed invariant).
+///
+/// A cached program's `prefill` and `decode` subroutines lower the same
+/// layers and must reference the **same** weight tensor ids: `fill_ext` draws
+/// each `(tensor, b_off)` block once, keyed by its first consumer, so sharing
+/// the ids is what makes both subroutines read the same weight bytes. The
+/// single-pass `lower()` creates each weight name once (names are unique per
+/// layer/role), so this is behaviour-identical there.
+fn intern_weight(tensors: &mut Vec<Tensor>, name: &str, rows: u32, cols: u32) -> u32 {
+    if let Some(pos) = tensors
+        .iter()
+        .position(|t| t.domain == Domain::W && t.name == name)
+    {
+        return tensors[pos].id;
+    }
+    Tensor::intern(tensors, name, rows, cols, 8, Domain::W)
+}
+
+/// Intern a persistent KV-cache / GDN-state tensor by name, **reusing** an
+/// existing persistent tensor with the same name: the cached program's
+/// prefill and decode subroutines share one cache/state region per layer
+/// (the prefill pass creates it, the decode pass finds it — the same id means
+/// one region in the plan's persistent front block, carried across the
+/// subroutine runs in one `ext` image). Both passes see the same
+/// `max_seq` / `d_h`, so the shapes always agree.
+fn intern_persistent(tensors: &mut Vec<Tensor>, name: &str, rows: u32, cols: u32) -> u32 {
+    if let Some(pos) = tensors.iter().position(|t| t.persistent && t.name == name) {
+        let t = &tensors[pos];
+        debug_assert_eq!(
+            (t.rows, t.cols),
+            (rows, cols),
+            "persistent tensor `{name}` re-interned with a different shape"
+        );
+        return t.id;
+    }
+    let id = Tensor::intern(tensors, name, rows, cols, 8, Domain::A8);
+    tensors[id as usize].persistent = true;
+    id
+}
+
 /// Lower one model graph to a `Program` for the target geometry `cfg`.
 ///
 /// The lowering is cfg-dependent only for `FusedAttention`: the sequence
@@ -76,9 +141,50 @@ pub fn lower(graph: &ModelGraph, cfg: &HwConfig) -> Result<Program> {
         bail!("model `{}` has an empty input shape", graph.name);
     }
     let mut tensors: Vec<Tensor> = Vec::new();
-    let mut ops: Vec<PrimOp> = Vec::new();
-
     let input = Tensor::intern(&mut tensors, "x_in", m_in, k_in, 8, Domain::A8);
+    let (tensors, ops, output) = lower_layer_sequence(
+        tensors,
+        Vec::new(),
+        graph,
+        cfg,
+        None,
+        CacheMode::Single,
+        input,
+    )?;
+    if ops.is_empty() {
+        bail!("model `{}` lowered to an empty program", graph.name);
+    }
+    Ok(Program::single(
+        &graph.name,
+        graph.seed,
+        tensors,
+        ops,
+        input,
+        output,
+    ))
+}
+
+/// Lower one model graph's layer sequence as a single lowering pass: the
+/// flat op list + tensor table both [`lower`] (the single-pass program) and
+/// [`lower_cached`] (the prefill and decode subroutines of one shared tensor
+/// table) are built from. The vectors are taken and returned **by value** so
+/// a cached program can run the pass twice over one tensor table (the second
+/// pass interns into the first pass's table).
+///
+/// `m_override` shadows every layer's `m` field with the pass's sequence
+/// length (`Some(prefill_len)` / `Some(1)` for the cached passes; `None` for
+/// the single pass, which carries the model's own `m`). `cache_mode` drives
+/// the `FusedAttention` / `GatedDeltaNet` KV-cache and persistent-state
+/// lowering (the other layers ignore it). Returns `(tensors, ops, output)`.
+fn lower_layer_sequence(
+    mut tensors: Vec<Tensor>,
+    mut ops: Vec<PrimOp>,
+    graph: &ModelGraph,
+    cfg: &HwConfig,
+    m_override: Option<u32>,
+    cache_mode: CacheMode,
+    input: u32,
+) -> Result<(Vec<Tensor>, Vec<PrimOp>, u32)> {
     let mut cur = input;
     // The k of the matmul that produced `cur` (for the quantization shift
     // when `cur` is an Int32 C region); `None` for non-matmul producers.
@@ -95,14 +201,15 @@ pub fn lower(graph: &ModelGraph, cfg: &HwConfig) -> Result<Program> {
                 weight,
                 act: _,
             } => {
+                let m = m_override.unwrap_or(*m);
                 let a = ensure_a8(&mut tensors, &mut ops, cur, cur_k, &format!("a{li}"))?;
-                let w = Tensor::intern(&mut tensors, &format!("w{li}"), *k, *n, 8, Domain::W);
-                let c = Tensor::intern(&mut tensors, &format!("c{li}"), *m, *n, 32, Domain::C);
+                let w = intern_weight(&mut tensors, &format!("w{li}"), *k, *n);
+                let c = Tensor::intern(&mut tensors, &format!("c{li}"), m, *n, 32, Domain::C);
                 ops.push(PrimOp::MatMul(MatMul {
                     a,
                     b: w,
                     c,
-                    m: *m,
+                    m,
                     n: *n,
                     k: *k,
                     a_off: 0,
@@ -113,6 +220,7 @@ pub fn lower(graph: &ModelGraph, cfg: &HwConfig) -> Result<Program> {
                 (c, Some(*k))
             }
             LayerSpec::RmsNorm { m, n } => {
+                let m = m_override.unwrap_or(*m);
                 let in1 = ensure_int8_c(&mut tensors, &mut ops, cur, cur_k, &format!("rnin{li}"))?;
                 // In-place: the normalized row overwrites the input row in
                 // the same C region (the pipe latches the row first).
@@ -120,7 +228,7 @@ pub fn lower(graph: &ModelGraph, cfg: &HwConfig) -> Result<Program> {
                     kind: VecKind::RmsNorm,
                     in1,
                     out: in1,
-                    m: *m,
+                    m,
                     n: *n,
                     shift: 0,
                     in1_bits: 8,
@@ -129,6 +237,7 @@ pub fn lower(graph: &ModelGraph, cfg: &HwConfig) -> Result<Program> {
                 (in1, None)
             }
             LayerSpec::L2Norm { m, n } => {
+                let m = m_override.unwrap_or(*m);
                 let in1 = ensure_int8_c(&mut tensors, &mut ops, cur, cur_k, &format!("l2in{li}"))?;
                 // In place: the normalized row overwrites the input row in
                 // the same C region (the pipe latches the row first).
@@ -136,7 +245,7 @@ pub fn lower(graph: &ModelGraph, cfg: &HwConfig) -> Result<Program> {
                     kind: VecKind::L2Norm,
                     in1,
                     out: in1,
-                    m: *m,
+                    m,
                     n: *n,
                     shift: 0,
                     in1_bits: 8,
@@ -145,13 +254,14 @@ pub fn lower(graph: &ModelGraph, cfg: &HwConfig) -> Result<Program> {
                 (in1, None)
             }
             LayerSpec::Softmax { m, n } => {
+                let m = m_override.unwrap_or(*m);
                 let in1 = ensure_full_c(&mut tensors, &mut ops, cur, &format!("smxin{li}"))?;
-                let out = Tensor::intern(&mut tensors, &format!("sm{li}"), *m, *n, 8, Domain::A8);
+                let out = Tensor::intern(&mut tensors, &format!("sm{li}"), m, *n, 8, Domain::A8);
                 ops.push(PrimOp::Vec(vec_op(VecOpSpec {
                     kind: VecKind::Softmax,
                     in1,
                     out,
-                    m: *m,
+                    m,
                     n: *n,
                     shift: 14,
                     in1_bits: 32,
@@ -165,21 +275,22 @@ pub fn lower(graph: &ModelGraph, cfg: &HwConfig) -> Result<Program> {
                 weight,
                 act: _,
             } => {
+                let m = m_override.unwrap_or(*m);
                 let a = ensure_a8(&mut tensors, &mut ops, cur, cur_k, &format!("a{li}"))?;
                 let k2 = 2 * n;
-                let wg = Tensor::intern(&mut tensors, &format!("wg{li}"), k2, *n, 8, Domain::W);
-                let wu = Tensor::intern(&mut tensors, &format!("wu{li}"), k2, *n, 8, Domain::W);
-                let g32 = Tensor::intern(&mut tensors, &format!("g32{li}"), *m, *n, 32, Domain::C);
-                let g8 = Tensor::intern(&mut tensors, &format!("g8{li}"), *m, *n, 8, Domain::A8);
-                let g16 = Tensor::intern(&mut tensors, &format!("g16{li}"), *m, *n, 16, Domain::C);
-                let u32 = Tensor::intern(&mut tensors, &format!("u32{li}"), *m, *n, 32, Domain::C);
-                let u8 = Tensor::intern(&mut tensors, &format!("y{li}"), *m, *n, 8, Domain::A8);
+                let wg = intern_weight(&mut tensors, &format!("wg{li}"), k2, *n);
+                let wu = intern_weight(&mut tensors, &format!("wu{li}"), k2, *n);
+                let g32 = Tensor::intern(&mut tensors, &format!("g32{li}"), m, *n, 32, Domain::C);
+                let g8 = Tensor::intern(&mut tensors, &format!("g8{li}"), m, *n, 8, Domain::A8);
+                let g16 = Tensor::intern(&mut tensors, &format!("g16{li}"), m, *n, 16, Domain::C);
+                let u32 = Tensor::intern(&mut tensors, &format!("u32{li}"), m, *n, 32, Domain::C);
+                let u8 = Tensor::intern(&mut tensors, &format!("y{li}"), m, *n, 8, Domain::A8);
                 let shift = fp::shift_to_bits(k2, 8);
                 ops.push(PrimOp::MatMul(MatMul {
                     a,
                     b: wg,
                     c: g32,
-                    m: *m,
+                    m,
                     n: *n,
                     k: k2,
                     a_off: 0,
@@ -187,12 +298,12 @@ pub fn lower(graph: &ModelGraph, cfg: &HwConfig) -> Result<Program> {
                     c_off: 0,
                     weight: *weight,
                 }));
-                ops.push(PrimOp::Vec(scale_shift_op(g32, g8, *m, *n, shift)));
+                ops.push(PrimOp::Vec(scale_shift_op(g32, g8, m, *n, shift)));
                 ops.push(PrimOp::Vec(vec_op(VecOpSpec {
                     kind: VecKind::Extend,
                     in1: g8,
                     out: g16,
-                    m: *m,
+                    m,
                     n: *n,
                     shift: 0,
                     in1_bits: 8,
@@ -203,7 +314,7 @@ pub fn lower(graph: &ModelGraph, cfg: &HwConfig) -> Result<Program> {
                     kind: VecKind::Silu,
                     in1: g16,
                     out: g16,
-                    m: *m,
+                    m,
                     n: *n,
                     shift: 0,
                     in1_bits: 16,
@@ -213,7 +324,7 @@ pub fn lower(graph: &ModelGraph, cfg: &HwConfig) -> Result<Program> {
                     a,
                     b: wu,
                     c: u32,
-                    m: *m,
+                    m,
                     n: *n,
                     k: k2,
                     a_off: 0,
@@ -221,14 +332,14 @@ pub fn lower(graph: &ModelGraph, cfg: &HwConfig) -> Result<Program> {
                     c_off: 0,
                     weight: *weight,
                 }));
-                ops.push(PrimOp::Vec(scale_shift_op(u32, u8, *m, *n, shift)));
+                ops.push(PrimOp::Vec(scale_shift_op(u32, u8, m, *n, shift)));
                 // SwiGLU: gate from the src C bank (g16), up from the dst A
                 // bank (u8); the output overwrites u8 in place.
                 let swi = vec_op(VecOpSpec {
                     kind: VecKind::SwiGLU,
                     in1: g16,
                     out: u8,
-                    m: *m,
+                    m,
                     n: *n,
                     shift: 0,
                     in1_bits: 16,
@@ -256,8 +367,9 @@ pub fn lower(graph: &ModelGraph, cfg: &HwConfig) -> Result<Program> {
                 cur,
                 cur_k,
                 cfg,
+                cache_mode,
                 AttnLayer {
-                    m: *m,
+                    m: m_override.unwrap_or(*m),
                     d: *d,
                     heads: *heads,
                     weight: *weight,
@@ -278,8 +390,9 @@ pub fn lower(graph: &ModelGraph, cfg: &HwConfig) -> Result<Program> {
                 cur,
                 cur_k,
                 graph.seed,
+                cache_mode,
                 GdnLayer {
-                    m: *m,
+                    m: m_override.unwrap_or(*m),
                     d: *d,
                     heads: *heads,
                     weight: *weight,
@@ -292,21 +405,22 @@ pub fn lower(graph: &ModelGraph, cfg: &HwConfig) -> Result<Program> {
                 weight,
                 act: _,
             } => {
+                let m = m_override.unwrap_or(*m);
                 let a = ensure_a8(&mut tensors, &mut ops, cur, cur_k, &format!("a{li}"))?;
-                let wu = Tensor::intern(&mut tensors, &format!("wu{li}"), *k, *n, 8, Domain::W);
-                let wd = Tensor::intern(&mut tensors, &format!("wd{li}"), *n, *k, 8, Domain::W);
-                let h32 = Tensor::intern(&mut tensors, &format!("h32{li}"), *m, *n, 32, Domain::C);
-                let h8 = Tensor::intern(&mut tensors, &format!("h8{li}"), *m, *n, 8, Domain::A8);
-                let h8c = Tensor::intern(&mut tensors, &format!("h8c{li}"), *m, *n, 8, Domain::C);
-                let h8d = Tensor::intern(&mut tensors, &format!("h8d{li}"), *m, *n, 8, Domain::A8);
-                let y32 = Tensor::intern(&mut tensors, &format!("y32{li}"), *m, *k, 32, Domain::C);
-                let y8 = Tensor::intern(&mut tensors, &format!("y8{li}"), *m, *k, 8, Domain::A8);
+                let wu = intern_weight(&mut tensors, &format!("wu{li}"), *k, *n);
+                let wd = intern_weight(&mut tensors, &format!("wd{li}"), *n, *k);
+                let h32 = Tensor::intern(&mut tensors, &format!("h32{li}"), m, *n, 32, Domain::C);
+                let h8 = Tensor::intern(&mut tensors, &format!("h8{li}"), m, *n, 8, Domain::A8);
+                let h8c = Tensor::intern(&mut tensors, &format!("h8c{li}"), m, *n, 8, Domain::C);
+                let h8d = Tensor::intern(&mut tensors, &format!("h8d{li}"), m, *n, 8, Domain::A8);
+                let y32 = Tensor::intern(&mut tensors, &format!("y32{li}"), m, *k, 32, Domain::C);
+                let y8 = Tensor::intern(&mut tensors, &format!("y8{li}"), m, *k, 8, Domain::A8);
                 // H = X·W_up (m×n×k), quantized to Int8...
                 ops.push(PrimOp::MatMul(MatMul {
                     a,
                     b: wu,
                     c: h32,
-                    m: *m,
+                    m,
                     n: *n,
                     k: *k,
                     a_off: 0,
@@ -317,7 +431,7 @@ pub fn lower(graph: &ModelGraph, cfg: &HwConfig) -> Result<Program> {
                 ops.push(PrimOp::Vec(scale_shift_op(
                     h32,
                     h8,
-                    *m,
+                    m,
                     *n,
                     fp::shift_to_bits(*k, 8),
                 )));
@@ -328,7 +442,7 @@ pub fn lower(graph: &ModelGraph, cfg: &HwConfig) -> Result<Program> {
                     kind: VecKind::Extend,
                     in1: h8,
                     out: h8c,
-                    m: *m,
+                    m,
                     n: *n,
                     shift: 0,
                     in1_bits: 8,
@@ -338,19 +452,19 @@ pub fn lower(graph: &ModelGraph, cfg: &HwConfig) -> Result<Program> {
                     kind: VecKind::Relu2,
                     in1: h8c,
                     out: h8c,
-                    m: *m,
+                    m,
                     n: *n,
                     shift: 7,
                     in1_bits: 8,
                     out_bits: 8,
                 })));
                 // Y = H·W_down (m×k×n), quantized to the Int8 output.
-                ops.push(PrimOp::Vec(scale_shift_op(h8c, h8d, *m, *n, 0)));
+                ops.push(PrimOp::Vec(scale_shift_op(h8c, h8d, m, *n, 0)));
                 ops.push(PrimOp::MatMul(MatMul {
                     a: h8d,
                     b: wd,
                     c: y32,
-                    m: *m,
+                    m,
                     n: *k,
                     k: *n,
                     a_off: 0,
@@ -361,7 +475,7 @@ pub fn lower(graph: &ModelGraph, cfg: &HwConfig) -> Result<Program> {
                 ops.push(PrimOp::Vec(scale_shift_op(
                     y32,
                     y8,
-                    *m,
+                    m,
                     *k,
                     fp::shift_to_bits(*n, 8),
                 )));
@@ -374,6 +488,7 @@ pub fn lower(graph: &ModelGraph, cfg: &HwConfig) -> Result<Program> {
                 rope_dim,
                 pos_offset,
             } => {
+                let m = m_override.unwrap_or(*m);
                 let a = ensure_a8(&mut tensors, &mut ops, cur, cur_k, &format!("ax{li}"))?;
                 let d_h = *d / *heads;
                 for h in 0..*heads {
@@ -384,7 +499,7 @@ pub fn lower(graph: &ModelGraph, cfg: &HwConfig) -> Result<Program> {
                         in1: a,
                         in2: a,
                         out: a,
-                        m: *m,
+                        m,
                         n: d_h,
                         off1: h * d_h,
                         off2: *rope_dim,
@@ -446,23 +561,118 @@ pub fn lower(graph: &ModelGraph, cfg: &HwConfig) -> Result<Program> {
         cur_k = next_k;
     }
 
-    if ops.is_empty() {
-        bail!("model `{}` lowered to an empty program", graph.name);
-    }
     if let Some((slot, t)) = slots.first_key_value() {
         bail!(
             "model `{}`: residual slot {slot} was saved but never added (tensor {t})",
             graph.name
         );
     }
-    Ok(Program::single(
-        &graph.name,
-        graph.seed,
+    Ok((tensors, ops, cur))
+}
+
+/// Lower one model graph to a **cached** `Program`: a `prefill` subroutine
+/// (the prompt, `m = prefill_len`, compute-bound) and a `decode` subroutine
+/// (one autoregressive step, `m = 1`, memory-bound) over **one shared tensor
+/// table**, so the two subroutines reference the same weight ids (the
+/// weight-seed invariant) and the same persistent KV-cache / GDN-state
+/// regions (doc §5.1). When the graph sets `max_seq_len`, every
+/// `FusedAttention` gets a KV cache and every `GatedDeltaNet` a persistent
+/// state automatically (Decision 9 — no per-layer opt-in).
+///
+/// The harness enters `prefill` once at `pos_offset = 0`, then `decode` once
+/// per step at the step's `pos_offset` (`prefill_len`, `prefill_len + 1`,
+/// ...), all against one `ext` image whose persistent front block carries the
+/// cache across the runs.
+///
+/// # Geometry
+///
+/// - `max_seq <= pe_cols`: the decode softmax is single-block (the `FLAG_KV_MASK`
+///   bound is uop-local, exact only when the row window starts at global column
+///   0); a wider context needs the deferred `FLAG_LOOP_KV_TILES` loop-bounding.
+/// - `prefill_len <= min(pe_rows, pe_cols)`: the prefill rides the
+///   single-block fast path (the flash + KV-cache combination is not lowered
+///   yet — `lower_attention` bails with a clear message).
+/// - `1 <= prefill_len <= max_seq`.
+pub fn lower_cached(
+    graph: &ModelGraph,
+    cfg: &HwConfig,
+    prefill_len: u32,
+    max_seq: u32,
+) -> Result<Program> {
+    let (m_in, k_in) = graph.input_shape();
+    if m_in == 0 || k_in == 0 {
+        bail!("model `{}` has an empty input shape", graph.name);
+    }
+    if max_seq == 0 || max_seq > cfg.pe_cols {
+        bail!(
+            "model `{}`: cached decode needs max_seq_len in 1..=pe_cols ({}) — got {max_seq}; \
+             a wider context needs the deferred FLAG_LOOP_KV_TILES loop-bounding",
+            graph.name,
+            cfg.pe_cols
+        );
+    }
+    let fast = cfg.pe_rows.min(cfg.pe_cols);
+    if prefill_len == 0 || prefill_len > fast {
+        bail!(
+            "model `{}`: cached prefill needs prefill_len in 1..={} (the single-block \
+             attention fast path) — got {prefill_len}; the flash + KV-cache combination \
+             is not lowered yet",
+            graph.name,
+            fast,
+        );
+    }
+    if prefill_len > max_seq {
+        bail!(
+            "model `{}`: prefill_len ({prefill_len}) exceeds max_seq_len ({max_seq})",
+            graph.name
+        );
+    }
+
+    // The prefill pass over a fresh table; the decode pass interns into the
+    // table the prefill pass returned (the shared weights / caches / states).
+    let mut tensors: Vec<Tensor> = Vec::new();
+    let prefill_input = Tensor::intern(&mut tensors, "x_prefill", prefill_len, k_in, 8, Domain::A8);
+    let (mut tensors, prefill_ops, prefill_out) = lower_layer_sequence(
         tensors,
-        ops,
-        input,
-        cur,
-    ))
+        Vec::new(),
+        graph,
+        cfg,
+        Some(prefill_len),
+        CacheMode::Prefill { max_seq },
+        prefill_input,
+    )?;
+    let decode_input = Tensor::intern(&mut tensors, "x_decode", 1, k_in, 8, Domain::A8);
+    let (tensors, decode_ops, decode_out) = lower_layer_sequence(
+        tensors,
+        Vec::new(),
+        graph,
+        cfg,
+        Some(1),
+        CacheMode::Decode { max_seq },
+        decode_input,
+    )?;
+    if prefill_ops.is_empty() && decode_ops.is_empty() {
+        bail!("model `{}` lowered to an empty program", graph.name);
+    }
+    Ok(Program {
+        model: graph.name.clone(),
+        seed: graph.seed,
+        tensors,
+        subroutines: vec![
+            Subroutine {
+                name: "prefill".into(),
+                ops: prefill_ops,
+                input: prefill_input,
+                output: prefill_out,
+            },
+            Subroutine {
+                name: "decode".into(),
+                ops: decode_ops,
+                input: decode_input,
+                output: decode_out,
+            },
+        ],
+    })
 }
 
 // ---- domain-insertion helpers -------------------------------------------
@@ -695,6 +905,7 @@ struct AttnLayer {
     rope_dim: Option<u32>,
 }
 
+#[allow(clippy::too_many_arguments)] // tensors/ops/li/x/cur_k/cfg/cache_mode/attn
 fn lower_attention(
     tensors: &mut Vec<Tensor>,
     ops: &mut Vec<PrimOp>,
@@ -702,6 +913,7 @@ fn lower_attention(
     x: u32,
     cur_k: Option<u32>,
     cfg: &HwConfig,
+    cache_mode: CacheMode,
     attn: AttnLayer,
 ) -> Result<(u32, Option<u32>)> {
     let AttnLayer {
@@ -720,10 +932,10 @@ fn lower_attention(
     let kv_heads = kv_heads.unwrap_or(heads);
     let g = heads / kv_heads; // query heads per KV group
     let kv_d = kv_heads * d_h;
-    let wq = Tensor::intern(tensors, &format!("wq{li}"), d, d, 8, Domain::W);
-    let wk = Tensor::intern(tensors, &format!("wk{li}"), d, kv_d, 8, Domain::W);
-    let wv = Tensor::intern(tensors, &format!("wv{li}"), d, kv_d, 8, Domain::W);
-    let wo = Tensor::intern(tensors, &format!("wo{li}"), d, d, 8, Domain::W);
+    let wq = intern_weight(tensors, &format!("wq{li}"), d, d);
+    let wk = intern_weight(tensors, &format!("wk{li}"), d, kv_d);
+    let wv = intern_weight(tensors, &format!("wv{li}"), d, kv_d);
+    let wo = intern_weight(tensors, &format!("wo{li}"), d, d);
     let y = Tensor::intern(tensors, &format!("y{li}"), m, d, 32, Domain::C);
     let qkv_shift = fp::shift_to_bits(d, 8);
     let smx_shift = fp::shift_to_bits(d_h, 8);
@@ -731,7 +943,198 @@ fn lower_attention(
 
     // Per-head tensor table (ids captured for pass B).
     let mut o8_by_head: Vec<u32> = Vec::new();
-    if attention_fast_path(m, cfg) {
+    if let CacheMode::Decode { max_seq } = cache_mode {
+        // Autoregressive decode (m == 1): the new token attends over the
+        // persistent KV cache. The per-KV-group caches (kc/vc) were created
+        // by the prefill pass ([`intern_persistent`] finds them); the new
+        // token's rotated K / V are written at cache row `pos_offset` (the
+        // runtime port, via `FLAG_KV_POS`), then the K^T re-pack chain reads
+        // the whole cache back (its `Extend` A-loads the persistent region).
+        // The softmax carries `FLAG_KV_MASK` — columns >= pos_offset + 1 (the
+        // unpopulated cache tail) drop out; the bound is exact because the
+        // decode row window starts at global column 0 (single-block, so
+        // `lower_cached` validates `max_seq <= pe_cols`).
+        let o_shift_decode = fp::shift_to_bits(max_seq, 8);
+        let mut ktr8_by_group: Vec<u32> = Vec::new();
+        let mut vc_by_group: Vec<u32> = Vec::new();
+        for h in 0..heads {
+            let tag = format!("{li}_{h}");
+            let kv_h = h / g;
+            let q32 = Tensor::intern(tensors, &format!("q32{tag}"), 1, d_h, 32, Domain::C);
+            let q8 = Tensor::intern(tensors, &format!("q8{tag}"), 1, d_h, 8, Domain::A8);
+            let s = Tensor::intern(tensors, &format!("s{tag}"), 1, max_seq, 32, Domain::C);
+            let p8 = Tensor::intern(tensors, &format!("p8{tag}"), 1, max_seq, 8, Domain::A8);
+            let o32 = Tensor::intern(tensors, &format!("o32{tag}"), 1, d_h, 32, Domain::C);
+            let o8 = Tensor::intern(tensors, &format!("o8{tag}"), 1, d_h, 8, Domain::A8);
+
+            // Q_h = X·Wq[:,h]  (1, d_h, k=d; b is head h's Wq block).
+            ops.push(PrimOp::MatMul(MatMul {
+                a: x,
+                b: wq,
+                c: q32,
+                m: 1,
+                n: d_h,
+                k: d,
+                a_off: 0,
+                b_off: h * d_h,
+                c_off: 0,
+                weight,
+            }));
+            ops.push(PrimOp::Vec(scale_shift_op(q32, q8, 1, d_h, qkv_shift)));
+            if let Some(rd) = rope_dim {
+                // pos = 0: the runtime pos_offset port supplies the position
+                // (the cache's K rows carry their own baked-in positions).
+                ops.push(PrimOp::Vec(rope_op(q8, 1, d_h, rd, 0, 0)));
+            }
+
+            // The group's K/V, projected once at the group's first head.
+            if h % g == 0 {
+                let gtag = format!("{li}_{kv_h}");
+                let k32 = Tensor::intern(tensors, &format!("k32{gtag}"), 1, d_h, 32, Domain::C);
+                let k8 = Tensor::intern(tensors, &format!("k8{gtag}"), 1, d_h, 8, Domain::A8);
+                let v32 = Tensor::intern(tensors, &format!("v32{gtag}"), 1, d_h, 32, Domain::C);
+                let v8 = Tensor::intern(tensors, &format!("v8{gtag}"), 1, d_h, 8, Domain::A8);
+                ops.push(PrimOp::MatMul(MatMul {
+                    a: x,
+                    b: wk,
+                    c: k32,
+                    m: 1,
+                    n: d_h,
+                    k: d,
+                    a_off: 0,
+                    b_off: kv_h * d_h,
+                    c_off: 0,
+                    weight,
+                }));
+                ops.push(PrimOp::Vec(scale_shift_op(k32, k8, 1, d_h, qkv_shift)));
+                if let Some(rd) = rope_dim {
+                    ops.push(PrimOp::Vec(rope_op(k8, 1, d_h, rd, 0, 0)));
+                }
+                // The new token's rotated K lands at cache row pos_offset. The
+                // write rides k8's bank tenant, so it must happen before the
+                // V projection's row-0 A-load (which would evict k8).
+                let kc = intern_persistent(tensors, &format!("kc{li}_{kv_h}"), max_seq, d_h);
+                ops.push(PrimOp::CacheWrite(CacheWrite {
+                    src: k8,
+                    dst: kc,
+                    m: 1,
+                }));
+                ops.push(PrimOp::MatMul(MatMul {
+                    a: x,
+                    b: wv,
+                    c: v32,
+                    m: 1,
+                    n: d_h,
+                    k: d,
+                    a_off: 0,
+                    b_off: kv_h * d_h,
+                    c_off: 0,
+                    weight,
+                }));
+                ops.push(PrimOp::Vec(scale_shift_op(v32, v8, 1, d_h, qkv_shift)));
+                // The new token's V lands at cache row pos_offset.
+                let vc = intern_persistent(tensors, &format!("vc{li}_{kv_h}"), max_seq, d_h);
+                ops.push(PrimOp::CacheWrite(CacheWrite {
+                    src: v8,
+                    dst: vc,
+                    m: 1,
+                }));
+                // K^T re-pack chain over the cache: the Extend A-loads kc
+                // (the persistent region, the new row included) and the chain
+                // produces ktr8 (d_h, max_seq) for S's B re-pack.
+                let k8c =
+                    Tensor::intern(tensors, &format!("k8c{gtag}"), max_seq, d_h, 8, Domain::C);
+                let ktr =
+                    Tensor::intern(tensors, &format!("ktr{gtag}"), d_h, max_seq, 8, Domain::C);
+                let ktr8 =
+                    Tensor::intern(tensors, &format!("ktr8{gtag}"), d_h, max_seq, 8, Domain::A8);
+                ops.push(PrimOp::Vec(vec_op(VecOpSpec {
+                    kind: VecKind::Extend,
+                    in1: kc,
+                    out: k8c,
+                    m: max_seq,
+                    n: d_h,
+                    shift: 0,
+                    in1_bits: 8,
+                    out_bits: 8,
+                })));
+                ops.push(PrimOp::Vec(vec_op(VecOpSpec {
+                    kind: VecKind::Transpose,
+                    in1: k8c,
+                    out: ktr,
+                    m: max_seq,
+                    n: d_h,
+                    shift: 0,
+                    in1_bits: 8,
+                    out_bits: 8,
+                })));
+                ops.push(PrimOp::Vec(vec_op(VecOpSpec {
+                    kind: VecKind::ScaleShift,
+                    in1: ktr,
+                    out: ktr8,
+                    m: d_h,
+                    n: max_seq,
+                    shift: 0,
+                    in1_bits: 8,
+                    out_bits: 8,
+                })));
+                ktr8_by_group.push(ktr8);
+                vc_by_group.push(vc);
+            }
+            let ktr8 = ktr8_by_group[kv_h as usize];
+            let vc = vc_by_group[kv_h as usize];
+
+            // S_h = Q8_h·K_cache^T  (1, max_seq, k=d_h; B is the A->W re-pack
+            // of the group's ktr8).
+            ops.push(PrimOp::MatMul(MatMul {
+                a: q8,
+                b: ktr8,
+                c: s,
+                m: 1,
+                n: max_seq,
+                k: d_h,
+                a_off: 0,
+                b_off: 0,
+                c_off: 0,
+                weight,
+            }));
+            // Softmax with the KV mask: the unpopulated cache tail
+            // (columns >= pos_offset + 1) drops out (FLAG_KV_MASK).
+            ops.push(PrimOp::Vec(VecOp {
+                kind: VecKind::Softmax,
+                in1: s,
+                in2: NO_TENSOR,
+                out: p8,
+                m: 1,
+                n: max_seq,
+                off1: 0,
+                off2: 0,
+                off_out: 0,
+                shift: smx_shift as u8,
+                in1_bits: 32,
+                in2_bits: 0,
+                out_bits: 8,
+                pos: 0,
+                kv_mask: true,
+            }));
+            // O_h = P8_h·V_cache  (1, d_h, k=max_seq; B is the A->W re-pack of
+            // the group's V cache — the masked P8 tail contributes 0).
+            ops.push(PrimOp::MatMul(MatMul {
+                a: p8,
+                b: vc,
+                c: o32,
+                m: 1,
+                n: d_h,
+                k: max_seq,
+                a_off: 0,
+                b_off: 0,
+                c_off: 0,
+                weight,
+            }));
+            ops.push(PrimOp::Vec(scale_shift_op(o32, o8, 1, d_h, o_shift_decode)));
+            o8_by_head.push(o8);
+        }
+    } else if attention_fast_path(m, cfg) {
         // Single-block fast path: the whole m×m attention in one pass per
         // head (bit-identical to the pre-flash schedule). Per-KV-group K/V
         // ids (created at the group's first head).
@@ -799,6 +1202,16 @@ fn lower_attention(
                 if let Some(rd) = rope_dim {
                     ops.push(PrimOp::Vec(rope_op(k8, m, d_h, rd, 0, 0)));
                 }
+                // Cached prefill: the rotated K lands in the persistent cache
+                // at row 0 (the prefill pass runs at pos_offset = 0).
+                if let CacheMode::Prefill { max_seq } = cache_mode {
+                    let kc = intern_persistent(tensors, &format!("kc{li}_{kv_h}"), max_seq, d_h);
+                    ops.push(PrimOp::CacheWrite(CacheWrite {
+                        src: k8,
+                        dst: kc,
+                        m,
+                    }));
+                }
                 ops.push(PrimOp::Vec(vec_op(VecOpSpec {
                     kind: VecKind::Extend,
                     in1: k8,
@@ -843,6 +1256,15 @@ fn lower_attention(
                     weight,
                 }));
                 ops.push(PrimOp::Vec(scale_shift_op(v32, v8, m, d_h, qkv_shift)));
+                // Cached prefill: the V lands in the persistent cache at row 0.
+                if let CacheMode::Prefill { max_seq } = cache_mode {
+                    let vc = intern_persistent(tensors, &format!("vc{li}_{kv_h}"), max_seq, d_h);
+                    ops.push(PrimOp::CacheWrite(CacheWrite {
+                        src: v8,
+                        dst: vc,
+                        m,
+                    }));
+                }
                 (ktr8, v8)
             } else {
                 let ktr8 = ktr8_by_group[kv_h as usize];
@@ -910,6 +1332,14 @@ fn lower_attention(
         // C bank) and the accumulating O matmul; `FlashNormalize` divides
         // the query tile's O_acc by l_i and quantizes it into the head's
         // single (m, d_h) o8 tensor at the tile's row base.
+        if let CacheMode::Prefill { .. } = cache_mode {
+            bail!(
+                "cached prefill: FusedAttention at layer {li} needs m = prefill_len \
+                 <= min(pe_rows, pe_cols) = {} (the single-block fast path); the \
+                 flash + KV-cache combination is not lowered yet",
+                cfg.pe_rows.min(cfg.pe_cols)
+            );
+        }
         let (b_r, b_c) = attention_tiles(m, cfg);
         let n_q = m.div_ceil(b_r);
         let n_kv = m.div_ceil(b_c);
@@ -1186,6 +1616,7 @@ struct GdnLayer {
     weight: Precision,
 }
 
+#[allow(clippy::too_many_arguments)] // tensors/ops/li/x/cur_k/seed/cache_mode/gdn
 fn lower_gdn(
     tensors: &mut Vec<Tensor>,
     ops: &mut Vec<PrimOp>,
@@ -1193,6 +1624,7 @@ fn lower_gdn(
     x: u32,
     cur_k: Option<u32>,
     seed: u64,
+    cache_mode: CacheMode,
     gdn: GdnLayer,
 ) -> Result<(u32, Option<u32>)> {
     let GdnLayer {
@@ -1206,10 +1638,10 @@ fn lower_gdn(
     }
     let x = ensure_a8(tensors, ops, x, cur_k, &format!("ax{li}"))?;
     let d_h = d / heads;
-    let wq = Tensor::intern(tensors, &format!("wq{li}"), d, d, 8, Domain::W);
-    let wk = Tensor::intern(tensors, &format!("wk{li}"), d, d, 8, Domain::W);
-    let wv = Tensor::intern(tensors, &format!("wv{li}"), d, d, 8, Domain::W);
-    let wo = Tensor::intern(tensors, &format!("wo{li}"), d, d, 8, Domain::W);
+    let wq = intern_weight(tensors, &format!("wq{li}"), d, d);
+    let wk = intern_weight(tensors, &format!("wk{li}"), d, d);
+    let wv = intern_weight(tensors, &format!("wv{li}"), d, d);
+    let wo = intern_weight(tensors, &format!("wo{li}"), d, d);
     let y = Tensor::intern(tensors, &format!("y{li}"), m, d, 32, Domain::C);
     let proj_shift = fp::shift_to_bits(d, 8);
     let body_shift = fp::shift_to_bits(d_h, 8);
@@ -1235,9 +1667,18 @@ fn lower_gdn(
         let k8n = Tensor::intern(tensors, &format!("k8n{tag}"), m, d_h, 8, Domain::A8);
         let v32 = Tensor::intern(tensors, &format!("v32{tag}"), m, d_h, 32, Domain::C);
         let v8 = Tensor::intern(tensors, &format!("v8{tag}"), m, d_h, 8, Domain::A8);
-        // Per-step body tensors: the d_h x d_h state S (unproduced — the
-        // zero state) and the body-only intermediates (never staged).
-        let s = Tensor::intern(tensors, &format!("s{tag}"), d_h, d_h, 8, Domain::A8);
+        // Per-step body tensors: the d_h x d_h state S and the body-only
+        // intermediates (never staged). The single-pass state is unproduced
+        // (the zero state); a cached program's state is a persistent region
+        // shared by the prefill and decode subroutines (the prefill pass
+        // creates it, the decode pass finds it — the scheduler A-loads it
+        // before the loop and A-stores it after, so the state carries across
+        // runs in one `ext` image).
+        let s = if matches!(cache_mode, CacheMode::Single) {
+            Tensor::intern(tensors, &format!("s{tag}"), d_h, d_h, 8, Domain::A8)
+        } else {
+            intern_persistent(tensors, &format!("s{tag}"), d_h, d_h)
+        };
         let o8 = Tensor::intern(tensors, &format!("o8{tag}"), m, d_h, 8, Domain::A8);
         let p32 = Tensor::intern(tensors, &format!("p32{tag}"), d_h, 1, 32, Domain::C);
         let p8 = Tensor::intern(tensors, &format!("p8{tag}"), d_h, 1, 8, Domain::A8);
@@ -1712,5 +2153,115 @@ mod tests {
             }
             _ => panic!(),
         }
+    }
+
+    // ---- cached (prefill + decode) lowering ------------------------------
+
+    fn attn_gdn_graph(m: u32) -> ModelGraph {
+        graph(vec![
+            LayerSpec::FusedAttention {
+                m,
+                d: 8,
+                heads: 2,
+                weight: Precision::Int8,
+                act: Precision::Int8,
+                kv_heads: None,
+                rope_dim: None,
+            },
+            LayerSpec::GatedDeltaNet {
+                m,
+                d: 8,
+                heads: 2,
+                weight: Precision::Int8,
+                act: Precision::Int8,
+            },
+        ])
+    }
+
+    #[test]
+    fn lower_cached_structure_and_schedule() {
+        let p = lower_cached(&attn_gdn_graph(4), &cfg(), 4, 8).expect("lower_cached");
+        // Two subroutines: prefill (m = 4) then decode (m = 1).
+        assert_eq!(p.subroutines.len(), 2);
+        assert_eq!(p.subroutines[0].name, "prefill");
+        assert_eq!(p.subroutines[1].name, "decode");
+        // The shared tensor table holds the persistent KV caches + GDN states
+        // exactly once (prefill creates them, decode finds them).
+        let persistent: Vec<&Tensor> = p.tensors.iter().filter(|t| t.persistent).collect();
+        assert!(
+            persistent.len() >= 4,
+            "expected the K/V caches + GDN states, got {} persistent",
+            persistent.len()
+        );
+        assert!(persistent.iter().all(|t| t.domain == Domain::A8));
+        // Weights are shared between the two subroutines (one id each).
+        let wq: Vec<&Tensor> = p.tensors.iter().filter(|t| t.name == "wq0").collect();
+        assert_eq!(wq.len(), 1, "the attention Q weight is interned once");
+
+        // The persistent regions live in the plan's contiguous front block.
+        let plan = crate::plan::build_plan(&p, &cfg()).expect("plan");
+        for t in &persistent {
+            let r = plan.region(t.id).expect("persistent region");
+            assert!(
+                r.ext_addr >= plan.state_block_base
+                    && r.ext_addr + r.size() <= plan.state_block_end,
+                "persistent `{}` is outside the state block",
+                t.name
+            );
+        }
+        // The scheduler accepts the decode dataflow (the cache Extend A-load,
+        // the V-cache B re-pack, the kv_mask softmax, the GDN state flush).
+        let sched = crate::scheduler::schedule(&p, &plan, &cfg()).expect("schedule");
+        assert!(!sched.uops.is_empty());
+        assert_eq!(sched.subroutines.len(), 3, "boot + prefill + decode");
+    }
+
+    #[test]
+    fn lower_cached_golden_prefill_decode() {
+        let p = lower_cached(&attn_gdn_graph(4), &cfg(), 4, 8).expect("lower_cached");
+        let plan = crate::plan::build_plan(&p, &cfg()).expect("plan");
+        let mut ext = vec![0u8; crate::bundle::ext_len(&plan)];
+        crate::golden::fill_ext(&mut ext, &p, &plan).expect("fill_ext");
+
+        // Prefill at pos_offset 0: the prompt's K/V land in the caches and the
+        // GDN state persists.
+        let pre = crate::golden::run_sub(&p, &plan, &mut ext, 0, 0).expect("prefill");
+        assert_eq!(pre.len(), (4 * 8) as usize);
+        let state = &ext[plan.state_block_base as usize..plan.state_block_end as usize];
+        assert!(
+            state.iter().any(|&b| b != 0),
+            "prefill wrote the KV caches / GDN state"
+        );
+        let state_after_prefill = state.to_vec();
+
+        // Decode step 1 at pos_offset 4: attends over the cache, writes the new
+        // token's K/V row, advances the GDN state. Output is (1 row x 8 cols).
+        let d1 = crate::golden::run_sub(&p, &plan, &mut ext, 1, 4).expect("decode 1");
+        assert_eq!(d1.len(), 8);
+        let state_after_d1 = &ext[plan.state_block_base as usize..plan.state_block_end as usize];
+        assert_ne!(
+            state_after_prefill, state_after_d1,
+            "the decode step wrote the cache / advanced the GDN state"
+        );
+
+        // Decode step 2 at pos_offset 5 (the cache carries from step 1).
+        let d2 = crate::golden::run_sub(&p, &plan, &mut ext, 1, 5).expect("decode 2");
+        assert_eq!(d2.len(), 8);
+    }
+
+    #[test]
+    fn lower_cached_validation() {
+        let g = attn_gdn_graph(4);
+        // max_seq > pe_cols (8): the decode softmax would not be single-block.
+        assert!(lower_cached(&g, &cfg(), 4, 9).is_err());
+        // prefill_len > min(pe_rows, pe_cols) (8): the flash + cache path is
+        // not lowered.
+        assert!(lower_cached(&g, &cfg(), 9, 16).is_err());
+        // prefill_len > max_seq.
+        assert!(lower_cached(&g, &cfg(), 6, 4).is_err());
+        // max_seq = 0.
+        assert!(lower_cached(&g, &cfg(), 1, 0).is_err());
+        // The boundary geometry (prefill_len = max_seq = pe_cols) is accepted.
+        assert!(lower_cached(&g, &cfg(), 8, 8).is_ok());
     }
 }

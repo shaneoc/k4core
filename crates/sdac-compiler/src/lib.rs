@@ -28,11 +28,12 @@ pub mod scheduler;
 pub use bundle::{BUNDLE_MAGIC, BUNDLE_VERSION, Bundle, GgufStageReport, ext_len};
 pub use golden::{
     fill_ext, input_values, run as golden_run, run_all as golden_run_all,
-    run_all_seeded as golden_run_all_seeded, run_seeded as golden_run_seeded, weight_draw,
+    run_all_seeded as golden_run_all_seeded, run_all_sub as golden_run_all_sub,
+    run_seeded as golden_run_seeded, run_sub as golden_run_sub, weight_draw,
 };
-pub use lowering::lower;
+pub use lowering::{lower, lower_cached};
 pub use plan::{Region, RegionLayout, TensorPlan, build_plan};
-pub use program::{Domain, MatMul, NO_TENSOR, PrimOp, Program, Tensor, VecOp};
+pub use program::{Domain, MatMul, NO_TENSOR, PrimOp, Program, Subroutine, Tensor, VecOp};
 pub use scheduler::{Schedule, est_cycles, schedule};
 
 /// The compiler entry points (doc §5): graph -> Program -> Schedule.

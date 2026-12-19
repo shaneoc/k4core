@@ -1969,6 +1969,28 @@ impl<'a> Ctx<'a> {
             // count == 1: the body runs once at the iteration-0 addresses.
             self.uops.extend(body_uops.uops);
         }
+        // Cached GDN: persist the updated loop state. A persistent state
+        // tensor's region is the cache the next subroutine run A-loads (the
+        // pre-loop one-shot above); the single-pass state is not persistent
+        // and stays bank-resident (the run ends). The state sits at bank row 0
+        // as a full tenant (the body matmuls read its A operand at bank (0,0));
+        // A-store the whole region so the state carries across runs in one
+        // `ext` image. Unconditional on `ext_written` (a decode run inherits
+        // the prefill's staged flag but must re-store its updated state).
+        for &s in &state {
+            if !self.program.tensor(s)?.persistent {
+                continue;
+            }
+            let (b, row_off) = match self.bank_of_a(s) {
+                Some((b, true, off)) => (b, off),
+                _ => bail!(
+                    "op {i}: persistent loop state `{}` is not a full bank tenant — \
+                     cannot persist it",
+                    self.program.tensor(s)?.name
+                ),
+            };
+            self.a_store(s, b, row_off)?;
+        }
         self.loop_live.clear();
         Ok(())
     }
