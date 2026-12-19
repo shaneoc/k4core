@@ -112,7 +112,19 @@ pub enum LayerSpec {
     ResidualAdd { slot: u32 },
 }
 
-pub struct ModelGraph { pub name: String, pub seed: u64, pub layers: Vec<LayerSpec> }
+pub struct ModelGraph {
+    pub name: String, pub seed: u64, pub layers: Vec<LayerSpec>,
+    // Maximum context window: the total token positions the KV caches are
+    // provisioned for (the fixed decode attention width and the KV-cache row
+    // count). `None` = single-pass compilation (`lower`); `Some` = cached
+    // prefill/decode compilation (`lower_cached`, doc §5.1). Sizes the
+    // FusedAttention KV caches only — a GatedDeltaNet state is a fixed
+    // (d_head, d_head) matrix independent of the sequence length. Defaults to
+    // `None` so pre-existing model files (which omit it) parse unchanged;
+    // `validate` requires max_seq_len >= the model's token rows m (the prefill
+    // must fit the context window).
+    pub max_seq_len: Option<u32>,
+}
 // A model file is { "meta": {...}, "models": [ModelGraph, ...] }; TOML uses
 // [[model]] arrays. `act` precisions other than Int8 are rejected at load time
 // (MVP: activations are always Int8; Ternary/Int4 apply to weights).
@@ -410,7 +422,13 @@ region's packed row pitch; the DMA unpacker sign-extends each element to
 the array's weight width (§4.2). Every other op (and every store) keeps
 `flags` as documented per kind — `Schedule::verify` rejects a nonzero
 packing mode anywhere but a W load. The 4-byte `ext_addr` alignment rule
-exempts W-bank loads (a packed stream is byte-granular).
+exempts W-bank loads (a packed stream is byte-granular). A `DmaStore`'s
+`flags[0]` is **`FLAG_KV_POS`** (the `CacheWrite` lowering, doc §5.1): at
+launch the sequencer adds `pos_offset * stride` to the uop's off-chip
+`ext_addr`, so a `1 x d_h` K_new/V_new store lands at cache row `pos_offset`
+of the persistent KV cache instead of row 0. The bit is kind-distinct from the
+`DmaLoad` packing mode (a store never carries a load), and additive — every
+pre-existing store keeps `flags = 0` and encodes unchanged.
 
 Bank ids are in the **microcode space and unified across every unit** (DMA,
 `COMPUTE_TILE`, and the vector pipe's `dst`/`src`): 0=W0, 1=W1, 2=A0, 3=A1,
@@ -487,6 +505,16 @@ order is `RESET → [C-load + ACCUM]×strips → COMPUTE →
 `RESET` doubles as the Flash Attention state-file clear: a `VEC_FLAG_RESET`
 `FlashSoftmax` launch (the query tile's first, §4.3) clears every
 row-state entry to `(i32::MIN, 0)`.
+
+Above the wide-strip modes (`flags[4:0]`), `flags[5]` is **`FLAG_KV_MASK`**
+(`Softmax`/`FlashSoftmax` only): while the pipe sweeps the score row's columns
+it forces `score = i32::MIN` for every column `col_idx >= pos_offset + m` (m =
+the uop's query-row count) before the max/sum/exp step, so the unpopulated tail
+of a fixed-width decode KV cache gets ~0 attention weight and drops out of the
+softmax (`i32::MIN` is the pipe's existing "ignore this entry" sentinel). Only
+the attention score softmaxes set it (the decode subroutine, doc §5.1); the
+standalone `Softmax { m, n }` layer and prefill never do, so masking is
+flag-gated and every pre-existing VEC uop keeps the bit clear.
 
 The vector pipe's restoring divider runs a fixed `VEC_DIV_STEPS = 54` steps
 (RmsNorm dividend `n·2^40`, which needs all 54 bits for `n < 2^14`; the
@@ -873,8 +901,10 @@ one op per uop (`ScaleShift`/`SiLU`/`RmsNorm`/`L2Norm`/`Softmax`/
   head sub-view at a nonzero column is strip-loaded to column 0 first
   (the scheduler's load/rotate/store path, §5.2). The lane `j` (the A-row
   column, 0..n) rotates pair `j/2` of the row at position = the A-row row
-  `+ pos_offset` (16-bit); lanes `j >= rope_dim` pass their byte through
-  (partial RoPE). The per-lane angle index rebuilds the 50-bit `pos·F`
+  `+ uop pos + runtime pos_offset` (mod 2^16; the runtime port is 0 for a
+  single-pass / prefill run and the decode step `k` drives `k`, doc §4.6);
+  lanes `j >= rope_dim` pass their byte through (partial RoPE). The per-lane
+  angle index rebuilds the 50-bit `pos·F`
   product without a wide multiplier: `F = F_hi·2^16 + F_lo` from the FREQ
   ROM, `P_hi = pos·F_hi` (< 2^34) and `P_lo = pos·F_lo` (< 2^32) are
   16-bit-wide products, and `a = ((P_hi + (P_lo >> 16)) >> 10) & 1023` —
@@ -1026,6 +1056,20 @@ is idle and its per-unit "need" is satisfied; the PC advances on launch. A
   exhaustion with the PC past the last valid uop also halts, gated by
   `ge_idle = pc_ge & halt_idle` (the launch path requires the PC to be in
   range, so this is the only way to observe a past-end PC).
+- **Subroutine entry (`start_pc`, `S_HALT → S_FETCH` restart).** `start` is
+  honored from `S_IDLE` (a fresh run) **or** `S_HALT` (subroutine re-entry) —
+  both are unit-idle states, so `halt_idle` guards a clean launch. On the
+  `start_dec` edge the PC loads the `start_pc` input and the FSM moves to
+  `S_FETCH` (`halt_q` clears on that edge); `S_HALT` without `start_dec` stays
+  halted. This lets **one uop ROM hold `[boot, prefill, decode, ...]`** and each
+  subroutine be entered by jumping its `start_pc` — **without resetting the
+  chip** (`rst_n` stays high, so the `colinv` / MBIST calibration and the
+  off-chip `ext` image survive across calls, which is what carries a persistent
+  KV cache / GDN state from one run to the next; doc §4.6/§5.1). The companion
+  `pos_offset` input is the runtime index of the first new token (0 for
+  prefill / a single-pass run; the decode step `k` drives `k`); it feeds RoPE's
+  angle base, the softmax KV-mask bound, and `FLAG_KV_POS` store addressing
+  (doc §4.3/§5.1).
 - **Self-test entry hole.** The self-test's `st_go`/`st_mode` are one-cycle
   pulses from the sequencer but the self-test only becomes non-idle two edges
   later (pulse → entry → non-idle), so `st_busy` lags the launch. The
@@ -1118,17 +1162,42 @@ dma_req_be[bus/8-1:0]                                                (out)
 dma_rdata[bus-1:0]                                                    (in)
 uop_load_valid, uop_load_addr, uop_load_data[191:0]                  (in, boot)
 start                                                                (in, pulse)
+start_pc[31:0]                                                       (in, subroutine entry)
+pos_offset[15:0]                                                     (in, runtime token index)
 halt, array_busy, dma_busy, vec_busy, selftest_fail                  (out)
 defect_col[pcols-1:0], uop_pc[31:0], mac_count[39:0], sram_count[39:0] (out)
 defect_inj[rows*pcols-1:0]                                           (in, test hook)
 ```
 
+`start_pc` is the subroutine entry point the sequencer loads into the PC on the
+`start` edge from `S_IDLE`/`S_HALT` (doc §4.4): one uop ROM holds
+`[boot, prefill, decode, ...]` and each subroutine is entered by its `start_pc`
+without resetting the chip. `pos_offset` is the runtime index of the first new
+token (0 for prefill / a single-pass run; the decode step `k` drives `k`); it
+feeds RoPE's angle base (`row + pos_offset` mod 2^16), the softmax KV-mask bound
+(columns `>= pos_offset + m` are unpopulated KV-cache rows, doc §4.3), and
+`FLAG_KV_POS` store addressing (a `DmaStore` offsets its off-chip address by
+`pos_offset * stride` so `K_new`/`V_new` land at KV-cache row `pos_offset`).
+Both are driven by the `Harness::start_at(pc, pos_offset)` entry point (doc
+§4.7).
+
 ### 4.7 `Harness` (Rust, used by CLI + tests)
 
 Implements the offchip side: an ext memory `Vec<u8>`, the 1-cycle `dma_rdata`
-feedback, uop boot load, start pulse, `defect_inj` injection, and runs
-`CycleSim` to `halt`. Returns `SimStats { cycles, array_cycles, dma_bytes,
-sram_accesses, macs }` for utilization/TOPS/W reporting.
+feedback, uop boot load, `defect_inj` injection, and runs `CycleSim` to `halt`.
+Returns `SimStats { cycles, array_cycles, dma_bytes, sram_accesses, macs }` for
+utilization/TOPS/W reporting.
+
+Entry is `start_at(pc, pos_offset)`: it drives the `start_pc`/`pos_offset`
+inputs, pulses `start` for one cycle (the sequencer samples them on the start
+edge, doc §4.4), then `run_to_halt(cap)` steps to the `halt` output. `start_at`
+is only honored from `S_IDLE`/`S_HALT` with every unit idle, so the previous
+subroutine must have halted first; **no reset between calls** (`colinv` / MBIST
+calibration and `ext` survive). `run_single_pass(boot_pc, main_pc, cap)` is the
+one-shot-program convenience: `start_at(boot_pc, 0)` → halt → `start_at(main_pc,
+0)` → halt. The cached prefill/decode flow keeps explicit `start_at` calls (boot
+once, then `prefill` at pos_offset 0, then `decode` re-entered once per step at
+the step's pos_offset — doc §5.1).
 
 ---
 
@@ -1145,9 +1214,20 @@ pub enum PrimOp {
     Vec { kind: VecKind, in1, in2, out, m, n, off1, off2, off_out,
           shift, in1_bits, in2_bits, out_bits, pos },
     Loop { count: u32, streams: Vec<u32>, body: Vec<PrimOp> },
+    // A persistent KV-cache / state write (top-level only): store `m` rows
+    // of `src` into the persistent `dst` region at row base = the runtime
+    // pos_offset. The scheduler lowers it to a DmaStore with FLAG_KV_POS
+    // (doc §5.1).
+    CacheWrite { src, dst, m },
 }
+pub struct Subroutine { name: String, ops: Vec<PrimOp>, input: u32, output: u32 }
 pub struct Program { model: String, seed: u64, tensors: Vec<Tensor>,
-                     ops: Vec<PrimOp>, input: u32, output: u32 }
+                     subroutines: Vec<Subroutine> }
+// One named subroutine: a flat op list with its own input/output ids. A
+// single-pass model lowers to one "main" subroutine; a cached model
+// (lower_cached) lowers to ["prefill", "decode"]. All subroutines share the
+// single tensor table (weights are model-level, created once — prefill and
+// decode reference the same weight ids, the weight-seed invariant).
 ```
 
 `Program` is the **single semantic source**: the golden interpreter, the
@@ -1291,6 +1371,64 @@ evictions). In-place ops use `out == in1`. Lowerings:
   the saved tensor as in1). Slot existence and matching (m, n) are
   validated in `ModelGraph::validate`.
 
+**Stateful KV-cache prefill + decode (`lower_cached`).** When a graph sets
+`max_seq_len`, `lower_dispatch` routes to `lower_cached(graph, cfg,
+prefill_len, max_seq)` (`prefill_len` = the graph's inherent `m`,
+`input_shape().0`) and emits a `prefill` subroutine (`m = prefill_len`,
+compute-bound) + a `decode` subroutine (`m = 1`, memory-bound) over **one
+shared tensor table**. A `CacheMode` (`Single` / `Prefill{max_seq}` /
+`Decode{max_seq}`) threads through the attention / GDN lowerings, with a
+per-layer `m_override` shadowing each layer's `m` for the two cached passes.
+Per Decision 9 there is **no per-layer cache opt-in**: when `max_seq_len` is
+set, every `FusedAttention` gets a KV cache and every `GatedDeltaNet` a
+persistent state.
+
+The persistent regions — per-KV-group caches `kc{li}_{kv_h}` / `vc{li}_{kv_h}`
+(`max_seq × d_h`) and per-head GDN states `s{li}_{h}` (`d_h × d_h`) — are
+interned by name (`intern_persistent`): the prefill pass creates them and the
+decode pass finds the same ids, so one region per layer is carried across runs
+in one `ext` image (placed in the plan's contiguous persistent front block,
+doc §5.2). The harness enters `prefill` once at `pos_offset = 0`, then `decode`
+once per step at the step's `pos_offset` (`prefill_len`, `prefill_len + 1`,
+...) — no reset between (doc §4.4/§4.7).
+
+- **FusedAttention prefill** (`m = prefill_len`, single-block fast path): the
+  single-pass expansion, except each group's rotated K / V are `CacheWrite`'d
+  into the persistent `kc` / `vc` caches at row base `pos_offset = 0`. The K
+  write must precede the V projection's row-0 A-load (which would evict the k8
+  bank tenant).
+- **FusedAttention decode** (`m = 1`): per-head
+  `Q8 = X·Wq[:,h] + ScaleShift + RoPE(pos = 0)` (the runtime `pos_offset` port
+  supplies Q's position; the cached K rows carry their own baked-in
+  positions); per-KV-group `K8` / `V8` projections + RoPE (pos = 0);
+  `CacheWrite K8 -> kc` **before** the V projection (same eviction reason),
+  `V8 -> vc` after. The K^T re-pack chain reads the whole cache back —
+  `Extend(kc -> k8c, m = max_seq)` (the A-load covers the persistent region,
+  the new row included) -> `Transpose` -> `ScaleShift(0)` -> `ktr8`; then
+  `S = Q8·ktr8` (1 × max_seq), `Softmax` carrying **`FLAG_KV_MASK`**, and
+  `O = P8·vc` (the masked P8 tail contributes 0). The decode `o_shift` is
+  `shift_to_bits(max_seq, 8)` — a context-window-fixed shift shared by every
+  decode step.
+- **Decode mask geometry.** The hardware `FLAG_KV_MASK` compares a uop-**local**
+  column `j` against `pos_offset + v_m` (doc §4.3), which is exact only when
+  the uop's column window starts at global column 0. The decode softmax is
+  therefore **single-block**: `lower_cached` validates `max_seq <= pe_cols`,
+  and the wide-strip / flash paths are not lowered for a cached program
+  (prefill is validated to `prefill_len <= min(pe_rows, pe_cols)`, so it always
+  rides the fast path; the flash + KV-cache combination bails with a clear
+  message). `lower_cached` also validates `1 <= prefill_len <= max_seq`.
+- **GatedDeltaNet** is unchanged except the per-step state `s` becomes a
+  persistent shared region (`intern_persistent`): the scheduler A-loads it
+  before the loop frame and `a_store`s it **unconditionally on `ext_written`**
+  after (a decode run inherits the prefill's staged flag but must re-store its
+  updated state), so the state carries across runs in one `ext` image. The
+  golden needs no change — the end-of-run persistent write-back and the
+  zero-init / persistent-fallback body reads (doc §5.3) already cover it.
+- **Deferred: loop bounding.** `FLAG_LOOP_KV_TILES` (runtime KV-tile trip-count
+  bounding to `ceil((pos_offset + m) / B_c)`) is deferred: masking alone already
+  gives correctness, and decode sweeps all `max_seq` tiles (wasteful for early
+  steps, cheap for late ones). Revisit if decode throughput matters.
+
 Scale shifts (`ir::fp::shift_to_bits`): a k-deep Int8×Int8 accumulator has
 |acc| ≤ k·127², so `shift_to_bits(k, out) = clamp(ceil_log2(k·16129) + 1
 − out, 0, 31)`. The uop `shift` field is 5 bits (0..=31), matching the
@@ -1301,7 +1439,13 @@ by the tile geometry below, not the shift field.
 
 **Offchip tensor plan** (`plan::build_plan`): contiguous, 4-byte-aligned
 byte layout, regions assigned in tensor-id order (deterministic
-addresses): the model input (`Dense`, row-major `stride = cols` bytes),
+addresses). For a cached (`lower_cached`) program the **persistent KV/state
+front block** comes first: the persistent tensors' regions, contiguous at the
+front of `ext` in tensor-id order, **step-invariant** `ext_addr` and sized only
+by `max_seq_len`/`d_h`/`heads`/`kv_heads` — never by `m` (the cache is the
+same size whether prefill or a decode step runs). `[state_block_base,
+state_block_end)` records the block for the golden write-guard (doc §5.3). Then,
+in tensor-id order: the model input (`Dense`, row-major `stride = cols` bytes),
 every weight (`Dense` for a single consumer, `HeadSliced` when several
 matmuls consume head slices of it — FusedAttention: `heads` blocks of
 `k × d_h` elements, block `b_off/off_step`), bit-packed at the consuming
@@ -1613,8 +1757,15 @@ Prefix: `SELF_TEST` + `HARVEST` (doc §9.3). Then, per Program op:
   whole row) is stored width-limited from the bank, `cols = region cols`.
   Then `HALT` (sticky).
 
-Output: `Schedule { uops: Vec<MicroOp>, plan: TensorPlan, est_cycles: u64 }`.
-`est_cycles` is a documented *estimate* for reporting (`sdac verify` prints it
+Output: `Schedule { uops: Vec<MicroOp>, est_cycles: u64, subroutines:
+Vec<ScheduledSubroutine> }`. The uop stream is laid out as **contiguous, gapless
+HALT-terminated segments** — the `subroutines` table: segment 0 is always
+`boot` (`SELF_TEST + HARVEST + HALT` at `start_pc = 0`), then one segment per
+`Program` subroutine (`main`, or `prefill` + `decode` for a cached program),
+each recording its `start_pc` (the `start_at` entry, doc §4.4). `Schedule::verify`
+checks the table covers the whole stream (contiguous, non-overlapping, gapless,
+boot first, every segment HALT-terminated). `est_cycles` is a documented
+*estimate* for reporting (`sdac verify` prints it
 next to the DSE prediction and the measured run; the DSE itself uses its own
 per-layer roofline, doc §6 — it must not depend on this crate): per
 uop, the 2-cycle FETCH+WAIT plus the busy cycles — compute
@@ -1661,6 +1812,23 @@ state) resolves to **zero** — the golden zero-fills such operands
 region. Nested loops are executed recursively (the v1 scheduler rejects
 them, doc §5.2).
 
+The golden mirrors the cached prefill/decode flow (doc §5.1) with a runtime
+`pos_offset` argument: `golden::run(&Program, &TensorPlan, &mut [u8],
+pos_offset)` runs the `main` subroutine and `golden::run_sub(..., sub_idx,
+pos_offset)` runs one subroutine by index. The cached flow runs `prefill` once
+at `pos_offset = 0`, then `decode` once per step at the step's `pos_offset` —
+against the **same** `ext` image, whose persistent KV/state regions carry the
+cache across steps. `pos_offset` feeds RoPE's angle base (`row + pos_offset`),
+the KV-mask bound (`col >= pos_offset + m`, `FLAG_KV_MASK`), and `CacheWrite`'s
+row base (the golden merges `src`'s rows into `dst`'s view at row `pos_offset`;
+`dst`'s view is the produced value, else a persistent ext read, else zeros). At
+the end of every run the golden writes **every produced persistent tensor** back
+to its region (guarded to the plan's persistent front block, doc §5.2), so the
+cache carries across subroutine runs in one image. A decode step's persistent
+state body reads resolve through the same `body_view` fallback: a body read of a
+persistent tensor this run has not produced reads its staged region — the state
+a previous step stored (zero-init for the first run's prefill).
+
 ### 5.4 Compiled model bundle — `.sdac-bin`
 
 `bundle::Bundle` packs a compiled artifact into one self-contained file:
@@ -1691,11 +1859,19 @@ addresses (HeadSliced tensors split into their per-head blocks); tensors
 absent from the file keep their seeded draws. The container format is
 unchanged. The `Program` is **not** stored (it is a pure function of the
 graph): the
-loader recomputes it via `lower` and verifies the stored plan against
-`build_plan(program, cfg)`, re-decodes and verifies the uop stream
+loader recomputes it via `lowering::lower_dispatch` — the single-pass
+`lower` when the graph declares no `max_seq_len`, the cached `lower_cached`
+(prefill + decode) when it does (doc §5.1) — and verifies the stored plan
+against `build_plan(program, cfg)`, re-decodes and verifies the uop stream
 (`Schedule::verify`), and bounds-checks every section against the
-recomputed shapes. Unknown section kinds are skipped (forward
-compatibility).
+recomputed shapes. The dispatch is a pure function of `(graph, cfg)`, so the
+load-time recomputation derives the same program the compile-time path lowered
+(`Bundle::compile` and `compile_gguf` both go through it). `sdac compile
+--max-seq-len <N>` overrides the graph's declared context window (switching to
+the cached lowering); `--seq-len` is the `.gguf` prefill-length knob (default
+128), and for a `.toml` model the prefill length is the model's own `m` —
+passing a conflicting `--seq-len` is an error. Unknown section kinds are skipped
+(forward compatibility).
 
 ---
 
@@ -1846,8 +2022,10 @@ sdac generate --config <hw_config.toml> --out-dir <build_rtl/> [--uops N]
     # (+ verilator --lint-only -Wall --sv when Verilator is on PATH)
 sdac compile --model <model.toml|model.gguf> --config <hw_config.toml>
              --out <model.sdac-bin> [--model-name NAME] [--seq-len N]
+             [--max-seq-len N]
     # graph + config -> Bundle (plan + uops + staged image, doc §5.4)
-    # (.gguf: the requantized tensor weights are staged into the image)
+    # (.gguf: the requantized tensor weights are staged into the image;
+    #  --max-seq-len: cached prefill + decode lowering, doc §5.1)
 sdac serve --bundle <model.sdac-bin> [--backend auto|jit|interp] [--cap N]
     # line-oriented JSON requests on stdin -> {"output": [...], "cycles": N}
     # on stdout; each request is one cold boot (MBIST + harvest + run)
@@ -1860,7 +2038,12 @@ the optional `HwConstraints` pins -> write the config + reports.
 `compile` flow: load model+config -> `Bundle::compile` (lower -> plan ->
 schedule -> stage the off-chip image; `.gguf`: `Bundle::compile_gguf`
 additionally stages the requantized tensor weights) -> one
-`.sdac-bin` artifact.
+`.sdac-bin` artifact. The lower goes through `lowering::lower_dispatch` (doc
+§5.4): a graph with `max_seq_len` (from the `.toml` or `--max-seq-len`)
+lowers to the cached prefill + decode program, else single-pass. `--seq-len`
+is the `.gguf` prefill-length knob (default 128, stamps the graph's `m`); for
+a `.toml` model the prefill length is the model's own `m` and a conflicting
+`--seq-len` is an error.
 `verify` flow: load bundle -> `golden::run` (the image-backed golden over
 the bundle's staged image, doc §5.3) -> `Harness::run_to_halt` ->
 compare the output tensor bit-for-bit -> report (cycles, DSE prediction,
