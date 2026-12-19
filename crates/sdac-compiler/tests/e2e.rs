@@ -10,7 +10,7 @@ use anyhow::Result;
 use sdac_arch::harness::Harness;
 use sdac_compiler::{
     Domain, MatMul, NO_TENSOR, PrimOp, Program, Tensor, TensorPlan, VecOp, build_plan, fill_ext,
-    golden_run_seeded, lower, schedule,
+    golden_run_seeded, golden_run_sub, lower, lower_cached, schedule,
 };
 use sdac_hdl::word::Word;
 use sdac_ir::microcode::{BANK_A0, DMA_PACK_INT4, DMA_PACK_TERNARY, UopKind, VecKind};
@@ -1064,4 +1064,176 @@ fn e2e_input_draw_matches_golden_convention() {
             assert_eq!((ext[off] as i8) as i32, v, "input[{r}][{c}]");
         }
     }
+}
+
+// ---- stateful KV-cache prefill + decode (doc §5.1) ------------------------
+//
+// One `Harness`, one uop ROM `[boot, prefill, decode]`: boot (MBIST
+// self-test + harvest) runs once, then `prefill` ingests the prompt
+// (m = prefill_len) at pos_offset 0, then `decode` is re-entered once per
+// step at the step's pos_offset — **no `rst_n` toggle between calls** (the
+// `colinv` / MBIST calibration and the off-chip `ext` survive, so the
+// persistent KV caches / GDN state carry across the runs). Every step is
+// checked bit-exact against the golden interpreter's `run_sub` at the same
+// pos_offset against the same staged image.
+
+/// The cached test model: a FusedAttention sub-layer followed by a
+/// GatedDeltaNet sub-layer, `m` token rows, `d` wide, `heads` heads.
+/// `max_seq_len = Some(max_seq)` turns on the cached lowering (every
+/// FusedAttention gets a KV cache, every GatedDeltaNet a persistent state —
+/// Decision 9).
+fn cached_graph(
+    m: u32,
+    d: u32,
+    heads: u32,
+    max_seq: u32,
+    kv_heads: Option<u32>,
+    rope_dim: Option<u32>,
+) -> ModelGraph {
+    ModelGraph {
+        name: "e2e-cached".into(),
+        max_seq_len: Some(max_seq),
+        seed: 7,
+        layers: vec![
+            LayerSpec::FusedAttention {
+                m,
+                d,
+                heads,
+                weight: Precision::Int8,
+                act: Precision::Int8,
+                kv_heads,
+                rope_dim,
+            },
+            LayerSpec::GatedDeltaNet {
+                m,
+                d,
+                heads,
+                weight: Precision::Int8,
+                act: Precision::Int8,
+            },
+        ],
+    }
+}
+
+/// Read a tensor's off-chip region back into row-major i32 values (the
+/// readback `check_output` uses, generalized to any staged tensor — a
+/// subroutine's input or output, not just `Program::output`).
+fn read_tensor(h: &Harness, plan: &TensorPlan, c: &HwConfig, p: &Program, t: u32) -> Vec<i32> {
+    let tensor = p.tensor(t).expect("tensor");
+    let region = plan.region(t).expect("region");
+    let mut out = vec![0i32; (tensor.rows * tensor.cols) as usize];
+    for r in 0..tensor.rows {
+        for cc in 0..tensor.cols {
+            let off = region.elem_off(c, r, cc) as usize;
+            out[(r * tensor.cols + cc) as usize] = match tensor.domain {
+                Domain::C => {
+                    i32::from_le_bytes([h.ext[off], h.ext[off + 1], h.ext[off + 2], h.ext[off + 3]])
+                }
+                Domain::A8 => h.ext[off] as i8 as i32,
+                Domain::W => panic!("weight tensor {t} read back as output"),
+            };
+        }
+    }
+    out
+}
+
+/// The cached flow on the harness: boot once, prefill at pos_offset 0, then
+/// `decode` re-entered once per step at pos_offset = prefill_len .. max_seq-1.
+/// Returns the harness output for prefill and each decode step (row-major).
+fn run_cached(
+    p: &Program,
+    plan: &TensorPlan,
+    sched: &sdac_compiler::Schedule,
+    c: &HwConfig,
+    prefill_len: u32,
+    max_seq: u32,
+) -> Result<(Harness, Vec<Vec<i32>>)> {
+    let boot_pc = sched.subroutines[0].start_pc;
+    let prefill_pc = sched.subroutines[1].start_pc;
+    let decode_pc = sched.subroutines[2].start_pc;
+    let ext_len = ((plan.total_bytes as usize) + 63) & !63;
+    let mut h = Harness::new(c, sched.uops.len() as u32, ext_len)?;
+    fill_ext(&mut h.ext, p, plan)?;
+    h.load_program(&sched.uops)?;
+
+    let mut outputs = Vec::new();
+    // Boot: MBIST self-test + harvest (HALT).
+    h.start_at(boot_pc, 0)?;
+    h.run_to_halt(2_000_000)?;
+    // Prefill at pos_offset 0.
+    h.start_at(prefill_pc, 0)?;
+    h.run_to_halt(2_000_000)?;
+    outputs.push(read_tensor(&h, plan, c, p, p.subroutines[0].output));
+    // Decode steps at the step's pos_offset.
+    for t in prefill_len..max_seq {
+        h.start_at(decode_pc, t)?;
+        h.run_to_halt(2_000_000)?;
+        outputs.push(read_tensor(&h, plan, c, p, p.subroutines[1].output));
+    }
+    Ok((h, outputs))
+}
+
+/// The cached flow on the golden: the same staged image, `run_sub` per
+/// subroutine run in the same order. Returns the golden outputs.
+fn golden_cached(
+    p: &Program,
+    plan: &TensorPlan,
+    prefill_len: u32,
+    max_seq: u32,
+) -> Result<Vec<Vec<i32>>> {
+    let ext_len = ((plan.total_bytes as usize) + 63) & !63;
+    let mut ext = vec![0u8; ext_len];
+    fill_ext(&mut ext, p, plan)?;
+    let mut outputs = Vec::new();
+    outputs.push(golden_run_sub(p, plan, &mut ext, 0, 0)?);
+    for t in prefill_len..max_seq {
+        outputs.push(golden_run_sub(p, plan, &mut ext, 1, t)?);
+    }
+    Ok(outputs)
+}
+
+/// The stateful KV-cache flow, bit-exact: prefill + every decode step on the
+/// harness matches the golden `run_sub` at the same pos_offset, against one
+/// staged image and one `[boot, prefill, decode]` ROM (no reset between).
+#[test]
+fn e2e_cached_prefill_decode_bit_exact() -> Result<()> {
+    let c = cfg();
+    let (prefill_len, max_seq) = (4u32, 8u32);
+    let g = cached_graph(prefill_len, 8, 2, max_seq, None, None);
+    let p = lower_cached(&g, &c, prefill_len, max_seq)?;
+    let plan = build_plan(&p, &c)?;
+    let sched = schedule(&p, &plan, &c)?;
+    assert_eq!(sched.subroutines.len(), 3, "boot + prefill + decode");
+
+    let (_h, hw) = run_cached(&p, &plan, &sched, &c, prefill_len, max_seq)?;
+    let golden = golden_cached(&p, &plan, prefill_len, max_seq)?;
+    assert_eq!(hw.len(), golden.len(), "one prefill + one output per step");
+    assert_eq!(hw[0], golden[0], "prefill output");
+    for (i, t) in (prefill_len..max_seq).enumerate() {
+        assert_eq!(hw[i + 1], golden[i + 1], "decode output at pos_offset {t}");
+    }
+    Ok(())
+}
+
+/// The same flow with grouped-query attention and partial RoPE (the decode
+/// K^T re-pack reads the GQA group cache; RoPE's position rides the runtime
+/// `pos_offset` port): still bit-exact vs the golden.
+#[test]
+fn e2e_cached_gqa_rope_bit_exact() -> Result<()> {
+    let c = cfg();
+    let (prefill_len, max_seq) = (4u32, 8u32);
+    // d=8, heads=2, kv_heads=1 (one KV group), rope_dim=4 (partial, even,
+    // <= d_h = 4).
+    let g = cached_graph(prefill_len, 8, 2, max_seq, Some(1), Some(4));
+    let p = lower_cached(&g, &c, prefill_len, max_seq)?;
+    let plan = build_plan(&p, &c)?;
+    let sched = schedule(&p, &plan, &c)?;
+
+    let (_h, hw) = run_cached(&p, &plan, &sched, &c, prefill_len, max_seq)?;
+    let golden = golden_cached(&p, &plan, prefill_len, max_seq)?;
+    assert_eq!(hw[0], golden[0], "prefill output");
+    for (i, t) in (prefill_len..max_seq).enumerate() {
+        assert_eq!(hw[i + 1], golden[i + 1], "decode output at pos_offset {t}");
+    }
+    Ok(())
 }
