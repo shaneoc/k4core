@@ -10,7 +10,8 @@ use anyhow::Result;
 use sdac_arch::harness::Harness;
 use sdac_compiler::{
     Domain, MatMul, NO_TENSOR, PrimOp, Program, Tensor, TensorPlan, VecOp, build_plan, fill_ext,
-    golden_run_seeded, golden_run_sub, lower, lower_cached, schedule,
+    golden_run_all, golden_run_all_sub, golden_run_seeded, golden_run_sub, lower, lower_cached,
+    schedule,
 };
 use sdac_hdl::word::Word;
 use sdac_ir::microcode::{BANK_A0, DMA_PACK_INT4, DMA_PACK_TERNARY, UopKind, VecKind};
@@ -1234,6 +1235,299 @@ fn e2e_cached_gqa_rope_bit_exact() -> Result<()> {
     assert_eq!(hw[0], golden[0], "prefill output");
     for (i, t) in (prefill_len..max_seq).enumerate() {
         assert_eq!(hw[i + 1], golden[i + 1], "decode output at pos_offset {t}");
+    }
+    Ok(())
+}
+
+// ---- parity vs the dense single-pass reference (Decision 8) ---------------
+//
+// The cached flow reuses the prompt's K/V and the GDN state instead of
+// recomputing them, so its decode row `t` must equal what one dense
+// `(t+1)`-token forward pass produces for the same token at position `t`
+// (the decode softmax masks the unpopulated cache tail, renormalizing over the
+// `t+1` surviving columns — exactly the columns the dense pass has). GDN is a
+// causal recurrence, so its rows are bit-exact; the fused attention quantizes
+// its per-head output with the decode subroutine's fixed `max_seq` shift, which
+// is why the attention bound is a few LSB rather than zero.
+//
+// The dense reference is a SEPARATELY lowered single-pass program, so it would
+// draw DIFFERENT weights (the weight draw is seeded by the flattened op index,
+// and the cached program's `CacheWrite` ops shift those indices). The reference
+// image therefore reuses the cached program's staged weight blocks (copied by
+// name) and its token sequence (the prefill rows then the decode token), so the
+// only difference is the dense recompute itself.
+
+/// The golden data map: every tensor's final values (row-major i32), indexed
+/// by tensor id (`None` for a tensor the run did not produce).
+type DataMap = Vec<Option<Vec<i32>>>;
+
+/// The dense single-pass reference's output: lower `layers` with
+/// `max_seq_len = None`, stage the reference image, and return the dense
+/// output's flat row-major values (see [`dense_reference_full`] for the full
+/// staging contract).
+fn dense_reference(
+    cached_p: &Program,
+    cached_plan: &TensorPlan,
+    cached_ext: &[u8],
+    layers: Vec<LayerSpec>,
+    c: &HwConfig,
+    prefill_len: u32,
+    t: u32,
+) -> Result<Vec<i32>> {
+    Ok(dense_reference_full(cached_p, cached_plan, cached_ext, layers, c, prefill_len, t)?.0)
+}
+
+/// The dense single-pass reference: lower `layers` (a single layer at the
+/// reference's own `m`) with `max_seq_len = None`, stage its image with the
+/// cached program's weight blocks (copied by name) and the cached flow's token
+/// sequence (prefill rows `0..prefill_len`, then the decode token at rows
+/// `prefill_len..=t`), and run the golden at pos_offset 0. Returns the dense
+/// output's flat row-major values, the full data map (every produced tensor's
+/// final values, indexed by tensor id — the GDN state `s` is written in place
+/// by the loop body, so it holds the final evolved state), and the dense
+/// program (so callers can resolve tensor ids by name).
+fn dense_reference_full(
+    cached_p: &Program,
+    cached_plan: &TensorPlan,
+    cached_ext: &[u8],
+    layers: Vec<LayerSpec>,
+    c: &HwConfig,
+    prefill_len: u32,
+    t: u32,
+) -> Result<(Vec<i32>, DataMap, Program)> {
+    let g = ModelGraph {
+        name: "parity".into(),
+        max_seq_len: None,
+        seed: 7,
+        layers,
+    };
+    let p = lower(&g, c)?;
+    let plan = build_plan(&p, c)?;
+    let mut ext = vec![0u8; ((plan.total_bytes as usize) + 63) & !63];
+
+    // Weights: the cached program's packed blocks, by name (a fresh fill_ext
+    // would draw different ones — the op-index seed shifted).
+    for dst_t in &p.tensors {
+        if dst_t.domain != Domain::W {
+            continue;
+        }
+        let src_t = cached_p
+            .tensors
+            .iter()
+            .find(|x| x.domain == Domain::W && x.name == dst_t.name)
+            .unwrap_or_else(|| panic!("the cached program has no weight `{}`", dst_t.name));
+        let src_r = cached_plan.region(src_t.id).expect("cached weight region");
+        let dst_r = plan.region(dst_t.id).expect("dense weight region");
+        assert_eq!(
+            src_r.size(),
+            dst_r.size(),
+            "weight `{}` region size differs between the cached and dense programs",
+            dst_t.name
+        );
+        for i in 0..dst_r.size() {
+            ext[(dst_r.ext_addr + i) as usize] = cached_ext[(src_r.ext_addr + i) as usize];
+        }
+    }
+
+    // Input: the cached flow's token sequence (prefill rows then the decode
+    // token repeated).
+    let src_pre = cached_p.subroutines[0].input;
+    let src_dec = cached_p.subroutines[1].input;
+    let dst_in = p.subroutines[0].input;
+    let pre_r = cached_plan
+        .region(src_pre)
+        .expect("cached prefill input region");
+    let dec_r = cached_plan
+        .region(src_dec)
+        .expect("cached decode input region");
+    let in_r = plan.region(dst_in).expect("dense input region");
+    let in_cols = p.tensor(dst_in)?.cols;
+    for r in 0..=t {
+        for col in 0..in_cols {
+            let byte = if r < prefill_len {
+                cached_ext[(pre_r.ext_addr + r * pre_r.stride + col) as usize]
+            } else {
+                cached_ext[(dec_r.ext_addr + col) as usize]
+            };
+            ext[(in_r.ext_addr + r * in_r.stride + col) as usize] = byte;
+        }
+    }
+
+    let data = golden_run_all(&p, &plan, &mut ext, 0)?;
+    let out = data[p.subroutines[0].output as usize]
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("dense output tensor not produced"))?;
+    Ok((out, data, p))
+}
+
+/// GDN parity (Decision 8): the cached prefill + decode output rows AND the
+/// final persisted state are bit-exact vs one dense `max_seq`-token pass (GDN
+/// is a causal recurrence, so every row and the evolved state match).
+#[test]
+fn e2e_cached_gdn_parity_dense_bit_exact() -> Result<()> {
+    let c = cfg();
+    let (prefill_len, max_seq, d) = (4u32, 8u32, 8u32);
+    let gdn = |m: u32| LayerSpec::GatedDeltaNet {
+        m,
+        d,
+        heads: 2,
+        weight: Precision::Int8,
+        act: Precision::Int8,
+    };
+
+    // The cached flow on the golden (one staged image, prefill + decode steps).
+    let cached_g = ModelGraph {
+        name: "gdn-parity".into(),
+        max_seq_len: Some(max_seq),
+        seed: 7,
+        layers: vec![gdn(prefill_len)],
+    };
+    let cached_p = lower_cached(&cached_g, &c, prefill_len, max_seq)?;
+    let cached_plan = build_plan(&cached_p, &c)?;
+    let mut cached_ext = vec![0u8; ((cached_plan.total_bytes as usize) + 63) & !63];
+    fill_ext(&mut cached_ext, &cached_p, &cached_plan)?;
+    let mut cached_rows: Vec<Vec<i32>> = vec![golden_run_sub(
+        &cached_p,
+        &cached_plan,
+        &mut cached_ext,
+        0,
+        0,
+    )?];
+    // The last decode step also returns the full data map, so the final
+    // persisted GDN state can be read (Decision 8).
+    let mut cached_final_data: Option<DataMap> = None;
+    for t in prefill_len..max_seq {
+        if t == max_seq - 1 {
+            let data = golden_run_all_sub(&cached_p, &cached_plan, &mut cached_ext, 1, t)?;
+            cached_rows.push(
+                data[cached_p.subroutines[1].output as usize]
+                    .clone()
+                    .expect("decode output"),
+            );
+            cached_final_data = Some(data);
+        } else {
+            cached_rows.push(golden_run_sub(
+                &cached_p,
+                &cached_plan,
+                &mut cached_ext,
+                1,
+                t,
+            )?);
+        }
+    }
+
+    // The dense m = max_seq reference (every row + the final state).
+    let (dense, dense_data, dense_p) = dense_reference_full(
+        &cached_p,
+        &cached_plan,
+        &cached_ext,
+        vec![gdn(max_seq)],
+        &c,
+        prefill_len,
+        max_seq - 1,
+    )?;
+    let dense_rows: Vec<Vec<i32>> = dense.chunks(d as usize).map(|r| r.to_vec()).collect();
+
+    // The cached prefill (prefill_len rows) + the decode rows == the dense rows.
+    let mut cached_flat: Vec<Vec<i32>> = Vec::new();
+    for row in &cached_rows {
+        cached_flat.extend(row.chunks(d as usize).map(|r| r.to_vec()));
+    }
+    assert_eq!(
+        cached_flat.len(),
+        max_seq as usize,
+        "one row per token position"
+    );
+    for (i, (got, want)) in cached_flat.iter().zip(dense_rows.iter()).enumerate() {
+        assert_eq!(got, want, "GDN parity at token position {i}");
+    }
+
+    // The final persisted GDN state matches one dense pass (Decision 8): the
+    // state the cached flow carries after the last decode step equals the
+    // state the dense m = max_seq pass evolves to. The cached program's
+    // persistent tensors are the GDN states (the test model is GDN-only); match
+    // them by name into the dense program and compare the loop's final state.
+    let cached_final_data = cached_final_data.expect("the last decode step ran");
+    let state_tensors: Vec<&Tensor> = cached_p.tensors.iter().filter(|t| t.persistent).collect();
+    assert!(
+        !state_tensors.is_empty(),
+        "the cached program has GDN state tensors"
+    );
+    let mut any_nonzero = false;
+    for ct in state_tensors {
+        let dt = dense_p
+            .tensors
+            .iter()
+            .find(|t| t.name == ct.name)
+            .unwrap_or_else(|| panic!("the dense program has no tensor `{}`", ct.name));
+        let cv = cached_final_data[ct.id as usize]
+            .as_ref()
+            .unwrap_or_else(|| panic!("cached state `{}` not produced", ct.name));
+        let dv = dense_data[dt.id as usize]
+            .as_ref()
+            .unwrap_or_else(|| panic!("dense state `{}` not produced", ct.name));
+        assert_eq!(cv, dv, "GDN final state `{}` parity", ct.name);
+        any_nonzero |= cv.iter().any(|&v| v != 0);
+    }
+    assert!(
+        any_nonzero,
+        "the final GDN state evolved (the parity check is not vacuous)"
+    );
+    Ok(())
+}
+
+/// FusedAttention parity (Decision 8): the cached decode row at each step is
+/// within 4 LSB of the same token's row in the dense `(t+1)`-token pass (the
+/// decode softmax masks the unpopulated cache tail; the per-head output uses
+/// the decode subroutine's fixed `max_seq` quantization shift).
+#[test]
+fn e2e_cached_attention_parity_dense_le4lsb() -> Result<()> {
+    let c = cfg();
+    let (prefill_len, max_seq, d) = (4u32, 8u32, 8u32);
+    let attn = |m: u32| LayerSpec::FusedAttention {
+        m,
+        d,
+        heads: 2,
+        weight: Precision::Int8,
+        act: Precision::Int8,
+        kv_heads: None,
+        rope_dim: None,
+    };
+
+    let cached_g = ModelGraph {
+        name: "attn-parity".into(),
+        max_seq_len: Some(max_seq),
+        seed: 7,
+        layers: vec![attn(prefill_len)],
+    };
+    let cached_p = lower_cached(&cached_g, &c, prefill_len, max_seq)?;
+    let cached_plan = build_plan(&cached_p, &c)?;
+    let mut cached_ext = vec![0u8; ((cached_plan.total_bytes as usize) + 63) & !63];
+    fill_ext(&mut cached_ext, &cached_p, &cached_plan)?;
+    // Prefill first (it populates the cache the decode steps read).
+    golden_run_sub(&cached_p, &cached_plan, &mut cached_ext, 0, 0)?;
+
+    for t in prefill_len..max_seq {
+        let cached_d = golden_run_sub(&cached_p, &cached_plan, &mut cached_ext, 1, t)?;
+        // The dense (t+1)-token reference; row t is the token at position t.
+        let dense = dense_reference(
+            &cached_p,
+            &cached_plan,
+            &cached_ext,
+            vec![attn(t + 1)],
+            &c,
+            prefill_len,
+            t,
+        )?;
+        let dense_row_t = &dense[(t * d) as usize..((t + 1) * d) as usize];
+        for (j, (g, w)) in cached_d.iter().zip(dense_row_t.iter()).enumerate() {
+            let diff = (g - w).abs();
+            assert!(
+                diff <= 4,
+                "attention parity at pos_offset {t} col {j}: cached={g} dense={w} \
+                 (diff {diff} > 4 LSB)"
+            );
+        }
     }
     Ok(())
 }
